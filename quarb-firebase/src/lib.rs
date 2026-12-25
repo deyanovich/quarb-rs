@@ -2,8 +2,9 @@
 //!
 //! An RTDB *is* a JSON tree, so the mapping is `quarb-json`'s —
 //! objects' fields (and arrays' elements) as named children,
-//! scalars carrying the value, traits and `:::type` naming the
-//! JSON kind — but the tree lives on the other end of a REST API
+//! scalars carrying the value and their JSON type as a trait, a
+//! container no trait, and `:::type` naming the JSON type of
+//! either — but the tree lives on the other end of a REST API
 //! and can be enormous (the public Hacker News database has tens
 //! of millions of nodes), so nothing is ever fetched whole.
 //!
@@ -55,7 +56,7 @@
 //!
 //! The adapter only ever GETs; the language stays read-only.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use serde_json::Value as Json;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -368,6 +369,34 @@ impl FirebaseAdapter {
     }
 }
 
+/// The JSON type of a fetched node, as `:::type` answers it:
+/// `object` for a container, one whose listing the database refuses
+/// among them, and a scalar's type.
+fn json_type(kind: Option<&Kind>) -> &'static str {
+    match kind {
+        Some(Kind::Container(_) | Kind::Opaque) => "object",
+        Some(Kind::Scalar(Value::Str(_))) => "string",
+        Some(Kind::Scalar(Value::Int(_) | Value::Float(_))) => "number",
+        Some(Kind::Scalar(Value::Bool(_))) => "boolean",
+        _ => "null",
+    }
+}
+
+/// The traits of a fetched node: a scalar's JSON type. A container
+/// carries none, the one whose listing the database refuses among
+/// them: the container that holds its members under names is a node
+/// and nothing more (the user's ruling of 2026-12-22: "No trait for
+/// this container in the four formats (JSON, YAML, TOML, CBOR, both
+/// readings), and in the Firebase, Kubernetes and PDF readers
+/// alike"). It carried `object` until 0.80, the word `:::type`
+/// answers still.
+fn traits_of(kind: Option<&Kind>) -> Vec<String> {
+    match kind {
+        Some(Kind::Container(_) | Kind::Opaque) => Vec::new(),
+        scalar => vec![json_type(scalar).to_string()],
+    }
+}
+
 /// The scalar value of a JSON primitive.
 fn scalar_of(value: &Json) -> Value {
     match value {
@@ -382,7 +411,7 @@ fn scalar_of(value: &Json) -> Value {
     }
 }
 
-impl AstAdapter for FirebaseAdapter {
+impl ArborAdapter for FirebaseAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -405,13 +434,25 @@ impl AstAdapter for FirebaseAdapter {
     }
 
     /// The node's path below the base of the mount, which is how the
-    /// database names every value it holds.
+    /// database names every value it holds: a step for each key of
+    /// the path, written as a step writes a name, so a key that a
+    /// bare name does not spell stands in quotes,
+    /// `shelf/"iliad: book 1"` (the user's ruling of 2026-12-23, L123:
+    /// "An identifier is steps, and every step is written as a step
+    /// writes a name, in quotes where a bare name does not spell it,
+    /// whatever the source and whoever made the identifier"). No key
+    /// of the database holds a slash. Until 0.80 the keys stood as
+    /// the database writes them.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         let dpid = Some(
             self.nodes.borrow()[node.0 as usize]
                 .path
                 .trim_matches('/')
-                .to_string(),
+                .split('/')
+                .filter(|key| !key.is_empty())
+                .map(quarb::step_name)
+                .collect::<Vec<_>>()
+                .join("/"),
         )
         .filter(|path| !path.is_empty());
         quarb::Provenance {
@@ -449,19 +490,13 @@ impl AstAdapter for FirebaseAdapter {
         }
     }
 
-    /// The JSON kind, once known: `<object>` / `<string>` /
-    /// `<number>` / `<boolean>`.
+    /// A scalar's JSON type, once known: `<string>` / `<number>` /
+    /// `<boolean>` / `<null>`. A container carries no trait
+    /// ([`traits_of`]).
     fn traits(&self, node: NodeId) -> Vec<String> {
         self.touched(node);
         let nodes = self.nodes.borrow();
-        let t = match &*nodes[node.0 as usize].kind.borrow() {
-            Some(Kind::Container(_) | Kind::Opaque) => "object",
-            Some(Kind::Scalar(Value::Str(_))) => "string",
-            Some(Kind::Scalar(Value::Int(_) | Value::Float(_))) => "number",
-            Some(Kind::Scalar(Value::Bool(_))) => "boolean",
-            _ => "null",
-        };
-        vec![t.to_string()]
+        traits_of(nodes[node.0 as usize].kind.borrow().as_ref())
     }
 
     /// `::field` — one direct GET of `path/field.json`.
@@ -490,9 +525,19 @@ impl AstAdapter for FirebaseAdapter {
     /// `:::path` (the RTDB path — the node's address in the
     /// database).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a keyed container carried until 0.80, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(|| quarb::adapter::keyed_trait_renamed("object"));
+        }
         match key {
             "path" => Some(Value::Str(self.name_path(node))),
-            "type" => Some(Value::Str(self.traits(node).remove(0))),
+            "type" => {
+                self.touched(node);
+                let nodes = self.nodes.borrow();
+                let kind = nodes[node.0 as usize].kind.borrow();
+                Some(Value::Str(json_type(kind.as_ref()).to_string()))
+            }
             "length" => {
                 self.touched(node);
                 let nodes = self.nodes.borrow();
@@ -583,5 +628,131 @@ impl AstAdapter for FirebaseAdapter {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A database whose nodes are all read already, so that no step
+    /// of a query asks the network: a node is fetched at its first
+    /// touch and never again. The tree is
+    /// `{"item": …, "shelf": {"room": "east"}, "title": "Iliad",
+    /// "lines": 15693, "lent": false}`, with `item` a container
+    /// whose listing the database refuses.
+    fn read() -> FirebaseAdapter {
+        let node = |path: &str, parent: Option<u64>, kind: Kind| Node {
+            path: path.to_string(),
+            name: path
+                .rsplit('/')
+                .next()
+                .filter(|n| !n.is_empty())
+                .map(str::to_string),
+            parent: parent.map(NodeId),
+            kind: RefCell::new(Some(kind)),
+        };
+        let scalar = |value: Value| Kind::Scalar(value);
+        let nodes = vec![
+            node("", None, Kind::Container((1..=5).map(NodeId).collect())),
+            node("item", Some(0), Kind::Opaque),
+            node("shelf", Some(0), Kind::Container(vec![NodeId(6)])),
+            node("title", Some(0), scalar(Value::Str("Iliad".into()))),
+            node("lines", Some(0), scalar(Value::Int(15693))),
+            node("lent", Some(0), scalar(Value::Bool(false))),
+            node("shelf/room", Some(2), scalar(Value::Str("east".into()))),
+        ];
+        let by_path = nodes
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(i, n)| (n.path.clone(), NodeId(i as u64)))
+            .collect();
+        FirebaseAdapter {
+            base: "https://127.0.0.1:1/none".to_string(),
+            query: String::new(),
+            nodes: RefCell::new(nodes),
+            by_path: RefCell::new(by_path),
+            refs: Refs::new(),
+        }
+    }
+
+    fn values(a: &FirebaseAdapter, q: &str) -> Vec<String> {
+        match quarb::run(q, a).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect(),
+            quarb::QueryResult::Nodes(ns) => ns.iter().map(|&n| a.locator(n)).collect(),
+        }
+    }
+
+    /// A container carries no trait, one whose listing the database
+    /// refuses among them: it is a node and nothing more, its kind
+    /// reads `node`, a word that is no trait, and `<!*>` selects it
+    /// (the user's ruling of 2026-12-22: "No trait for this container
+    /// in the four formats (JSON, YAML, TOML, CBOR, both readings),
+    /// and in the Firebase, Kubernetes and PDF readers alike"). A
+    /// scalar keeps its JSON type, and `:::type` answers `object` for
+    /// a container as it did. A container carried `object` until
+    /// 0.80: `:kind` answered "object", `<object>` selected it and
+    /// `<!*>` selected nothing.
+    #[test]
+    fn a_container_carries_no_trait() {
+        let a = read();
+        assert_eq!(
+            values(&a, "/* | %(:name; :kind; :traits; :::type)"),
+            [
+                r#"%(name = "item"; kind = "node"; traits = @(); type = "object")"#,
+                r#"%(name = "shelf"; kind = "node"; traits = @(); type = "object")"#,
+                r#"%(name = "title"; kind = "string"; traits = @("string"); type = "string")"#,
+                r#"%(name = "lines"; kind = "number"; traits = @("number"); type = "number")"#,
+                r#"%(name = "lent"; kind = "boolean"; traits = @("boolean"); type = "boolean")"#,
+            ]
+        );
+        assert_eq!(
+            values(&a, "^ | @(:kind; :traits; :::type)"),
+            [r#"@("node"; @(); "object")"#]
+        );
+        assert_eq!(values(&a, "/*<!*>"), ["/item", "/shelf"]);
+        assert_eq!(
+            values(&a, "//*<*>"),
+            ["/shelf/room", "/title", "/lines", "/lent"]
+        );
+        // the old word and the kind's word are no traits
+        assert_eq!(values(&a, "//*<object> @| count"), ["0"]);
+        assert_eq!(values(&a, "//*<node> @| count"), ["0"]);
+        assert_eq!(values(&a, "/*[:::type = \"object\"]"), ["/item", "/shelf"]);
+    }
+
+    /// A node answers its path below the base, a step for each key,
+    /// written as a step writes a name: a key that a bare step does
+    /// not spell stands in quotes, as the last's here, which holds a
+    /// colon and a space (the user's ruling of 2026-12-23, L123: "An
+    /// identifier is steps, and every step is written as a step
+    /// writes a name, in quotes where a bare name does not spell it,
+    /// whatever the source and whoever made the identifier"). Until
+    /// 0.80 the keys stood as the database writes them,
+    /// `shelf/iliad: book 1`. The root answers none.
+    #[test]
+    fn a_node_answers_its_keys_a_step_each() {
+        let a = read();
+        // a key under the shelf that holds a colon and a space
+        let keyed = "shelf/iliad: book 1";
+        a.nodes.borrow_mut().push(Node {
+            path: keyed.to_string(),
+            name: Some("iliad: book 1".to_string()),
+            parent: Some(NodeId(2)),
+            kind: RefCell::new(Some(Kind::Scalar(Value::Str("Sing, goddess".into())))),
+        });
+        *a.nodes.borrow()[2].kind.borrow_mut() = Some(Kind::Container(vec![NodeId(6), NodeId(7)]));
+        a.by_path.borrow_mut().insert(keyed.to_string(), NodeId(7));
+        let ids = |q: &str| match quarb::run(q, &a).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            quarb::QueryResult::Nodes(_) => Vec::new(),
+        };
+        assert_eq!(ids("/shelf | :dpid"), ["shelf"]);
+        assert_eq!(
+            ids("/shelf/* | :dpid"),
+            ["shelf/room", r#"shelf/"iliad: book 1""#]
+        );
+        assert_eq!(ids("^ | :dpid"), [""]);
     }
 }

@@ -230,15 +230,18 @@ fn a_node_lists_the_properties_it_answers() {
     // an entry: its core facts' names (the file's times and mode
     // follow, as the disk the vault was filled from has them)
     let entry = values(&a, "/paths/docs/'a.md':props").remove(0);
+    // (the entry's content is its default projection, the property
+    // with the empty name, first among the names: the user's ruling
+    // of 2026-12-22 on the digests, AT3)
     assert!(
-        entry.starts_with("id, mime, blob, size, path, paths"),
+        entry.starts_with(", id, mime, blob, size, path, paths"),
         "{entry}"
     );
     assert!(!entry.contains("docs"), "{entry}");
     // an event of its history: the fields of the fact
     assert_eq!(
         values(&a, "/paths/docs/'a.md'/*[1]:props"),
-        ["kind, at, entry, blob, size"]
+        [", kind, at, entry, blob, size"]
     );
     // a directory has none, where the listing named its children
     assert_eq!(values(&a, "/paths | :props | count"), ["0"]);

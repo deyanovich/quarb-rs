@@ -132,6 +132,18 @@ fn samples(command: &str) -> &'static [&'static str] {
     }
 }
 
+/// A run with the place taken off a parse error's end, `(at
+/// character N)`: the place counts the query's characters, and an
+/// alias is another length than its command.
+fn unplaced(run: (bool, String, String)) -> (bool, String, String) {
+    let (ran, out, err) = run;
+    let err = match err.rfind(" (at character ") {
+        Some(at) if err.trim_end().ends_with(')') => err[..at].to_string(),
+        _ => err,
+    };
+    (ran, out, err)
+}
+
 #[test]
 fn an_alias_answers_what_its_command_answers() {
     let aliases = aliases();
@@ -148,8 +160,8 @@ fn an_alias_answers_what_its_command_answers() {
             // lost theirs, 2026-11-15): a name with one stood after
             // a pipe alone, no call and no headless word of a record
             assert!(!alias.contains('-') && !command.contains('-'), "{alias}");
-            let by_command = run(&["--seed", "42", &sample.replace("{}", command)]);
-            let by_alias = run(&["--seed", "42", &sample.replace("{}", alias)]);
+            let by_command = unplaced(run(&["--seed", "42", &sample.replace("{}", command)]));
+            let by_alias = unplaced(run(&["--seed", "42", &sample.replace("{}", alias)]));
             // the answer, what is said beside it, and a refusal's
             // words: all the command's
             assert_eq!(by_alias, by_command, "{alias}: {sample}");

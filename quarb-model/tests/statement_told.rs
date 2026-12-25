@@ -47,7 +47,7 @@ fn a_node_statement_is_told_what_its_query_is_told() {
     assert!(
         told[0].starts_with(
             "warning NOT_A_LIST (node /genres/genre): 'unique' takes a list: after the plain \
-             pipe it met 5 lone values (the first: \"epic\") and read each as a list of one"
+             pipe it was handed a lone value 5 times (the first: \"epic\") and read each as a list of one"
         ),
         "{told:?}"
     );

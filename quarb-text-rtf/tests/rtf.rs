@@ -6,7 +6,7 @@
 //! stylesheet chain, `\trhdr`, `\deleted`, `\xe`, bookmarks, an
 //! endnote, the code page's `\'xx` bytes, the info group.
 
-use quarb::{AstAdapter, QueryResult};
+use quarb::{ArborAdapter, QueryResult};
 use quarb_text::Block;
 use quarb_text_rtf::{blocks, declared_encoding, parse};
 

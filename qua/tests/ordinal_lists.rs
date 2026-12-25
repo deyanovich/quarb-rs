@@ -73,10 +73,13 @@ fn brackets_that_look_at_no_node_are_positional_at_run_time() {
     assert_eq!(names("/rows/*[@(3; 1)] | ::name"), ["Hamlet", "Iliad"]);
     assert_eq!(names("/rows/*[1 + 1] | ::name"), ["Anna Karenina"]);
     assert_eq!(
-        names("= @(1; 3) | .pos | /rows/*[$.pos] | ::name"),
+        names("^ | @(1; 3) | .pos | /rows/*[$.pos] | ::name"),
         ["Iliad", "Hamlet"]
     );
-    assert_eq!(names("= 2 | .n | /rows/*[$.n] | ::name"), ["Anna Karenina"]);
+    assert_eq!(
+        names("^ | 2 | .n | /rows/*[$.n] | ::name"),
+        ["Anna Karenina"]
+    );
     // an expression that reads the node stays a condition
     assert_eq!(names("/rows/*[::pages] | ::name").len(), 4);
 }
@@ -88,7 +91,7 @@ fn the_same_brackets_on_the_pipes_and_on_values() {
     // a thread named twice is two threads alike, which stay two
     assert_eq!(names("/rows/* | ::name @| [1; 1]"), ["Iliad", "Iliad"]);
     assert_eq!(
-        names("= @(1; 3) | .p | /rows/* | ::name @| [$.p]"),
+        names("^ | @(1; 3) | .p | /rows/* | ::name @| [$.p]"),
         ["Iliad", "Hamlet"]
     );
     // a list value on the pipe and glued
@@ -109,7 +112,7 @@ fn the_same_brackets_on_the_pipes_and_on_values() {
         ["@(\"Iliad\"; \"Hamlet\")"]
     );
     assert_eq!(
-        names("= @(1; 3) | .p | /rows/* | ::name @| @ | $_[$.p]"),
+        names("^ | @(1; 3) | .p | /rows/* | ::name @| @ | $_[$.p]"),
         ["@(\"Iliad\"; \"Hamlet\")"]
     );
     // a table: the listed rows on the pipe; glued, two coordinates

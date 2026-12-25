@@ -74,9 +74,10 @@ pub(crate) struct Unlike {
     /// user's ruling of 2026-11-29): under an order, every such pair;
     /// under `=` and `!=`, two writings of one value.
     texts: std::cell::RefCell<Option<TextsMet>>,
-    /// The comparison this listens for, by the address of its left
-    /// side in the query: what the run keeps its count of fruitless
-    /// looks under ([`Unlike::at`]). Zero where none was given.
+    /// The comparison this listens for, by its place
+    /// ([`crate::syntax::ast::Site`]): what the run keeps its count
+    /// of fruitless looks under ([`Unlike::at`]). Zero where none
+    /// was given.
     site: usize,
 }
 
@@ -110,11 +111,10 @@ pub(crate) fn untold<T>(f: impl FnOnce() -> T) -> T {
 }
 
 impl Unlike {
-    /// A listener for the comparison whose left side stands at
-    /// `site` in the query.
-    pub(crate) fn at<T>(site: &T) -> Unlike {
+    /// A listener for the comparison at `site`.
+    pub(crate) fn at(site: crate::syntax::ast::Site) -> Unlike {
         Unlike {
-            site: site as *const T as usize,
+            site: site.key(),
             ..Unlike::default()
         }
     }
@@ -632,7 +632,16 @@ pub(crate) fn pattern_test(segs: &[PatSeg], v: &Value) -> bool {
     if matches!(v, Value::Null | Value::Bytes(_)) {
         return false;
     }
-    glob_match(segs, &v.to_string())
+    let held = glob_match(segs, &v.to_string());
+    // a star inside the quotes: the run's end tells of the pattern
+    // where it held for no value (STAR_QUOTED)
+    if segs
+        .iter()
+        .any(|s| matches!(s, PatSeg::Lit(l) if l.contains('*')))
+    {
+        crate::value::ambient::star_quoted(segs, held);
+    }
+    held
 }
 
 /// Match `text` against the alternating literal/star segments.

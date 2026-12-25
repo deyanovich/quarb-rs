@@ -43,7 +43,7 @@ written, `.!daiv` the canonical form, `.!raiv` a relational
 document. A file that declares none is refused. A document as it
 was written, with its blocks, variables and imported types, is
 compiled to the canonical form before it mounts. What `qua --kaiv`
-writes mounts here again, so an answer is a source for the next
+writes mounts here again, so a result is a source for the next
 query.
 
 ## Where it is used

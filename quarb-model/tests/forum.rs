@@ -1,7 +1,7 @@
 //! End-to-end: a flat posts table, no views, no schema graph — the
 //! bipartite closure conjured entirely by a model file.
 
-use quarb::AstAdapter as _;
+use quarb::ArborAdapter as _;
 use quarb_model::{ModelAdapter, parse_model};
 use quarb_sqlite::SqliteAdapter;
 use rusqlite::Connection;
@@ -122,20 +122,35 @@ fn derived_nodes_carry_container_traits() {
 }
 
 #[test]
-fn elevated_nodes_answer_derivation_provenance_only() {
+fn elevated_nodes_answer_the_rows_their_values_were_read_from() {
     let a = forum();
-    // An elevated value is something the model made: its source is
-    // the derivation, and no row's components leak through it.
+    // An elevated value was made from the rows that hold it, and its
+    // provenance is theirs, an entry for each with the column read
+    // there: `ck-1` stands in the posts 1 and 6. The keys that read
+    // one component read the first entry's. (Until 0.80 the node
+    // answered a derivation, the word `model` and its container, and
+    // nothing of any row.)
+    let ck1 = "/cookies/cookie[:: = 'ck-1']";
+    let read = |key: &str| values(&a, &format!("{ck1}{key}"));
     assert_eq!(
-        values(&a, "/cookies/cookie[:: = 'ck-1']:source"),
-        vec!["model:/cookies"]
+        [
+            read(" | :@provenance | :path"),
+            read(" | :@provenance | :field"),
+            read(":path"),
+            read(":instant"),
+        ],
+        [
+            vec!["/posts/1, /posts/6"],
+            vec!["cookie, cookie"],
+            vec!["/posts/1"],
+            vec![""]
+        ]
     );
-    assert_eq!(
-        values(&a, "/cookies/cookie[:: = 'ck-1']:provenance"),
-        vec!["?model:/cookies"]
-    );
-    assert_eq!(values(&a, "/cookies/cookie[:: = 'ck-1']:instant"), vec![""]);
-    assert_eq!(values(&a, "/cookies:source"), vec!["model:/cookies"]);
+    // The container is the model's own: it was read from no source
+    // and answers an empty provenance, its place no path of any data
+    // (it answered `/cookies` here until that was ruled).
+    assert_eq!(values(&a, "/cookies:path"), vec![""]);
+    assert_eq!(values(&a, "/cookies:source"), vec![""]);
     // Base rows forward to the base adapter (which records none).
     assert_eq!(values(&a, "/posts/1:source"), vec![""]);
 }

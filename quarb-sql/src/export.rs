@@ -31,7 +31,7 @@
 use crate::{Refusal, SqlError, Translation};
 use quarb::diagnostic as d;
 use quarb::reflect::QueryArbor;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 /// Translate a Quarb query to a SQL `SELECT` statement. A construct
 /// whose SQL form answers otherwise is refused, the refusal naming
@@ -197,6 +197,11 @@ pub struct Pushdown {
     pub column_types: ColumnTypes,
     /// The tables the plan reads (the FROM table, then a joined one).
     pub tables: Vec<String>,
+    /// The references the statement follows, where the plan was
+    /// asked to write them ([`pushdown_resolving`]): the statement
+    /// is none to run until [`Pushdown::resolve_refs`] has written
+    /// their far tables in.
+    pub refs: Vec<RefUse>,
     /// The fold's statement where its key is no numeric column
     /// ([`TextFold`]); `None` where the plan has no such fold or the
     /// dialect's binary grouping is not written here.
@@ -209,6 +214,17 @@ pub struct Pushdown {
     /// ruling of 2026-11-29, relayed by lang: the count is pushed
     /// over a text key as the fold is).
     pub text_unique: Option<String>,
+    /// The names of the answer's columns as the query writes them,
+    /// in the statement's order: a field's alias, or a column's name.
+    /// A database returns a column under a label of its own making,
+    /// and two of them fold it: PostgreSQL to lower case, Oracle to
+    /// capitals. A record made of the rows is named by these, as the
+    /// scan names its fields. (It was named by the labels:
+    /// `%(Title = ::title)` answered `title` by the plan on
+    /// PostgreSQL and `Title` by the scan.) Empty where the statement
+    /// selects every column (`*`) or an item with no name of its own;
+    /// the labels serve there.
+    pub fields: Vec<String>,
 }
 
 /// A fold by a key that is no numeric column (the user's word of
@@ -250,6 +266,12 @@ pub struct ColumnTypes {
     pub numeric: Vec<String>,
     /// Columns compared with a text literal.
     pub text: Vec<String>,
+    /// Columns set equal to a text literal in a prefilter where the
+    /// database's own equality keeps every row the engine's does, and
+    /// the engine checks again (SQL Server, whose collation folds
+    /// case, accents and trailing spaces): the column is no number,
+    /// and its text need not compare exactly.
+    pub text_superset: Vec<String>,
     /// Two plain columns compared with each other (`[::a = ::b]`, a
     /// join's key equality): the engine compares two numbers as
     /// numbers and two texts as texts (the rule of 2026-11-29), and
@@ -269,6 +291,19 @@ pub struct ColumnTypes {
     /// PostgreSQL under the ordered ones (the database's order of
     /// texts). Such a pair is the scan's only as two numbers.
     pub collated: Vec<(String, String)>,
+    /// Two plain columns that one comparison reads as numbers, where
+    /// the database compares a whole number with a float exactly:
+    /// SQLite. The engine compares the two as two floats (the
+    /// specification's rule for an integer beside a float), so past
+    /// 2^53 the two part: over `n` 9007199254740993 and `r`
+    /// 9007199254740992.0 the scan finds `[::n = ::r]` and the plan
+    /// found `[::n > ::r]`. The pair is the scan's only where both
+    /// columns are of one kind, whole or float, which the door
+    /// answers from the columns' declarations. (PostgreSQL, MySQL,
+    /// SQL Server and Oracle turn the whole number into a float for
+    /// such a comparison, as the engine does: run on the four on
+    /// 2026-12-21. The review of 2026-12-17, bridges-sql B-P3.)
+    pub one_kind: Vec<(String, String)>,
     /// Columns the plan extracts a JSON path from on the strength
     /// of the column's declaration alone (the step carried no
     /// `<json>`): the pushed `json_extract` is the scan's only where
@@ -335,6 +370,37 @@ pub struct ColumnTypes {
     /// [`is_empty`]: Self::is_empty
     /// [`unmet`]: Self::unmet
     pub json_keys: Vec<(String, Vec<String>)>,
+    /// The columns a step of the plan reads as JSON by its own word
+    /// (`[/raw<json>/k:: = 2]`). The scan tells of each text there
+    /// that is not written in the notation (NOT_IN_NOTATION). A
+    /// statement keeps such rows out before any is read (the guard
+    /// `json_valid(raw) AND …`), so the rows the scan would have told
+    /// of never arrive, and the warning was the scan's alone (the
+    /// review of 2026-12-17, bridges-sql W-9). The plan tells what
+    /// the scan tells only where no row it would read holds such a
+    /// text. No assumption about the catalog ([`is_empty`] and
+    /// [`unmet`] leave it out): the front end asks the source
+    /// ([`json_text_question`]).
+    ///
+    /// [`is_empty`]: Self::is_empty
+    /// [`unmet`]: Self::unmet
+    pub json_asserted: Vec<String>,
+    /// Every column the plan writes by its name, in a statement or
+    /// in a prefilter's condition. A database resolves a bare name
+    /// its own way: without regard to case, and on SQLite `rowid`,
+    /// `oid` and `_rowid_` on any table that has a rowid. The scan
+    /// resolves a name exactly, and one it does not find is null
+    /// and told (UNKNOWN_PROPERTY): `/t/*[::N = 10]::id` answered
+    /// the rows of the column `n`, `/nopk/* | ::rowid` five numbers
+    /// where the scan answers five nulls (the review of 2026-12-17,
+    /// bridges B-P2). The plan is the scan's only where the catalog
+    /// lists every one of these in the query's own spelling
+    /// ([`unlisted`]). No assumption about a type ([`is_empty`]
+    /// leaves it out).
+    ///
+    /// [`unlisted`]: Self::unlisted
+    /// [`is_empty`]: Self::is_empty
+    pub named: Vec<String>,
 }
 
 /// One column of a source's catalog, as a plan's assumptions are
@@ -369,25 +435,26 @@ impl ColumnTypes {
     pub fn is_empty(&self) -> bool {
         self.numeric.is_empty()
             && self.text.is_empty()
+            && self.text_superset.is_empty()
             && self.pairs.is_empty()
             && self.collated.is_empty()
             && self.json.is_empty()
             && self.unread.is_empty()
     }
 
-    /// The columns among [`unread`](Self::unread) the catalog does
-    /// not list: named by the query, held by no table the plan
-    /// reads. Names meet without regard to case.
+    /// The columns the plan writes ([`named`](Self::named)) or
+    /// leaves unread ([`unread`](Self::unread)) that the catalog
+    /// does not list: named by the query, held under that spelling
+    /// by no table the plan reads. A name meets the catalog's
+    /// exactly, as the scan meets it.
     pub fn unlisted(&self, catalog: &[ColumnFact]) -> Vec<String> {
-        self.unread
-            .iter()
-            .filter(|c| {
-                !catalog
-                    .iter()
-                    .any(|(name, ..)| name.eq_ignore_ascii_case(c))
-            })
-            .cloned()
-            .collect()
+        let mut out: Vec<String> = Vec::new();
+        for c in self.named.iter().chain(&self.unread) {
+            if !catalog.iter().any(|(name, ..)| name == c) && !out.contains(c) {
+                out.push(c.clone());
+            }
+        }
+        out
     }
 
     /// The pairs among [`collated`](Self::collated) that the catalog
@@ -399,7 +466,7 @@ impl ColumnTypes {
         let text = |column: &str| {
             let mut found = catalog
                 .iter()
-                .filter(|(name, ..)| name.eq_ignore_ascii_case(column))
+                .filter(|(name, ..)| name == column)
                 .peekable();
             found.peek().is_some() && found.all(|entry| !entry.1)
         };
@@ -415,13 +482,13 @@ impl ColumnTypes {
     /// with) that are not numeric-typed, and those compared with
     /// text that are, or whose text the database does not compare
     /// exactly. `catalog` lists every column of the tables read
-    /// ([`ColumnFact`]); names meet without regard to case. A column
+    /// ([`ColumnFact`]); a name meets the catalog's exactly. A column
     /// the catalog does not list is unknown, and counts as unmet.
     pub fn unmet(&self, catalog: &[ColumnFact]) -> Vec<String> {
         let met = |column: &str, pick: fn(&ColumnFact) -> bool, want: bool| {
             let mut found = catalog
                 .iter()
-                .filter(|(name, ..)| name.eq_ignore_ascii_case(column))
+                .filter(|(name, ..)| name == column)
                 .peekable();
             found.peek().is_some() && found.all(|entry| pick(entry) == want)
         };
@@ -429,10 +496,13 @@ impl ColumnTypes {
         let json = |e: &ColumnFact| e.2;
         // a text comparison: no number, and compared exactly
         let exact_text = |e: &ColumnFact| !e.1 && e.3;
+        // a superset of a text equality: no number
+        let no_number = |e: &ColumnFact| !e.1;
         let mut out: Vec<String> = Vec::new();
         for (columns, pick, want) in [
             (&self.numeric, numeric as fn(&ColumnFact) -> bool, true),
             (&self.text, exact_text, true),
+            (&self.text_superset, no_number, true),
             (&self.json, json, true),
         ] {
             for c in columns {
@@ -502,9 +572,23 @@ pub fn pushdown(quarb: &str, dialect: Option<Dialect>) -> Option<Pushdown> {
 /// [`pushdown`], keeping the refusal: the error names the first
 /// construct that kept the query on the scan path.
 pub fn pushdown_explained(quarb: &str, dialect: Option<Dialect>) -> Result<Pushdown, SqlError> {
+    planned(quarb, dialect, false)
+}
+
+/// [`pushdown_explained`] with a reference in a comparison of the
+/// row step written as a semi-join ([`RefUse`]): the caller owes
+/// [`Pushdown::resolve_refs`] before the statement is run.
+pub fn pushdown_resolving(quarb: &str, dialect: Option<Dialect>) -> Result<Pushdown, SqlError> {
+    planned(quarb, dialect, true)
+}
+
+/// The whole plan; `refs`: references are written for the caller to
+/// resolve.
+fn planned(quarb: &str, dialect: Option<Dialect>, refs: bool) -> Result<Pushdown, SqlError> {
     let arbor = QueryArbor::parse(quarb).map_err(|e| SqlError::Query(e.to_string()))?;
     refuse_groups(&arbor)?;
     let mut ex = Exporter::new(arbor, true, dialect, false);
+    ex.refs_allowed = refs;
     let sql = ex.query()?;
     let order_table = if ex.aggregate && !ex.order.groups {
         None
@@ -561,7 +645,15 @@ pub fn pushdown_explained(quarb: &str, dialect: Option<Dialect>) -> Result<Pushd
                     _ => from.clone(),
                 };
                 FloatSum {
-                    text: format!("{}({column_sql})", if *mean { "AVG" } else { "SUM" }),
+                    // (as `sql_agg` writes it: the text is found in
+                    // the statement by a door that rewrites it)
+                    text: match (*mean, ex.dialect) {
+                        (true, Some(Dialect::Mssql)) => {
+                            format!("AVG(CAST({column_sql} AS FLOAT))")
+                        }
+                        (true, _) => format!("AVG({column_sql})"),
+                        (false, _) => format!("SUM({column_sql})"),
+                    },
                     mean: *mean,
                     table,
                     column: column.clone(),
@@ -587,9 +679,42 @@ pub fn pushdown_explained(quarb: &str, dialect: Option<Dialect>) -> Result<Pushd
         keyed_by: ex.order.keyed_by.clone(),
         column_types: ex.column_types.clone(),
         tables,
+        refs: std::mem::take(&mut ex.refs),
         text_fold: ex.text_fold.take(),
         text_unique: ex.text_unique.take(),
+        fields: std::mem::take(&mut ex.fields),
     })
+}
+
+/// The names of a statement's columns as its select list writes
+/// them ([`Pushdown::fields`]): the alias after `AS`, or the column of
+/// a plain `table.column`. None at all where one item has no name of
+/// its own (`*`, an expression with no alias).
+fn field_names(select: &[String]) -> Vec<String> {
+    let plain =
+        |name: &str| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let names: Option<Vec<String>> = select
+        .iter()
+        .map(|item| match item.rsplit_once(" AS ") {
+            Some((_, alias)) => {
+                let alias = alias.trim();
+                let bare = alias
+                    .strip_prefix('"')
+                    .and_then(|a| a.strip_suffix('"'))
+                    .map(|a| a.replace("\"\"", "\""));
+                match bare {
+                    Some(quoted) => Some(quoted),
+                    None => plain(alias).then(|| alias.to_string()),
+                }
+            }
+            None => {
+                let column = item.rsplit_once('.').map_or(item.as_str(), |(_, c)| c);
+                let table = item.rsplit_once('.').map_or("", |(t, _)| t);
+                (plain(column) && (table.is_empty() || plain(table))).then(|| column.to_string())
+            }
+        })
+        .collect();
+    names.unwrap_or_default()
 }
 
 /// The dialect-specific SQL that extracts a JSON scalar at a
@@ -702,18 +827,57 @@ pub fn json_key_questions(
     }
     let (_, owner) = path.split_last()?;
     let narrowed = narrowed.map(|w| format!("({w}) AND ")).unwrap_or_default();
+    // the column under the table's name, as a plan writes it
+    // ([`Exporter::own`]), and the table as SQLite's fetch writes
+    // it: a table whose name is no plain word (`order`) is asked as
+    // any other. (The bare name was a statement SQLite refused, a
+    // refusal was taken for a yes, and the prefilter ran where no
+    // row has the key, with no word of the name.)
+    let table = TableQuoting::Double.name(table);
+    let table = table.as_str();
     let there = |path: &[String]| {
-        json_type_probe(dialect, None, column, path)
-            .map(|probe| json_valid_guard(dialect, None, column, format!("{probe} IS NOT NULL")))
+        json_type_probe(dialect, Some(table), column, path).map(|probe| {
+            json_valid_guard(dialect, Some(table), column, format!("{probe} IS NOT NULL"))
+        })
     };
     let key = there(path)?;
     let node = if owner.is_empty() {
-        format!("json_valid({column})")
+        format!("json_valid({table}.{column})")
     } else {
         there(owner)?
     };
     let asked = |cond: String| format!("SELECT 1 FROM {table} WHERE {narrowed}{cond} LIMIT 1");
     Some((asked(key), asked(node)))
+}
+
+/// The question a front end asks of its source before a plan over
+/// a column that a step reads as JSON by its own word runs
+/// ([`ColumnTypes::json_asserted`]), a statement of one row at most:
+/// whether any row holds a text in the column that is not written
+/// in JSON. A row answers yes. What is no text is not asked: a
+/// number and a blob are told of by nothing, and a NULL has no
+/// node.
+///
+/// `narrowed` is a condition on the same table that the plan's rows
+/// keep, as in [`json_key_questions`]: the scan tells of the texts
+/// of the rows it reads, and of no others.
+///
+/// `None` for a dialect whose form is not verified live: SQLite's is.
+pub fn json_text_question(
+    dialect: Dialect,
+    table: &str,
+    column: &str,
+    narrowed: Option<&str>,
+) -> Option<String> {
+    if dialect != Dialect::Sqlite {
+        return None;
+    }
+    let narrowed = narrowed.map(|w| format!("({w}) AND ")).unwrap_or_default();
+    let table = TableQuoting::Double.name(table);
+    Some(format!(
+        "SELECT 1 FROM {table} WHERE {narrowed}typeof({table}.{column}) = 'text' AND NOT \
+         json_valid({table}.{column}) LIMIT 1"
+    ))
 }
 
 /// The literals no match of `pattern` can do without: each is a
@@ -857,6 +1021,40 @@ fn is_plain_ident(name: &str) -> bool {
         && !SQL_KEYWORDS.contains(&name.to_ascii_lowercase().as_str())
 }
 
+/// The core fields that tell a node's place: its ordinal among its
+/// siblings and how many they are, the number of nodes under it, and
+/// the numbers the adapter gave it and its ancestors, which follow
+/// the order of the fetch. Beside a prefilter each answers among
+/// the rows that were fetched (`/t/*[::n > 3] | :index` was 1, 2, 3
+/// where the scan answers 1, 3, 6; a cell's `:parent-index`, a row's
+/// `:id` the same way), so a query that reads one is not
+/// prefiltered. The fields of a node's own content (`:name`, `:path`,
+/// `:kind`, `:props`, `:depth`) are the same under both.
+const FIELDS_OF_PLACE: &[&str] = &[
+    "index",
+    "n-siblings",
+    "n-children",
+    "n-descendants",
+    "is-first-child",
+    "is-last-child",
+    "index-path",
+    "parent-index",
+    "id",
+    "parent-id",
+    "id-path",
+];
+
+/// A plain object key of a path into a column: a letter or an
+/// underscore, then letters, digits and underscores. No array
+/// index, and no character that would need a dialect's path
+/// escaping.
+fn plain_key(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// The SELECT under construction.
 #[derive(Default, Clone)]
 struct Select {
@@ -918,10 +1116,334 @@ impl Select {
 /// predicates (a no-op on pre-filtered rows), so no rewriting.
 pub struct Partial {
     pub table: String,
+    /// The conditions, each column under the table's name
+    /// ([`TableQuoting::name`]): `t.n > 3`.
     pub where_sql: String,
     /// As [`Pushdown::column_types`]: the prefilter keeps every row
     /// the scan would only where these assumptions hold.
     pub column_types: ColumnTypes,
+    /// The rows a `top` or `bottom` at the head of the pipeline
+    /// keeps, where the plan was asked for them
+    /// ([`top_rows_pushdown`]).
+    pub top: Option<TopRows>,
+    /// The rows a cut of the first or the last keeps of the rows the
+    /// conditions keep, where the plan was asked for them
+    /// ([`top_rows_pushdown`]).
+    pub head: Option<HeadRows>,
+    /// The references the condition follows, where the plan was
+    /// asked to write them ([`partial_pushdown_resolving`]): the
+    /// condition is no statement's until [`Partial::resolve_refs`]
+    /// has written their far tables in.
+    pub refs: Vec<RefUse>,
+    /// The far tables of the references, once they are written in.
+    pub far_tables: Vec<String>,
+}
+
+/// A reference a plan's condition follows to another table
+/// (`SQL-OPTIMIZATION.md`, section 7, item 5): `::fk-->::col` in a
+/// comparison of the row step, written as a semi-join,
+///
+/// ```text
+/// EXISTS (SELECT 1 FROM far quarb_r1
+///         WHERE quarb_r1.key = near.fk AND quarb_r1.col = 'x')
+/// ```
+///
+/// A row whose reference is null, or lands on no row, fails every
+/// comparison as it does in the engine, the `!=` among them, and a
+/// negation stands outside the EXISTS. Which table and key the
+/// column refers to is the schema's to say, and the plan is written
+/// before a catalog is read: the statement holds a place for the
+/// two names until [`Pushdown::resolve_refs`] writes them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefUse {
+    /// The table the reference is read from, as the query names it.
+    pub table: String,
+    /// The column that refers.
+    pub column: String,
+    /// The reference's number in the statement.
+    slot: usize,
+}
+
+/// The place a statement holds for the far table of a reference
+/// (`T`) and for the key the reference lands on (`K`).
+fn ref_place(kind: char, slot: usize) -> String {
+    format!("\u{1}{kind}{slot}\u{1}")
+}
+
+/// A statement with its references' far tables and keys written in,
+/// and the far tables; or the table and the column of the first
+/// reference that has no one target, or whose target's name is none
+/// the statement writes bare. `target` answers the far table and the
+/// key column a column of a table refers to. The two key columns are
+/// held to numbers ([`ColumnTypes::numeric`]): the engine follows a
+/// reference by the key's value, and a text key would be compared
+/// under the database's collation.
+fn refs_written(
+    sql: &str,
+    refs: &[RefUse],
+    dialect: Option<Dialect>,
+    types: &mut ColumnTypes,
+    target: &dyn Fn(&str, &str) -> Option<(String, String)>,
+) -> Result<(String, Vec<String>), (String, String)> {
+    let bare = |name: &str| {
+        let folds = matches!(dialect, Some(Dialect::Postgres))
+            && name.chars().any(|c| c.is_ascii_uppercase());
+        (is_plain_ident(name) && !folds).then(|| name.to_string())
+    };
+    let mut sql = sql.to_string();
+    let mut far_tables = Vec::new();
+    for r in refs {
+        let unnamed = || (r.table.clone(), r.column.clone());
+        let (far, key) = target(&r.table, &r.column).ok_or_else(unnamed)?;
+        let (far_sql, key_sql) = bare(&far).zip(bare(&key)).ok_or_else(unnamed)?;
+        sql = sql
+            .replace(&ref_place('T', r.slot), &far_sql)
+            .replace(&ref_place('K', r.slot), &key_sql);
+        for column in [r.column.as_str(), key.as_str()] {
+            for list in [&mut types.numeric, &mut types.named] {
+                if !list.iter().any(|c| c == column) {
+                    list.push(column.to_string());
+                }
+            }
+        }
+        if !far_tables.contains(&far) {
+            far_tables.push(far);
+        }
+    }
+    Ok((sql, far_tables))
+}
+
+impl Pushdown {
+    /// Write the far table and key of each reference into the
+    /// statement ([`RefUse`]), by what `target` says a column of a
+    /// table refers to. Where one has no target the statement can
+    /// name, its table and column: the plan is then not to be run.
+    /// The far tables join [`Pushdown::tables`], so that the catalog
+    /// is asked of their columns too.
+    pub fn resolve_refs(
+        &mut self,
+        dialect: Option<Dialect>,
+        target: &dyn Fn(&str, &str) -> Option<(String, String)>,
+    ) -> Result<(), (String, String)> {
+        let (sql, far) = refs_written(
+            &self.sql,
+            &self.refs,
+            dialect,
+            &mut self.column_types,
+            target,
+        )?;
+        self.sql = sql;
+        for table in far {
+            if !self.tables.contains(&table) {
+                self.tables.push(table);
+            }
+        }
+        self.refs.clear();
+        Ok(())
+    }
+}
+
+impl Partial {
+    /// [`Pushdown::resolve_refs`] for a prefilter's condition; the
+    /// far tables are listed in [`Partial::far_tables`].
+    pub fn resolve_refs(
+        &mut self,
+        dialect: Option<Dialect>,
+        target: &dyn Fn(&str, &str) -> Option<(String, String)>,
+    ) -> Result<(), (String, String)> {
+        let (sql, far) = refs_written(
+            &self.where_sql,
+            &self.refs,
+            dialect,
+            &mut self.column_types,
+            target,
+        )?;
+        self.where_sql = sql;
+        self.far_tables = far;
+        self.refs.clear();
+        Ok(())
+    }
+}
+
+/// The first or the last k of the rows a row step's conditions keep,
+/// in the table's order (`SQL-OPTIMIZATION.md`, section 7, item 4,
+/// "the limit beside a pushed filter"): `/t/*[cond] @| [..k]`,
+/// `@| first(k)`, the step's own `[cond][..k]`, and the same of the
+/// last, `@| [-k..]`, `@| last(k)`, `[cond][-k..]`. The prefilter
+/// sent the conditions and no limit, so every row they keep was
+/// read for the k the query takes: 50,000 rows for 5, 0.20 s and
+/// 163 MB where the statement with its limit is 0.01 s. The door
+/// writes the condition with the table's key ([`head_rows_where`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadRows {
+    /// The table as the conditions write it before a column.
+    pub from: String,
+    /// How many rows are kept.
+    pub limit: u64,
+    /// The last k and not the first.
+    pub last: bool,
+}
+
+/// The rows `@| top(k; ::n)` or `@| bottom(k; ::n)` keeps of the
+/// table, for a prefilter that fetches those rows alone
+/// (`SQL-OPTIMIZATION.md`, section 7, item 3). The command answers
+/// rows, so no statement can answer for it, and the table was read
+/// whole and sorted by the engine: 7 s and 2.2 GB over a million
+/// rows, where the same command with a column read after it is one
+/// statement of 0.1 s. The door writes the condition with the
+/// table's key ([`top_rows_where`]): the rows whose key is among the
+/// first k by the plan's order. The engine then runs the query over
+/// those rows, and its own `top` keeps and orders them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopRows {
+    /// The table as the conditions write it before a column.
+    pub from: String,
+    /// The column the command orders by, as the query names it.
+    pub column: String,
+    /// The same column as the conditions write one: `events.amount`.
+    pub key_sql: String,
+    /// Whether the row step's conditions take the column for a
+    /// number too. Where they do not, the one place the statement
+    /// reads it as a number is its order, which
+    /// [`top_rows_where`] keeps a nan out of.
+    pub compared: bool,
+    /// `top`, and a sort under `--desc`: the greatest first.
+    pub desc: bool,
+    /// How many rows are kept.
+    pub limit: u64,
+    /// A sorted prefix, `@| sort_by(::n) @| [..k]`: a row whose key
+    /// is null is kept and stands last, and one whose key is nan
+    /// before it, after every number. `top` and `bottom` pass over
+    /// both.
+    pub nulls_last: bool,
+}
+
+/// The prefilter for a `top` or `bottom` that answers rows: `Ok`
+/// where the pipeline opens with one over the rows of `/table/*`,
+/// by one column of the table, and every condition of the row step
+/// is one the database takes exactly. The partial plan's gates hold
+/// as for any prefilter; its conditions may be none
+/// ([`Partial::where_sql`] empty). A condition the database would
+/// take as a superset is refused here: the first k of more rows are
+/// not the first k of the rows the query keeps.
+pub fn top_rows_pushdown(
+    quarb: &str,
+    dialect: Option<Dialect>,
+    keyed_steps: bool,
+    quoting: TableQuoting,
+) -> Result<Partial, SqlError> {
+    let arbor = QueryArbor::parse(quarb).map_err(|e| SqlError::Query(e.to_string()))?;
+    refuse_groups(&arbor)?;
+    let mut ex = Exporter::new(arbor, true, dialect, keyed_steps);
+    ex.partial(quoting, true)
+}
+
+/// The condition that keeps the rows of [`Partial::top`]: the
+/// table's key among the first k keys by the plan's order, under the
+/// plan's own conditions. `key` is the table's key column as the
+/// door's statements write it, quoted. The order is the command's:
+/// the rows whose key is a number, by the key descending or
+/// ascending, the ties in the table's order, which is its key's.
+/// `is_nan` is the database's test that a float is no number, with
+/// `{}` for the column, where the column may hold one: the command
+/// passes over such a key as over a null, and a database that keeps
+/// one orders it above every number (PostgreSQL answered the row of
+/// a nan first for `top`).
+///
+/// Each dialect has its own word for the first k rows of a
+/// subquery ([`first_keys`]).
+pub fn top_rows_where(
+    dialect: Option<Dialect>,
+    partial: &Partial,
+    key: &str,
+    is_nan: Option<&str>,
+) -> Option<String> {
+    let top = partial.top.as_ref()?;
+    let (from, k, column) = (&top.from, top.limit, &top.key_sql);
+    let dir = if top.desc { " DESC" } else { "" };
+    let nan = is_nan.map(|test| test.replace("{}", column));
+    let (conds, by) = if top.nulls_last {
+        // a sort's order: the numbers, a nan, a null, whichever way
+        // the numbers run
+        let by = match (&nan, dialect) {
+            (Some(nan), _) => format!(
+                "CASE WHEN {column} IS NULL THEN 2 WHEN {nan} THEN 1 ELSE 0 END, {column}{dir}"
+            ),
+            (None, Some(Dialect::Postgres | Dialect::Oracle | Dialect::Sqlite)) => {
+                format!("{column}{dir} NULLS LAST")
+            }
+            (None, Some(Dialect::Mssql)) => {
+                format!("CASE WHEN {column} IS NULL THEN 1 ELSE 0 END, {column}{dir}")
+            }
+            (None, _) => format!("({column} IS NULL), {column}{dir}"),
+        };
+        (partial.where_sql.clone(), by)
+    } else {
+        let mut conds = if partial.where_sql.is_empty() {
+            format!("{column} IS NOT NULL")
+        } else {
+            format!("{} AND {column} IS NOT NULL", partial.where_sql)
+        };
+        if let Some(nan) = &nan {
+            conds.push_str(&format!(" AND NOT ({nan})"));
+        }
+        (conds, format!("{column}{dir}"))
+    };
+    let filter = if conds.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {conds}")
+    };
+    let order = format!("{by}, {from}.{key}");
+    let keys = first_keys(dialect, from, key, &filter, &order, k);
+    Some(format!("{from}.{key} IN ({keys})"))
+}
+
+/// The condition that keeps the rows of [`Partial::head`]: the
+/// table's key among the first k keys, or the last k, of the rows
+/// the plan's conditions keep. `key` is the table's key column as
+/// the door's statements write it, quoted: the table's order is its
+/// key's, whatever the key's type, since the same database orders
+/// the whole read by it.
+pub fn head_rows_where(dialect: Option<Dialect>, partial: &Partial, key: &str) -> Option<String> {
+    let head = partial.head.as_ref()?;
+    let (from, k) = (&head.from, head.limit);
+    let dir = if head.last { " DESC" } else { "" };
+    let filter = if partial.where_sql.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", partial.where_sql)
+    };
+    let order = format!("{from}.{key}{dir}");
+    let keys = first_keys(dialect, from, key, &filter, &order, k);
+    Some(format!("{from}.{key} IN ({keys})"))
+}
+
+/// The statement of a table's first k keys under a filter and an
+/// order, in each dialect's own words for the first rows of a
+/// subquery. MySQL takes no limit in an `IN` subquery, and reads it
+/// through a derived table.
+fn first_keys(
+    dialect: Option<Dialect>,
+    from: &str,
+    key: &str,
+    filter: &str,
+    order: &str,
+    k: u64,
+) -> String {
+    match dialect {
+        Some(Dialect::Mssql) => {
+            format!("SELECT TOP ({k}) {from}.{key} FROM {from}{filter} ORDER BY {order}")
+        }
+        Some(Dialect::Oracle) => format!(
+            "SELECT {from}.{key} FROM {from}{filter} ORDER BY {order} FETCH FIRST {k} ROWS ONLY"
+        ),
+        Some(Dialect::MySql) => format!(
+            "SELECT quarb_top.k FROM (SELECT {from}.{key} AS k FROM {from}{filter} \
+             ORDER BY {order} LIMIT {k}) AS quarb_top"
+        ),
+        _ => format!("SELECT {from}.{key} FROM {from}{filter} ORDER BY {order} LIMIT {k}"),
+    }
 }
 
 /// Attempt a partial pushdown: `Some` when the query's leading row
@@ -951,7 +1473,7 @@ pub fn partial_pushdown_explained(
     quarb: &str,
     dialect: Option<Dialect>,
 ) -> Result<Partial, SqlError> {
-    partial_pushdown_with(quarb, dialect, false)
+    partial_pushdown_with(quarb, dialect, false, TableQuoting::default())
 }
 
 /// [`partial_pushdown_explained`] for an adapter that reads steps by
@@ -962,18 +1484,95 @@ pub fn partial_pushdown_explained(
 /// second navigation into the table, and a `<--` or `=>` scope that
 /// could list it.
 pub fn partial_pushdown_keyed(quarb: &str, dialect: Option<Dialect>) -> Result<Partial, SqlError> {
-    partial_pushdown_with(quarb, dialect, true)
+    partial_pushdown_with(quarb, dialect, true, TableQuoting::default())
+}
+
+/// [`partial_pushdown_explained`], or [`partial_pushdown_keyed`]
+/// where `keyed_steps`, with the name the condition's columns are
+/// written under ([`Partial::where_sql`]): the table's, as the
+/// door's own fetch writes it in its FROM (`quoting`).
+pub fn partial_pushdown_under(
+    quarb: &str,
+    dialect: Option<Dialect>,
+    keyed_steps: bool,
+    quoting: TableQuoting,
+) -> Result<Partial, SqlError> {
+    partial_pushdown_with(quarb, dialect, keyed_steps, quoting)
+}
+
+/// [`partial_pushdown_under`] with a reference in a leading
+/// comparison written as a semi-join ([`RefUse`]): the caller owes
+/// [`Partial::resolve_refs`] before the condition is sent.
+pub fn partial_pushdown_resolving(
+    quarb: &str,
+    dialect: Option<Dialect>,
+    keyed_steps: bool,
+    quoting: TableQuoting,
+) -> Result<Partial, SqlError> {
+    let arbor = QueryArbor::parse(quarb).map_err(|e| SqlError::Query(e.to_string()))?;
+    refuse_groups(&arbor)?;
+    let mut ex = Exporter::new(arbor, true, dialect, keyed_steps);
+    ex.refs_allowed = true;
+    ex.partial(quoting, false)
+}
+
+/// How a door's fetch writes a table's name in its FROM, and so the
+/// name a prefilter's condition may write the table's columns under.
+/// A plain name stands bare where the database reads the bare word
+/// as it reads the quoted one, and is quoted as the fetch quotes it
+/// everywhere else: under a bare `Books` PostgreSQL looks for
+/// `books`, and the condition would name a table the FROM does not
+/// have.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TableQuoting {
+    /// Double quotes, and a bare name is the quoted one whatever its
+    /// case (SQLite, DuckDB, Athena). Oracle's door too: the server
+    /// reads a bare name in upper case, and the arbor lists a name it
+    /// folded in lower case (the user's ruling of 2026-12-19, L45),
+    /// so the bare name is the one meant; a name that was written in
+    /// quotes there is in no plan's catalog, and none is written.
+    #[default]
+    Double,
+    /// Double quotes, and a bare name is read in lower case
+    /// (PostgreSQL).
+    DoubleLower,
+    /// Backticks, and a bare name keeps its case (MySQL, BigQuery).
+    Backtick,
+    /// Square brackets, and a bare name keeps its case (SQL Server).
+    Bracket,
+}
+
+impl TableQuoting {
+    /// The table's name as a condition writes it before a column.
+    pub fn name(self, table: &str) -> String {
+        let bare = is_plain_ident(table)
+            && match self {
+                TableQuoting::DoubleLower => !table.chars().any(|c| c.is_ascii_uppercase()),
+                TableQuoting::Double | TableQuoting::Backtick | TableQuoting::Bracket => true,
+            };
+        if bare {
+            return table.to_string();
+        }
+        match self {
+            TableQuoting::Double | TableQuoting::DoubleLower => {
+                format!("\"{}\"", table.replace('"', "\"\""))
+            }
+            TableQuoting::Backtick => format!("`{}`", table.replace('`', "``")),
+            TableQuoting::Bracket => format!("[{}]", table.replace(']', "]]")),
+        }
+    }
 }
 
 fn partial_pushdown_with(
     quarb: &str,
     dialect: Option<Dialect>,
     keyed_steps: bool,
+    quoting: TableQuoting,
 ) -> Result<Partial, SqlError> {
     let arbor = QueryArbor::parse(quarb).map_err(|e| SqlError::Query(e.to_string()))?;
     refuse_groups(&arbor)?;
     let mut ex = Exporter::new(arbor, true, dialect, keyed_steps);
-    ex.partial()
+    ex.partial(quoting, false)
 }
 
 /// Refuse a query carrying path-pattern groups: neither the SQL
@@ -1137,6 +1736,16 @@ struct PlanOrder {
 
 struct Exporter {
     arbor: QueryArbor,
+    /// Whether a reference in a comparison is written as a semi-join
+    /// for the caller to resolve ([`RefUse`]); refused otherwise.
+    refs_allowed: bool,
+    /// The references written so far.
+    refs: Vec<RefUse>,
+    /// The reference operand being read as a column of its far
+    /// table, with the name the far table stands under.
+    reference: Option<(NodeId, String)>,
+    /// The table a prefilter's conditions are written for.
+    near: Option<String>,
     notes: Vec<String>,
     /// `--lenient`, in the shown translation: write the nearest form
     /// and warn.
@@ -1157,11 +1766,20 @@ struct Exporter {
     /// What the comparisons assume of column types (see
     /// [`Pushdown::column_types`]).
     column_types: ColumnTypes,
-    /// Every column the query names, in the order met: what a count
-    /// that reads none of its input leaves for the catalog
-    /// ([`ColumnTypes::unread`]).
-    named: Vec<String>,
     from_sql: String,
+    /// In a strict plan over one table, the name every column of the
+    /// table is written under: the table's own, in a statement and
+    /// in a prefilter's condition. A database reads a bare word its
+    /// own way where the word is one of its values that take no
+    /// parentheses (`current_date`, `user`, `sysdate`), and a column
+    /// of that name was the clock to it: `SELECT current_date FROM
+    /// log` answered today's date for every row. Under the table's
+    /// name the word is the column, or the statement fails and the
+    /// query scans (the review of 2026-12-17, bridges B-P1). `None`
+    /// over a join, whose columns are written under a side's name
+    /// as they always were, and in the export, which prints a
+    /// statement for a reader.
+    own: Option<String>,
     join_sql: Option<String>,
     in_on: bool,
     /// The ordering a negated ordering is being written as: `<` for
@@ -1196,6 +1814,8 @@ struct Exporter {
     /// The distinct count's column where the count alone took it for
     /// numeric ([`Pushdown::text_unique`]).
     text_unique: Option<String>,
+    /// The names of the answer's columns ([`Pushdown::fields`]).
+    fields: Vec<String>,
 }
 
 impl Exporter {
@@ -1220,6 +1840,10 @@ impl Exporter {
     fn new(arbor: QueryArbor, strict: bool, dialect: Option<Dialect>, keyed_steps: bool) -> Self {
         Exporter {
             arbor,
+            refs_allowed: false,
+            refs: Vec::new(),
+            reference: None,
+            near: None,
             notes: Vec::new(),
             lenient: false,
             warnings: Vec::new(),
@@ -1230,8 +1854,8 @@ impl Exporter {
             join_table: None,
             join_every: false,
             column_types: ColumnTypes::default(),
-            named: Vec::new(),
             from_sql: String::new(),
+            own: None,
             join_sql: None,
             in_on: false,
             ordering_of: None,
@@ -1245,6 +1869,7 @@ impl Exporter {
             numeric_uses: std::collections::HashMap::new(),
             text_fold: None,
             text_unique: None,
+            fields: Vec::new(),
         }
     }
 
@@ -1278,7 +1903,9 @@ impl Exporter {
     }
 
     /// The partial-pushdown analysis (see [`partial_pushdown`]).
-    fn partial(&mut self) -> Result<Partial, SqlError> {
+    /// `top_rows`: the plan asked for is the one of a `top` or
+    /// `bottom` at the pipeline's head ([`top_rows_pushdown`]).
+    fn partial(&mut self, quoting: TableQuoting, top_rows: bool) -> Result<Partial, SqlError> {
         let root = self.arbor.root();
         let q = self
             .kid(root, "query")
@@ -1295,12 +1922,32 @@ impl Exporter {
             return Err(not_pushed(Refusal::Union, "a branch union".into()));
         }
         let (table, preds) = self.table_branch_lead(branches[0], self.keyed_steps)?;
+        let lead = branches[0];
+        // (the two steps of `/table/*`, which the reader above held)
+        let lead_steps: Vec<NodeId> = self.kids(lead, "step").into_iter().take(2).collect();
+        // A mark before the rows names the table, or the root: a
+        // read from it lists the rows the prefilter left.
+        self.row_marks(lead)?;
 
-        // Whole-query gates.
+        // Whole-query gates. The prefilter leaves the table with the
+        // rows its conditions keep, and the query runs again over
+        // them: it is the scan's only where nothing the query reads
+        // can tell that the other rows are away. The gates admit what
+        // is proved so and refuse the rest (the review of 2026-12-17,
+        // bridges R-1): a step downward (a child, a descendant) or,
+        // where steps are read by key, a crosslink; a path that
+        // begins on a row of the query, or with a child step by a
+        // name; a field that does not tell a node's place. A new axis
+        // or a new anchor is refused until it is admitted here.
         let all = self.walk_all(root);
         let mut table_mentions = 0;
         for n in &all {
             match self.kind(*n).as_str() {
+                "step" if lead_steps.contains(n) => {
+                    if self.prop_s(*n, "matcher") == table {
+                        table_mentions += 1;
+                    }
+                }
                 "step" => {
                     let axis = self.prop_s(*n, "axis");
                     // A crosslink, a resolution or a value match may
@@ -1338,10 +1985,26 @@ impl Exporter {
                             ));
                         }
                     }
+                    // Any other step goes downward, into what the
+                    // node it leaves holds: a row's cells and what
+                    // is grafted under them are the same under the
+                    // prefilter. A parent, an ancestor, a sibling,
+                    // `~` and `*//` reach the table's other rows
+                    // (`\/* @| count`, `>>*`, `*//name`).
+                    else if !matches!(axis.as_str(), "/" | "//" | "//?" | "//!") {
+                        return Err(not_pushed(
+                            Refusal::Condition,
+                            format!(
+                                "a step by '{axis}' could reach the rows the prefilter \
+                                 leaves out"
+                            ),
+                        ));
+                    }
                     if self.prop_s(*n, "matcher") == table {
                         table_mentions += 1;
                     }
                 }
+                "branch" | "path" | "context" => self.begins_clear_of(*n, lead)?,
                 "projection" if self.prop_s(*n, "kind") != "property" => {
                     return Err(not_pushed(
                         Refusal::Condition,
@@ -1349,6 +2012,25 @@ impl Exporter {
                          (:::n-rows, :index)"
                             .into(),
                     ));
+                }
+                // A core field after a pipe (`| :index`), in a
+                // predicate (`[:index = 3]`), or read through a node a
+                // value holds (`$.r:index`): the fields of a node's
+                // place answer among the rows that were fetched.
+                "field" | "through" => {
+                    let name = match self.kind(*n).as_str() {
+                        "field" => self.prop_s(*n, "name"),
+                        _ => self.prop_s(*n, "key"),
+                    };
+                    if FIELDS_OF_PLACE.contains(&name.as_str()) {
+                        return Err(not_pushed(
+                            Refusal::Condition,
+                            format!(
+                                "':{name}' would observe the filtering (a node's place among \
+                                 the rows that were fetched)"
+                            ),
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -1371,21 +2053,87 @@ impl Exporter {
         // ordinal predicate (index/range) ends the run:
         // predicates after it filter a positionally-selected
         // subsequence.
+        // Each column of a condition is written under the table's
+        // name ([`Exporter::own`]), as the door's fetch has it.
+        self.own = Some(quoting.name(&table));
+        self.near = Some(table.clone());
         let mut conds = Vec::new();
-        for p in preds {
+        // whether every predicate of the row step is in the
+        // conditions as the database takes it exactly
+        let mut exact = true;
+        // the cut that ends the row step's predicates, where one
+        // does: `[cond][..k]`, the first k of the rows the conditions
+        // keep (the rows of a table are one context)
+        let mut step_cut = None;
+        let last = preds.len().saturating_sub(1);
+        for (i, p) in preds.into_iter().enumerate() {
             if self.prop_s(p, "kind") != "expr" {
+                step_cut = self.cut_of(p).filter(|_| i == last);
+                exact = exact && step_cut.is_some();
                 break;
             }
+            let before = self.column_types.clone();
+            let refs_before = self.refs.len();
             match self.predicate_cond(p, None) {
                 Ok(c) => conds.push(c),
                 Err(_) => {
+                    exact = false;
+                    self.refs.truncate(refs_before);
+                    // (what the refused attempt noted of the columns'
+                    // types is not the statement's:
+                    // `strict_or_superset`)
+                    self.column_types = before;
                     if let Some(c) = self.prefilter_cond(p) {
                         conds.push(c);
                     }
                 }
             }
         }
-        if conds.is_empty() {
+        let (top, head) = if top_rows {
+            // (a text equality the database takes as a superset, and
+            // a condition on JSON, which the door has questions of
+            // its own for, are no exact conditions here)
+            let types = &self.column_types;
+            let exact = exact
+                && types.text_superset.is_empty()
+                && types.json.is_empty()
+                && types.json_keys.is_empty()
+                && types.json_asserted.is_empty()
+                && !types.json_children;
+            // The step's own cut comes before anything of the
+            // pipeline. A cut with no condition before it is left to
+            // the engine, which asks the source for a prefix itself.
+            let top = match step_cut {
+                None => self.top_rows(q, lead),
+                Some(_) => None,
+            };
+            let cut = match (step_cut, &top) {
+                (Some(cut), _) => Some(cut),
+                (None, None) => self.head_cut(q, lead),
+                (None, Some(_)) => None,
+            };
+            let head = cut.filter(|_| !conds.is_empty()).and_then(|(limit, last)| {
+                Some(HeadRows {
+                    from: self.own.clone()?,
+                    limit,
+                    last,
+                })
+            });
+            if !exact || (top.is_none() && head.is_none()) {
+                return Err(not_pushed(
+                    Refusal::Sort,
+                    "no 'top', 'bottom', sorted prefix or cut of the first or last rows at \
+                     the pipeline's head, over conditions the database takes exactly"
+                        .into(),
+                ));
+            }
+            (top, head)
+        } else {
+            (None, None)
+        };
+        // (a cut the plan was not asked for ends the leading run, as
+        // any ordinal predicate does)
+        if conds.is_empty() && top.is_none() {
             return Err(not_pushed(
                 Refusal::Nothing,
                 "no leading conditional predicates to push".into(),
@@ -1395,7 +2143,233 @@ impl Exporter {
             table,
             where_sql: conds.join(" AND "),
             column_types: self.column_types.clone(),
+            top,
+            head,
+            refs: std::mem::take(&mut self.refs),
+            far_tables: Vec::new(),
         })
+    }
+
+    /// The cut an ordinal predicate makes, where it keeps the first
+    /// k or the last k: how many, and whether the last. `[..k]` and
+    /// `[-k..]`, with no stride.
+    fn cut_of(&self, p: NodeId) -> Option<(u64, bool)> {
+        if self.prop_s(p, "kind") != "range" || self.prop(p, "stride").is_some() {
+            return None;
+        }
+        match (self.prop(p, "from"), self.prop(p, "to")) {
+            (None, Some(Value::Int(n))) if n > 0 => Some((n as u64, false)),
+            (Some(Value::Int(n)), None) if n < 0 => Some((n.unsigned_abs(), true)),
+            _ => None,
+        }
+    }
+
+    /// The cut at the pipeline's head over the rows of `/table/*`:
+    /// `@| [..k]`, `@| [-k..]`, `@| first`, `@| first(k)`, `@| last`
+    /// and `@| last(k)`, under no option.
+    fn head_cut(&self, q: NodeId, lead: NodeId) -> Option<(u64, bool)> {
+        if self.kids(lead, "step").len() != 2 || self.kid(lead, "projection").is_some() {
+            return None;
+        }
+        let pipe = self.kid(q, "pipeline")?;
+        let first = *self.arbor.children(pipe).first()?;
+        match self.kind(first).as_str() {
+            "select" => self.cut_of(*self.arbor.children(first).first()?),
+            "agg" if self.prop(first, "group").is_none() => {
+                let last = match self.prop_s(first, "name").as_str() {
+                    "first" => false,
+                    "last" => true,
+                    _ => return None,
+                };
+                match self.arbor.children(first).as_slice() {
+                    [] => Some((1, last)),
+                    [n] if self.kind(*n) == "literal" => match self.prop(*n, "value") {
+                        Some(Value::Int(k)) if k > 0 => Some((k as u64, last)),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The `top` or `bottom` at the pipeline's head, or the sort
+    /// with the cut of its first rows after it, where it is one over
+    /// the rows of `/table/*` by one column of the table
+    /// ([`TopRows`]): the plan's conditions for the command
+    /// ([`plan_top`](Self::plan_top), [`plan_sort`](Self::plan_sort)),
+    /// with the rows for its answer. The key is held to a numeric
+    /// column, as a plan's sort is.
+    fn top_rows(&mut self, q: NodeId, lead: NodeId) -> Option<TopRows> {
+        if self.kids(lead, "step").len() != 2 || self.kid(lead, "projection").is_some() {
+            return None;
+        }
+        let pipe = self.kid(q, "pipeline")?;
+        let first = *self.arbor.children(pipe).first()?;
+        if self.kind(first) != "agg" || self.prop(first, "group").is_some() {
+            return None;
+        }
+        let name = self.prop_s(first, "name");
+        let kids = self.arbor.children(first);
+        // the operand that is the key, the direction, the count,
+        // and whether a null key is kept
+        let (key, desc, k, nulls_last) = match name.as_str() {
+            "top" | "bottom" => {
+                if kids.len() != 2 {
+                    return None;
+                }
+                let count = (self.kind(kids[0]) == "literal")
+                    .then(|| self.prop(kids[0], "value"))
+                    .flatten();
+                let Some(Value::Int(k)) = count else {
+                    return None;
+                };
+                (kids[1], name == "top", k, false)
+            }
+            // a sorted prefix: the sort, then the cut of its first
+            // rows, under no option but the direction's
+            "sort_by" => {
+                let (&key, options) = kids.split_first()?;
+                let mut desc = false;
+                for &o in options {
+                    let named = (self.kind(o) == "option").then(|| self.prop_s(o, "name"));
+                    match named.as_deref() {
+                        Some("--desc" | "-d") => desc = true,
+                        _ => return None,
+                    }
+                }
+                let cut = *self.arbor.children(pipe).get(1)?;
+                if self.kind(cut) != "select" {
+                    return None;
+                }
+                (key, desc, self.first_rows(cut).ok()?, true)
+            }
+            _ => return None,
+        };
+        if k < 1 {
+            return None;
+        }
+        let column = self.column_operand(key)?;
+        let before = self.column_types.clone();
+        let Ok(key_sql) = self.operand(key, None) else {
+            self.column_types = before;
+            return None;
+        };
+        let compared = self.column_types.asked().contains(&column);
+        self.assume_numeric(Some(column.clone()));
+        Some(TopRows {
+            from: self.own.clone()?,
+            column,
+            key_sql,
+            compared,
+            desc,
+            limit: k as u64,
+            nulls_last,
+        })
+    }
+
+    /// Whether the path `p` (a `branch`, a `path`, a `context`) begins
+    /// where no row the prefilter left out can be reached from, for
+    /// [`partial`](Self::partial)'s gate. Its steps are held one by
+    /// one there (downward, or a crosslink read by key); this is
+    /// where the first of them starts.
+    ///
+    /// A path begins on a row of the query for certain in three
+    /// places: the query's own branch after `/table/*`, a path
+    /// standing in a predicate of that branch, and a read of a bound
+    /// row (`$$1/…`). Any step downward is admitted there. Anywhere
+    /// else the path may begin at the root: an anchored path does,
+    /// and so does a relative one on a thread that stands on no node
+    /// (`… @| count | %(all = (/*/* @| count))` counted the rows of
+    /// every table, 6 under the prefilter and 9 scanned). Such a path
+    /// is admitted where its first step is a child step by a name:
+    /// from the root that is another table (the filtered one is
+    /// counted by its name), from a row a cell. A path from a node
+    /// read by its id, or from an end of the edge that was walked
+    /// (the source of a child step is the table), is refused.
+    fn begins_clear_of(&self, p: NodeId, lead: NodeId) -> Result<(), SqlError> {
+        // (`$$` with no number is the thread's own node, as a
+        // relative path's start is)
+        let bound_row = self.kind(p) == "context" && self.prop(p, "index").is_some();
+        if p == lead || bound_row {
+            return Ok(());
+        }
+        for anchor in ["node-id", "edge-end"] {
+            if self.prop(p, anchor).is_some() {
+                return Err(not_pushed(
+                    Refusal::Condition,
+                    "a path from a node read by its id or from an edge's end could reach \
+                     the rows the prefilter leaves out"
+                        .into(),
+                ));
+            }
+        }
+        const ANCHORS: [&str; 7] = [
+            "anchored",
+            "mark",
+            "mark-index",
+            "mark-top",
+            "mark-back",
+            "marks-all",
+            "marks-name",
+        ];
+        let anchored = ANCHORS.iter().any(|a| self.prop(p, a).is_some());
+        if !anchored && self.stands_in_predicate_of(p, lead) {
+            return Ok(());
+        }
+        // the first thing walked: a step, or what stands for one (a
+        // group, a parameter, an expansion)
+        let first = self.arbor.children(p).into_iter().find(|c| {
+            matches!(
+                self.kind(*c).as_str(),
+                "step" | "group" | "param" | "expansion"
+            )
+        });
+        let Some(first) = first else {
+            return Ok(());
+        };
+        if self.kind(first) == "step" {
+            let axis = self.prop_s(first, "axis");
+            // A step by another axis is refused as the step it is; a
+            // crosslink is held there too (from the root it leads
+            // nowhere, from a row it is read by key).
+            if !matches!(axis.as_str(), "/" | "//" | "//?" | "//!") {
+                return Ok(());
+            }
+            if axis == "/" && self.prop_s(first, "matcher-kind") == "name" {
+                return Ok(());
+            }
+        }
+        Err(not_pushed(
+            Refusal::Condition,
+            "a path that may begin at the root and does not begin with a name could reach \
+             the filtered table"
+                .into(),
+        ))
+    }
+
+    /// Whether the path `p` is an operand of a predicate of the
+    /// branch `lead`, with nothing between the two but the predicate's
+    /// own operators: it is read on the node the predicate tests. A
+    /// pipe, a call or a subcontext on the way may move the thread or
+    /// reduce it, and the path is then not known to begin there.
+    fn stands_in_predicate_of(&self, p: NodeId, lead: NodeId) -> bool {
+        let mut at = p;
+        let mut in_predicate = false;
+        while let Some(up) = self.arbor.parent(at) {
+            if up == lead {
+                return in_predicate;
+            }
+            match self.kind(up).as_str() {
+                "predicate" => in_predicate = true,
+                "step" | "group" | "alt" | "compare" | "chain" | "and" | "or" | "not"
+                | "parens" | "arith" | "neg" | "concat" | "coalesce" => {}
+                _ => return false,
+            }
+            at = up;
+        }
+        false
     }
 
     /// The relaxed prefilter for one refused conditional predicate:
@@ -1407,16 +2381,32 @@ impl Exporter {
             .arbor
             .children(p)
             .into_iter()
-            .filter_map(|c| {
-                self.pred_expr(c, None)
-                    .ok()
-                    .or_else(|| self.prefilter_expr(c))
-            })
+            .filter_map(|c| self.strict_or_superset(c))
             .collect();
         if parts.is_empty() {
             None
         } else {
             Some(parts.join(" AND "))
+        }
+    }
+
+    /// One conjunct of a relaxed prefilter: its strict form where it
+    /// translates, else its superset form. What the strict writer
+    /// noted of the columns' types before it refused is not kept: the
+    /// statement holds nothing of that attempt, and a superset form
+    /// notes what it asks itself. (The notes stayed. SQL Server's
+    /// superset of a text equality, `col = 'x'` under the collation,
+    /// was so held to a text compared exactly, which no column of
+    /// that server is: where the catalog is asked the prefilter was
+    /// declined.)
+    fn strict_or_superset(&mut self, c: NodeId) -> Option<String> {
+        let before = self.column_types.clone();
+        match self.pred_expr(c, None) {
+            Ok(sql) => Some(sql),
+            Err(_) => {
+                self.column_types = before;
+                self.prefilter_expr(c)
+            }
         }
     }
 
@@ -1446,13 +2436,13 @@ impl Exporter {
                     .json_path_loose(e)
                     .or_else(|| self.json_property_path(e))?;
                 self.note_json_column(e, &col);
-                let probe = json_type_probe(dialect, None, &col, &path)?;
+                let probe = json_type_probe(dialect, self.own.as_deref(), &col, &path)?;
                 if keyed {
                     self.note_json_key(&col, &path);
                 }
                 Some(json_valid_guard(
                     dialect,
-                    None,
+                    self.own.as_deref(),
                     &col,
                     format!("{probe} IS NOT NULL"),
                 ))
@@ -1465,11 +2455,7 @@ impl Exporter {
                     .arbor
                     .children(e)
                     .into_iter()
-                    .map(|c| {
-                        self.pred_expr(c, None)
-                            .ok()
-                            .or_else(|| self.prefilter_expr(c))
-                    })
+                    .map(|c| self.strict_or_superset(c))
                     .collect();
                 if kind == "or" {
                     let sides: Option<Vec<String>> = sides.into_iter().collect();
@@ -1554,6 +2540,13 @@ impl Exporter {
                         if plain {
                             let l = self.operand(kids[ci], None).ok()?;
                             let r = self.operand(kids[li], None).ok()?;
+                            // (a number column would be asked to
+                            // convert the text, and refuse it)
+                            if let Some(column) = self.column_operand(kids[ci])
+                                && !self.column_types.text_superset.contains(&column)
+                            {
+                                self.column_types.text_superset.push(column);
+                            }
                             return Some(format!("{l} = {r}"));
                         }
                     }
@@ -1626,15 +2619,15 @@ impl Exporter {
             if owner.is_empty() {
                 return None;
             }
-            let probe = json_type_probe(d, None, col, owner)?;
+            let probe = json_type_probe(d, self.own.as_deref(), col, owner)?;
             return Some(json_valid_guard(
                 d,
-                None,
+                self.own.as_deref(),
                 col,
                 format!("{probe} IS NOT NULL"),
             ));
         }
-        let ty = json_type_probe(d, None, col, path)?;
+        let ty = json_type_probe(d, self.own.as_deref(), col, path)?;
         let numeric_lit = raw.trim().parse::<f64>().is_ok_and(|f| f.is_finite())
             && (lit_ty != "text" || !raw.trim().is_empty());
         if numeric_lit {
@@ -1645,16 +2638,16 @@ impl Exporter {
             let lit = raw.trim();
             match d {
                 Dialect::Sqlite => {
-                    let ex = json_extract(d, None, col, path);
+                    let ex = json_extract(d, self.own.as_deref(), col, path);
                     Some(json_valid_guard(
                         d,
-                        None,
+                        self.own.as_deref(),
                         col,
                         format!("({ex} {op} {lit} OR {ty} IN ('text', 'array'))"),
                     ))
                 }
                 Dialect::Postgres => {
-                    let text = json_extract(d, None, col, path);
+                    let text = json_extract(d, self.own.as_deref(), col, path);
                     Some(format!(
                         "(CASE WHEN {ty} = 'number' THEN ({text})::float8 {op} {lit} \
                          WHEN {ty} IN ('string', 'array') THEN true ELSE false END)"
@@ -1668,10 +2661,10 @@ impl Exporter {
             }
             match d {
                 Dialect::Sqlite => {
-                    let ex = json_extract(d, None, col, path);
+                    let ex = json_extract(d, self.own.as_deref(), col, path);
                     Some(json_valid_guard(
                         d,
-                        None,
+                        self.own.as_deref(),
                         col,
                         format!("({ex} {op} '{raw}' OR {ty} = 'array')"),
                     ))
@@ -1681,7 +2674,7 @@ impl Exporter {
                 // fewer); ordering runs into collation, as in the
                 // child form.
                 Dialect::Postgres if op == "=" => {
-                    let text = json_extract(d, None, col, path);
+                    let text = json_extract(d, self.own.as_deref(), col, path);
                     Some(format!(
                         "(CASE WHEN {ty} = 'string' THEN {text} = '{raw}' \
                          WHEN {ty} = 'array' THEN true ELSE false END)"
@@ -1712,10 +2705,10 @@ impl Exporter {
         // literal — including JSON null and cross-typed values —
         // so its floor is existence.
         if op == "!=" {
-            let probe = json_type_probe(d, None, col, path)?;
+            let probe = json_type_probe(d, self.own.as_deref(), col, path)?;
             return Some(json_valid_guard(
                 d,
-                None,
+                self.own.as_deref(),
                 col,
                 format!("{probe} IS NOT NULL"),
             ));
@@ -1737,11 +2730,11 @@ impl Exporter {
                 // the graft may coerce them, the server must not
                 // drop them.
                 Dialect::Sqlite => {
-                    let ex = json_extract(d, None, col, path);
-                    let ty = json_type_probe(d, None, col, path)?;
+                    let ex = json_extract(d, self.own.as_deref(), col, path);
+                    let ty = json_type_probe(d, self.own.as_deref(), col, path)?;
                     Some(json_valid_guard(
                         d,
-                        None,
+                        self.own.as_deref(),
                         col,
                         format!("({ex} {op} {lit} OR {ty} = 'text')"),
                     ))
@@ -1750,8 +2743,8 @@ impl Exporter {
                 // exactly, so the cast parses the same decimal.
                 // Strings escape; everything else can't match.
                 Dialect::Postgres => {
-                    let text = json_extract(d, None, col, path);
-                    let ty = json_type_probe(d, None, col, path)?;
+                    let text = json_extract(d, self.own.as_deref(), col, path);
+                    let ty = json_type_probe(d, self.own.as_deref(), col, path)?;
                     Some(format!(
                         "(CASE WHEN {ty} = 'number' THEN ({text})::float8 {op} {lit} \
                          WHEN {ty} = 'string' THEN true ELSE false END)"
@@ -1770,8 +2763,13 @@ impl Exporter {
                 // them (extras, re-checked) and `>` drops them
                 // (the graft refuses to order Str against them).
                 Dialect::Sqlite => {
-                    let ex = json_extract(d, None, col, path);
-                    Some(json_valid_guard(d, None, col, format!("{ex} {op} '{raw}'")))
+                    let ex = json_extract(d, self.own.as_deref(), col, path);
+                    Some(json_valid_guard(
+                        d,
+                        self.own.as_deref(),
+                        col,
+                        format!("{ex} {op} '{raw}'"),
+                    ))
                 }
                 // Text ordering elsewhere runs into collation; the
                 // engine keeps those.
@@ -1789,6 +2787,7 @@ impl Exporter {
     /// trait the graft is declared on the step and holds on both
     /// roads.
     fn note_json_column(&mut self, o: NodeId, col: &str) {
+        self.note_named(col);
         let declared_on_step = self.kids(o, "step").first().is_some_and(|s| {
             self.kids(*s, "trait").iter().any(|t| {
                 matches!(self.prop(*t, "alts"), Some(Value::List(alts))
@@ -1797,6 +2796,9 @@ impl Exporter {
         });
         if !declared_on_step && !self.column_types.json.iter().any(|c| c == col) {
             self.column_types.json.push(col.to_string());
+        }
+        if declared_on_step && !self.column_types.json_asserted.iter().any(|c| c == col) {
+            self.column_types.json_asserted.push(col.to_string());
         }
         // The child form (the bare `::`, or no projection): what the
         // property reading leaves empty.
@@ -1831,28 +2833,50 @@ impl Exporter {
         if steps.len() < 2 {
             return None;
         }
-        let mut names = Vec::with_capacity(steps.len());
-        for s in &steps {
+        let mut names = self.plain_steps(&steps)?;
+        let col = names.remove(0);
+        Some((col, names))
+    }
+
+    /// The names of a path of plain steps into a column: the one
+    /// reader of what a plan may take of a step (the review of
+    /// 2026-12-17, bridges R-2). Every step is a child step by a
+    /// plain object key (no array index, no character that would
+    /// need a dialect's path escaping), with no predicate and no
+    /// trait. A trait is a filter on the step, and a plan has no
+    /// word for one: `[/payload<xml>/city:: = "Troy"]` was written
+    /// as the JSON read of the column, and `/who<list>/name` as the
+    /// read of an object (B-P5). The one trait a plan reads is
+    /// `<json>` alone on the first step, the notation the path
+    /// declares for its column ([`note_json_column`]). `None` for
+    /// any other step: the condition stays with the engine.
+    ///
+    /// [`note_json_column`]: Self::note_json_column
+    fn plain_steps(&self, steps: &[NodeId]) -> Option<Vec<String>> {
+        let mut names = Vec::with_capacity(steps.len() + 1);
+        for (at, s) in steps.iter().enumerate() {
             if self.prop_s(*s, "axis") != "/"
                 || self.prop_s(*s, "matcher-kind") != "name"
                 || self.kid(*s, "predicate").is_some()
             {
                 return None;
             }
+            let traits = self.kids(*s, "trait");
+            let json_alone = at == 0
+                && traits.len() == 1
+                && matches!(self.prop(traits[0], "alts"), Some(Value::List(alts))
+                    if alts.len() == 1
+                        && alts.iter().all(|a| matches!(a, Value::Str(x) if x == "json")));
+            if !traits.is_empty() && !json_alone {
+                return None;
+            }
             let name = self.prop_s(*s, "matcher");
-            let plain = !name.is_empty()
-                && name
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !plain {
+            if !plain_key(&name) {
                 return None;
             }
             names.push(name);
         }
-        let col = names.remove(0);
-        Some((col, names))
+        Some(names)
     }
 
     fn walk_all(&self, n: NodeId) -> Vec<NodeId> {
@@ -2017,6 +3041,7 @@ impl Exporter {
             let (table, preds) = self.table_branch(branches[0])?;
             self.from_marks = self.row_marks(branches[0])?;
             sel.from = self.sql_ident(&table, "table name")?;
+            self.own = self.strict.then(|| sel.from.clone());
             self.from_table = table;
             for p in preds {
                 let cond = self.predicate_cond(p, None)?;
@@ -2027,6 +3052,7 @@ impl Exporter {
             if let Some(proj) = self.kid(branches[0], "projection") {
                 let name = self.projection_col(proj)?;
                 let col = self.column_ident(&name)?;
+                let col = self.own_column(col);
                 sel.select.push(col.clone());
                 projected = Some((col, name));
             }
@@ -2053,6 +3079,7 @@ impl Exporter {
             }
             _ => None,
         };
+        self.fields = field_names(&sel.select);
         Ok(sel.render())
     }
 
@@ -2094,6 +3121,14 @@ impl Exporter {
                 Refusal::Walk,
                 "a predicate on the table step".into(),
             ));
+        }
+        // A trait is a filter on its step, and the statement has no
+        // word for one: `/orders/*<nosuch> @| count` was `SELECT
+        // COUNT(*) FROM orders`, 7 where the scan answers 0, and
+        // `/orders<nosuch>/*[::id < 3]::id` two rows where it
+        // answers none (the review of 2026-12-17, bridges B-P5).
+        if self.kid(t, "trait").is_some() || self.kid(rows, "trait").is_some() {
+            return Err(not_pushed(Refusal::Walk, "a trait filter on a step".into()));
         }
         Ok((self.prop_s(t, "matcher"), self.kids(rows, "predicate")))
     }
@@ -2168,6 +3203,93 @@ impl Exporter {
         Ok(parts.join(" AND "))
     }
 
+    /// The one operand of a comparison that is a reference read,
+    /// `::fk-->::col`: a path of one resolution step by a property,
+    /// with no condition or trait on it, from the row under test,
+    /// and a property read after it. None where neither operand is
+    /// one, or both are.
+    fn reference_operand(&self, e: NodeId) -> Option<NodeId> {
+        const ANCHORS: [&str; 9] = [
+            "anchored",
+            "mark",
+            "mark-index",
+            "mark-top",
+            "mark-back",
+            "marks-all",
+            "marks-name",
+            "node-id",
+            "edge-end",
+        ];
+        let is_reference = |o: &NodeId| {
+            let o = *o;
+            if self.kind(o) != "path" || ANCHORS.iter().any(|a| self.prop(o, a).is_some()) {
+                return false;
+            }
+            let steps = self.kids(o, "step");
+            let [step] = steps.as_slice() else {
+                return false;
+            };
+            self.prop_s(*step, "axis") == "-->"
+                && self.prop(*step, "property").is_some()
+                && self.prop_s(*step, "matcher-kind") == "any"
+                && self.kid(*step, "predicate").is_none()
+                && self.kid(*step, "trait").is_none()
+                && self.arbor.children(o).len() == 2
+                && self
+                    .kid(o, "projection")
+                    .is_some_and(|p| self.prop_s(p, "kind") == "property")
+        };
+        let kids = self.arbor.children(e);
+        let mut found = kids.iter().filter(|o| is_reference(o));
+        match (found.next(), found.next()) {
+            (Some(o), None) => Some(*o),
+            _ => None,
+        }
+    }
+
+    /// The comparison `e`, whose operand `reference` is a reference
+    /// read, as a semi-join ([`RefUse`]): the comparison is written
+    /// as one of the far table's column, under the name the far
+    /// table stands under, and wrapped in the EXISTS that joins the
+    /// far key to the column that refers.
+    fn semi_join(
+        &mut self,
+        e: NodeId,
+        reference: NodeId,
+        qual: Option<&str>,
+    ) -> Result<String, SqlError> {
+        let step = self.kids(reference, "step")[0];
+        let column = self.prop_s(step, "property");
+        let near = self
+            .near
+            .clone()
+            .or_else(|| (!self.from_table.is_empty()).then(|| self.from_table.clone()));
+        let Some(near) = near else {
+            return Err(not_pushed(
+                Refusal::Resolution,
+                "a '-->' resolution chain outside the conditions of the query's own table".into(),
+            ));
+        };
+        let refers = self.column_ident(&column)?;
+        let refers = self.own_column(refers);
+        let slot = self.refs.len() + 1;
+        let alias = format!("quarb_r{slot}");
+        self.reference = Some((reference, alias.clone()));
+        let cond = self.pred_expr(e, qual);
+        self.reference = None;
+        let cond = cond?;
+        self.refs.push(RefUse {
+            table: near,
+            column,
+            slot,
+        });
+        Ok(format!(
+            "EXISTS (SELECT 1 FROM {} {alias} WHERE {alias}.{} = {refers} AND {cond})",
+            ref_place('T', slot),
+            ref_place('K', slot)
+        ))
+    }
+
     /// A condition beneath a negation inside a join's bracket, in
     /// SQL whose three truth values are the engine's there. The
     /// engine reads a key comparison (one that reads the other side
@@ -2206,6 +3328,22 @@ impl Exporter {
     }
 
     fn pred_expr(&mut self, e: NodeId, qual: Option<&str>) -> Result<String, SqlError> {
+        // A comparison of a reference, `::fk-->::col op …`: a
+        // semi-join. (A negated ordering is first turned into the
+        // negation of its ordering below, and the EXISTS is written
+        // for the ordering: the negation stands outside it, as the
+        // engine's does.)
+        if self.refs_allowed
+            && self.reference.is_none()
+            && qual.is_none()
+            && !self.in_on
+            && self.kind(e) == "compare"
+            && (self.ordering_of.is_some()
+                || !matches!(self.prop_s(e, "op").as_str(), "!<" | "!<=" | "!>" | "!>="))
+            && let Some(reference) = self.reference_operand(e)
+        {
+            return self.semi_join(e, reference, qual);
+        }
         match self.kind(e).as_str() {
             "and" | "or" => {
                 let op = self.kind(e).to_uppercase();
@@ -2248,13 +3386,17 @@ impl Exporter {
                     .into_iter()
                     .map(|c| self.pred_expr(c, qual))
                     .collect::<Result<_, _>>()?;
-                if self.strict {
-                    return Ok(format!(
-                        "(CASE WHEN {} THEN 0 ELSE 1 END = 1)",
-                        inner.join(" AND ")
-                    ));
-                }
-                Ok(format!("NOT ({})", inner.join(" AND ")))
+                // (The shown translation writes the same form. It
+                // wrote the bare `NOT (…)`, which loses the row with a
+                // NULL beneath the negation: `[!(::g = "a" || ::n =
+                // 3)]` answered five ids from the statement shown
+                // where the query answers six. The CASE form is
+                // portable, so it is the exact form in both modes.
+                // The review of 2026-12-17, bridges-sql B-ES1.)
+                Ok(format!(
+                    "(CASE WHEN {} THEN 0 ELSE 1 END = 1)",
+                    inner.join(" AND ")
+                ))
             }
             "parens" => {
                 let inner: Vec<String> = self
@@ -2391,10 +3533,11 @@ impl Exporter {
                                 ));
                             }
                             let lit = self.operand(kids[li], qual)?;
-                            let extract = json_extract(dialect, qual, &col, &path);
+                            let under = self.under(qual);
+                            let extract = json_extract(dialect, under.as_deref(), &col, &path);
                             return Ok(json_valid_guard(
                                 dialect,
-                                qual,
+                                under.as_deref(),
                                 &col,
                                 format!("{extract} = {lit}"),
                             ));
@@ -2445,13 +3588,14 @@ impl Exporter {
                                 ));
                             }
                             let lit = self.operand(kids[li], qual)?;
-                            let qcol = match qual {
+                            let under = self.under(qual);
+                            let qcol = match &under {
                                 Some(q) => format!("{q}.{col}"),
                                 None => col.clone(),
                             };
                             let at = format!("'$.{}'", path.join("."));
                             let ty = format!("json_type({qcol}, {at})");
-                            let ex = json_extract(dialect, qual, &col, &path);
+                            let ex = json_extract(dialect, under.as_deref(), &col, &path);
                             // (a key of the driving table's column:
                             // the questions are asked of that table)
                             if qual.is_none() {
@@ -2459,7 +3603,7 @@ impl Exporter {
                             }
                             return Ok(json_valid_guard(
                                 dialect,
-                                qual,
+                                under.as_deref(),
                                 &col,
                                 format!(
                                     "(({ty} = 'text' AND {ex} = {lit}) OR ({ty} = 'array' \
@@ -2491,11 +3635,28 @@ impl Exporter {
                                 // the note promised "the partial
                                 // prefilter" of a shape that sends
                                 // none; the review of 2026-11-26, A30)
-                                "a JSON-path comparison pushes whole only as \
-                                 fixed-path string equality (a comparison with \
-                                 a number reads the other side as a number, and \
-                                 no extractor does that)"
-                                    .into(),
+                                //
+                                // (and the number's reason is given
+                                // where a number is compared: `!=
+                                // "Troy"` was told of a number too)
+                                if [kids[0], kids[1]].iter().any(|&k| {
+                                    self.kind(k) == "literal"
+                                        && matches!(
+                                            self.prop_s(k, "type").as_str(),
+                                            "int" | "float"
+                                        )
+                                }) {
+                                    "a JSON-path comparison pushes whole only as \
+                                     fixed-path string equality (a comparison with \
+                                     a number reads the other side as a number, and \
+                                     no extractor does that)"
+                                        .into()
+                                } else {
+                                    "a JSON-path comparison pushes whole only as \
+                                     fixed-path string equality, '=' against a text \
+                                     at a path of names"
+                                        .into()
+                                },
                             ));
                         }
                     }
@@ -2568,6 +3729,27 @@ impl Exporter {
                             (a, b) => {
                                 self.assume_numeric(a);
                                 self.assume_numeric(b);
+                            }
+                        }
+                        // SQLite compares a whole number with a
+                        // float exactly, the engine as two floats:
+                        // every two columns the comparison reads are
+                        // held to one kind ([`ColumnTypes::one_kind`]).
+                        if self.dialect == Some(Dialect::Sqlite) {
+                            let mut columns = Vec::new();
+                            for k in [kids[0], kids[1]] {
+                                self.plain_columns(k, &mut columns);
+                            }
+                            for (i, a) in columns.iter().enumerate() {
+                                for b in &columns[i + 1..] {
+                                    let held = &mut self.column_types.one_kind;
+                                    if !held
+                                        .iter()
+                                        .any(|p| (&p.0, &p.1) == (a, b) || (&p.0, &p.1) == (b, a))
+                                    {
+                                        held.push((a.clone(), b.clone()));
+                                    }
+                                }
                             }
                         }
                         self.column_types.columns_compared = true;
@@ -2807,7 +3989,47 @@ impl Exporter {
                         _ => {}
                     }
                 }
-                Ok(match op.as_str() {
+                // SQLite compares a whole number with a float
+                // exactly, and the engine as two floats. A whole
+                // literal that no float holds, against a column, is
+                // therefore written twice: as it stands for the
+                // values that are no floats, and as the float nearest
+                // it for those that are, which is what the engine
+                // compares a float with. (`[::r = 9007199254740993]`
+                // over a float column found the rows of
+                // 9007199254740992.0 scanned and none by the plan:
+                // the review of 2026-12-17, bridges-sql B-P3.) Each
+                // half keeps its own comparison on the column, so a
+                // key looked up by a 64-bit id is still found by its
+                // index.
+                let split = match self.dialect {
+                    Some(Dialect::Sqlite) => {
+                        [(0usize, 1usize), (1, 0)].into_iter().find_map(|(ci, li)| {
+                            self.column_operand(kids[ci])?;
+                            if self.kind(kids[li]) != "literal" {
+                                return None;
+                            }
+                            match self.prop(kids[li], "value") {
+                                Some(Value::Int(n)) if (n as f64) as i128 != n as i128 => {
+                                    Some((ci, n))
+                                }
+                                _ => None,
+                            }
+                        })
+                    }
+                    _ => None,
+                };
+                // (the literal's place in what is written below)
+                const HOLE: &str = "\u{0}";
+                let (written_l, written_r, split) = match split {
+                    Some((0, n)) => (l.clone(), HOLE.to_string(), Some((l.clone(), r.clone(), n))),
+                    Some((_, n)) => (HOLE.to_string(), r.clone(), Some((r.clone(), l.clone(), n))),
+                    None => (l.clone(), r.clone(), None),
+                };
+                // (what the forms below write: `nullable` keeps the
+                // two sides as they are)
+                let (l, r) = (&written_l, &written_r);
+                let plain = match op.as_str() {
                     // Two NULLs are equal in Quarb (`value_eq`), and
                     // SQL's `=` is UNKNOWN for them: an equality of
                     // two columns says the second case too. (It was
@@ -2907,6 +4129,18 @@ impl Exporter {
                             format!("the '{other}' comparison"),
                         ));
                     }
+                };
+                Ok(match split {
+                    Some((column, whole, n)) => {
+                        let float = Value::Float(n as f64).to_string();
+                        format!(
+                            "((typeof({column}) <> 'real' AND {}) OR (typeof({column}) = 'real' \
+                             AND {}))",
+                            plain.replace(HOLE, &whole),
+                            plain.replace(HOLE, &float)
+                        )
+                    }
+                    None => plain,
                 })
             }
             // A bare truthy operand.
@@ -2955,22 +4189,66 @@ impl Exporter {
                         Ok(format!("'{}'", s.replace('\'', "''")))
                     }
                     "null" => Ok("NULL".to_string()),
+                    // A float at or past 2^53 holds no whole number
+                    // exactly. The engine compares an integer with a
+                    // float as two doubles, and a database compares
+                    // them exactly: `[::n = 9223372036854775808]`
+                    // found the row of 9223372036854775807 scanned
+                    // and none by the plan, and `[::n =
+                    // 9007199254740992.0]` two rows scanned and one
+                    // by the plan (the review of 2026-12-17,
+                    // bridges-sql B-P3; the JSON prefilter has had
+                    // the rule). A whole number written as one is an
+                    // integer on both sides, and is pushed.
+                    _ if self.strict
+                        && matches!(v, Value::Float(f) if f.abs() >= 9_007_199_254_740_992.0) =>
+                    {
+                        Err(mismatch(
+                            Refusal::Type,
+                            "a float at or past 2^53: the engine compares a whole number with \
+                             it as two doubles, and the database compares them exactly"
+                                .into(),
+                        ))
+                    }
                     _ => Ok(v.to_string()),
                 }
             }
             "path" => {
+                // the reference a semi-join is being written for:
+                // the far table's column, under the far table's name
+                if let Some((reference, alias)) = self.reference.clone()
+                    && reference == o
+                {
+                    let p = self.kid(o, "projection").ok_or_else(|| {
+                        not_pushed(Refusal::Operator, "an empty path operand".into())
+                    })?;
+                    let col = self.projection_col(p)?;
+                    let col = self.column_ident(&col)?;
+                    return Ok(format!("{alias}.{col}"));
+                }
                 if self.kid(o, "step").is_some() {
                     // A step here is either navigation (refused) or
                     // a resolution chain (refused with the reason).
                     let s = self.kids(o, "step")[0];
                     if self.prop_s(s, "axis") == "-->" {
-                        return Err(not_pushed(
-                            Refusal::Resolution,
+                        // Where the caller resolves references
+                        // against a catalog, the one this is was no
+                        // plain comparison's: the reason says what a
+                        // plan does follow. Elsewhere (the shown
+                        // translation, a door that asks no catalog)
+                        // the planner has the query alone.
+                        let reason = if self.refs_allowed {
+                            "a '-->' resolution outside what a plan follows, which is one \
+                             reference of one step, compared in a condition of the query's \
+                             own table (a chain, a condition on the step, arithmetic over \
+                             it and two references in one comparison stay with the engine) \
+                             — spell the join with '<=>' to export it"
+                        } else {
                             "a '-->' resolution chain: the foreign-key targets live in \
                              the schema, not the query — spell the join with '<=>' to \
                              export it"
-                                .into(),
-                        ));
+                        };
+                        return Err(not_pushed(Refusal::Resolution, reason.into()));
                     }
                     return Err(not_pushed(
                         Refusal::Resolution,
@@ -3015,7 +4293,7 @@ impl Exporter {
                         } else {
                             match qual {
                                 Some(q) => format!("{q}.{col}"),
-                                None => col,
+                                None => self.own_column(col),
                             }
                         });
                     }
@@ -3026,7 +4304,7 @@ impl Exporter {
                 }
                 Ok(match qual {
                     Some(q) => format!("{q}.{col}"),
-                    None => col,
+                    None => self.own_column(col),
                 })
             }
             "context" => {
@@ -3167,8 +4445,38 @@ impl Exporter {
                 let r = self.operand(kids[1], qual)?;
                 Ok(match op.as_str() {
                     "+" | "-" | "*" => format!("({l} {op} {r})"),
-                    "div" => format!("({l} / {r})"),
-                    "mod" => format!("({l} % {r})"),
+                    // The shown translation names no dialect, and
+                    // the float type the exact form casts to is the
+                    // dialect's (above): the bare `/` truncates two
+                    // whole numbers in some dialects and not in
+                    // others, so it is refused naming `--lenient` and
+                    // written under it (lang's reading of 2026-12-18;
+                    // it was written with no word, `::n / 2` 5 where
+                    // the query answers 5.0 and 2.5 for 5. The review
+                    // of 2026-12-17, bridges-sql B-ES1).
+                    "div" => {
+                        self.differs(
+                            d::DIVISION_NOT_TRANSLATED,
+                            "a division: SQL's '/' between two whole numbers truncates in \
+                             some dialects (SQLite and PostgreSQL among them), where Quarb's \
+                             answers the fraction",
+                        )?;
+                        format!("({l} / {r})")
+                    }
+                    // (a remainder is part of a division, and the
+                    // code's row holds both: `5.5 mod 2` is 1.5 and
+                    // `5 mod 0` nan, where SQLite's `5.5 % 2` is 1.0
+                    // and `5 % 0` NULL. It was written with no word.
+                    // Lang's reading of 2026-12-18.)
+                    "mod" => {
+                        self.differs(
+                            d::DIVISION_NOT_TRANSLATED,
+                            "a remainder: SQL's '%' reads its operands as whole numbers in \
+                             some dialects and answers no value for a zero divisor, where \
+                             Quarb's 'mod' keeps the fraction and answers nan",
+                        )?;
+                        format!("({l} % {r})")
+                    }
                     other => {
                         return Err(not_pushed(
                             Refusal::Operator,
@@ -3302,12 +4610,31 @@ impl Exporter {
         }
     }
 
+    /// The plain columns `o` reads, itself one or a computation over
+    /// some ([`Exporter::column_operand`]), each once.
+    fn plain_columns(&self, o: NodeId, out: &mut Vec<String>) {
+        if let Some(column) = self.column_operand(o) {
+            if !out.contains(&column) {
+                out.push(column);
+            }
+            return;
+        }
+        if self.kind(o) == "arith" {
+            for k in self.arbor.children(o) {
+                self.plain_columns(k, out);
+            }
+        }
+    }
+
     /// The column a plain column operand names (`::col`, `$$1::col`):
     /// a path without a step, or a context reference, projecting a
     /// named property.
     fn column_operand(&self, o: NodeId) -> Option<String> {
         match self.kind(o).as_str() {
             "path" if self.kid(o, "step").is_none() => {}
+            // (the reference a semi-join is written for is a column
+            // of its far table)
+            "path" if self.reference.as_ref().is_some_and(|(r, _)| *r == o) => {}
             "context" => {}
             _ => return None,
         }
@@ -3343,28 +4670,7 @@ impl Exporter {
         if self.prop_s(proj, "kind") != "property" || self.prop(proj, "key").is_some() {
             return None;
         }
-        let mut names = Vec::with_capacity(steps.len());
-        for s in &steps {
-            if self.prop_s(*s, "axis") != "/"
-                || self.prop_s(*s, "matcher-kind") != "name"
-                || self.kid(*s, "predicate").is_some()
-            {
-                return None;
-            }
-            let name = self.prop_s(*s, "matcher");
-            // Plain object keys only — no array indices, no
-            // characters that would need per-dialect path escaping.
-            let plain = !name.is_empty()
-                && name
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !plain {
-                return None;
-            }
-            names.push(name);
-        }
+        let mut names = self.plain_steps(&steps)?;
         let col = names.remove(0);
         Some((col, names))
     }
@@ -3392,31 +4698,10 @@ impl Exporter {
             return None;
         }
         let key = self.prop(proj, "key")?.to_string();
-        let plain = |name: &str| {
-            !name.is_empty()
-                && name
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        };
-        if !plain(&key) {
+        if !plain_key(&key) {
             return None;
         }
-        let mut names = Vec::with_capacity(steps.len() + 1);
-        for s in &steps {
-            if self.prop_s(*s, "axis") != "/"
-                || self.prop_s(*s, "matcher-kind") != "name"
-                || self.kid(*s, "predicate").is_some()
-            {
-                return None;
-            }
-            let name = self.prop_s(*s, "matcher");
-            if !plain(&name) {
-                return None;
-            }
-            names.push(name);
-        }
+        let mut names = self.plain_steps(&steps)?;
         names.push(key);
         let col = names.remove(0);
         Some((col, names))
@@ -3443,6 +4728,25 @@ impl Exporter {
         Ok(format!("\"{}\"", name.replace('"', "\"\"")))
     }
 
+    /// The database that reads a bare `name` as another, with the
+    /// case it reads it in: PostgreSQL folds a bare name to lower
+    /// case. The others find a bare name as it is written, or without
+    /// regard to its case, which the catalog's own spelling settles
+    /// where it is asked. Oracle folds a bare name to upper case, and
+    /// its arbor lists a folded name in lower case (the user's ruling
+    /// of 2026-12-19, L45): the bare name is the one the query means,
+    /// and its door's catalog holds the names that were written in
+    /// quotes off every plan. (A small letter was refused here for
+    /// Oracle between fix F17 and that ruling.)
+    fn bare_name_folds(&self, name: &str) -> Option<(&'static str, &'static str)> {
+        match self.dialect {
+            Some(Dialect::Postgres) if name.chars().any(|c| c.is_ascii_uppercase()) => {
+                Some(("PostgreSQL", "lower"))
+            }
+            _ => None,
+        }
+    }
+
     /// A table or column name rendered into SQL. Bare when it is a
     /// plain identifier; otherwise strict mode refuses — a name
     /// like `a OR b` would silently rewrite the emitted SQL's
@@ -3451,6 +4755,24 @@ impl Exporter {
     /// double-quotes with a note.
     fn sql_ident(&mut self, name: &str, what: &str) -> Result<String, SqlError> {
         if is_plain_ident(name) {
+            // A bare name is read in another case where the database
+            // folds it: a name the fold changes is another name
+            // there, or none. (The statement was written all the
+            // same: `SELECT Books.title FROM Books` reads `books` on
+            // PostgreSQL, an error and the scan where no such table
+            // is, the other table's rows where both are. Fix F17 of
+            // the review of 2026-12-17.)
+            if self.strict
+                && let Some((database, case)) = self.bare_name_folds(name)
+            {
+                return Err(not_pushed(
+                    Refusal::Name,
+                    format!(
+                        "{what} {name:?} would be written bare, and {database} reads a \
+                         bare name in {case} case"
+                    ),
+                ));
+            }
             return Ok(name.to_string());
         }
         if self.strict {
@@ -3464,13 +4786,47 @@ impl Exporter {
         Ok(format!("\"{}\"", name.replace('"', "\"\"")))
     }
 
-    /// A column the query names, as the statement writes it; the
-    /// name is kept ([`Exporter::named`]).
-    fn column_ident(&mut self, name: &str) -> Result<String, SqlError> {
-        if !self.named.iter().any(|c| c == name) {
-            self.named.push(name.to_string());
+    /// A column of the statement's one table, under the table's name
+    /// where the plan is strict ([`Exporter::own`]).
+    fn own_column(&self, col: String) -> String {
+        match &self.own {
+            Some(table) => format!("{table}.{col}"),
+            None => col,
         }
+    }
+
+    /// Whether `sql` is the column `name` as the statement writes it,
+    /// bare or under its one table's name: the database then labels
+    /// it `name`, and the select list needs no alias for it.
+    fn names_column(&self, sql: &str, name: &str) -> bool {
+        sql == name
+            || self.own.as_ref().is_some_and(|table| {
+                sql.strip_prefix(table.as_str())
+                    .and_then(|c| c.strip_prefix('.'))
+                    == Some(name)
+            })
+    }
+
+    /// The name a column is written under: the join's side where one
+    /// is named, else the statement's one table.
+    fn under(&self, qual: Option<&str>) -> Option<String> {
+        qual.map(str::to_string).or_else(|| self.own.clone())
+    }
+
+    /// A column the query names, as the statement writes it; the
+    /// name is kept ([`ColumnTypes::named`]).
+    fn column_ident(&mut self, name: &str) -> Result<String, SqlError> {
+        self.note_named(name);
         self.sql_ident(name, "column name")
+    }
+
+    /// A column the plan writes by its name: see
+    /// [`ColumnTypes::named`].
+    fn note_named(&mut self, name: &str) {
+        let named = &mut self.column_types.named;
+        if !named.iter().any(|c| c == name) {
+            named.push(name.to_string());
+        }
     }
 
     /// The reducer's statement reads none of what its input read (a
@@ -3481,9 +4837,9 @@ impl Exporter {
         if !self.strict {
             return;
         }
-        for c in &self.named {
-            if !self.column_types.unread.contains(c) {
-                self.column_types.unread.push(c.clone());
+        for c in self.column_types.named.clone() {
+            if !self.column_types.unread.contains(&c) {
+                self.column_types.unread.push(c);
             }
         }
     }
@@ -3742,11 +5098,11 @@ impl Exporter {
                     pipe.push_key(key);
                 }
                 "subcontext" if !pipe.topic.folded() && pipe.key.is_none() => {
-                    let sql = self.pushed_column(s, pipe.qual())?;
+                    let (sql, column) = self.pushed_column(s, pipe.qual())?;
                     let key = Key {
                         reg: self.prop_s(s, "name"),
-                        // (unqualified, the SQL is the column's own name)
-                        column: pipe.join.is_none().then(|| sql.clone()),
+                        // (the column of the statement's one table)
+                        column: pipe.join.is_none().then_some(column),
                         sql,
                     };
                     pipe.push_key(key);
@@ -3792,10 +5148,10 @@ impl Exporter {
                     // The record names the key by its regula (`.a`),
                     // which need not be the column's name: the scan
                     // answers %(a = …), and so must the plan.
-                    let key_field = if fold.reg != fold.key {
-                        format!("{} AS {}", fold.key, self.alias(&fold.reg)?)
-                    } else {
+                    let key_field = if self.names_column(&fold.key, &fold.reg) {
                         fold.key.clone()
+                    } else {
+                        format!("{} AS {}", fold.key, self.alias(&fold.reg)?)
                     };
                     sel.select = vec![key_field, format!("{} AS {alias}", fold.agg)];
                     self.order.record = true;
@@ -4032,8 +5388,9 @@ impl Exporter {
         s: NodeId,
         name: &str,
         read: Option<Read>,
+        over_record: bool,
     ) -> Result<Option<String>, SqlError> {
-        let values = self.reducer_counts_values(s, name, read.is_some())?;
+        let values = self.reducer_counts_values(s, name, read.is_some(), over_record)?;
         let Some(read) = read else {
             return Ok(None);
         };
@@ -4115,6 +5472,7 @@ impl Exporter {
         // `count(--values)` over a projected column is COUNT(col);
         // the bare count is every row
         let read_before = !matches!(pipe.topic, Topic::Rows);
+        let over_record = matches!(pipe.topic, Topic::Record);
         let read = pipe.topic.take_read(Topic::Rows);
         // `@|{.k} sum(--of=::col)`: the reducer names its column
         // itself, as a field of the fold's record does, and the
@@ -4133,13 +5491,13 @@ impl Exporter {
             }
             col
         } else {
-            let col = self.reducer_operand(s, name, read)?;
+            let col = self.reducer_operand(s, name, read, over_record)?;
             if col.is_none() && read_before {
                 self.input_unread();
             }
             col
         };
-        let agg = sql_agg(name, col)?;
+        let agg = sql_agg(name, col, self.dialect, over_record)?;
         pipe.topic = Topic::Fold(Fold {
             key,
             agg: agg.clone(),
@@ -4294,7 +5652,7 @@ impl Exporter {
             match self.kind(value).as_str() {
                 "recall" if self.prop_s(value, "ref") == format!("$.{reg}") => {
                     let field = name.unwrap_or_else(|| reg.clone());
-                    fields.push(if field == key {
+                    fields.push(if self.names_column(&key, &field) {
                         key.clone()
                     } else {
                         format!("{key} AS {}", self.alias(&field)?)
@@ -4341,7 +5699,7 @@ impl Exporter {
                             Err(other) => return Err(other),
                         },
                     };
-                    let agg = sql_agg(&reducer, column)?;
+                    let agg = sql_agg(&reducer, column, self.dialect, false)?;
                     fields.push(format!("{agg} AS {}", self.alias(&name)?));
                     aggregates.push((agg, name));
                 }
@@ -4389,12 +5747,21 @@ impl Exporter {
             ));
         }
         let read_before = !matches!(pipe.topic, Topic::Rows);
+        let over_record = matches!(pipe.topic, Topic::Record);
         let read = pipe.topic.take_read(Topic::Reduced);
-        let col = self.reducer_operand(s, name, read)?;
+        let col = self.reducer_operand(s, name, read, over_record)?;
         if col.is_none() && read_before {
             self.input_unread();
         }
-        sel.select = vec![sql_agg(name, col)?];
+        sel.select = vec![sql_agg(name, col, self.dialect, over_record)?];
+        // (the third of SQL's tolerated differences, told as the
+        // importer tells it: W-3)
+        if matches!(name, "min" | "max") {
+            self.note_once(
+                "min, max → MIN, MAX: of a text column SQL answers by its collation; Quarb's \
+                 min and max compare the values that read as numbers",
+            );
+        }
         self.aggregate = true;
         // the reduced value is no record, whatever the rows were made
         // into before it (`| %(n = ::name) @| count` answered
@@ -4428,6 +5795,17 @@ impl Exporter {
                     "a sort over a join, or after a selection, a fold or \
                      another sort (a plan has one order)"
                         .into(),
+                ));
+            }
+            // a key that is no column as it stands, `sort_by(::n +
+            // 1)`: a plan orders by a column. (It was told as every
+            // other sort is, "ORDER BY collations differ per engine",
+            // of a number computed. The review of 2026-12-17,
+            // bridges-sql B-M1.)
+            (None, _) if !kids.is_empty() => {
+                return Err(not_pushed(
+                    Refusal::Sort,
+                    "a sort by a computed key (a plan orders by one column as it stands)".into(),
                 ));
             }
             (None, _) => {
@@ -4517,7 +5895,32 @@ impl Exporter {
         }
         let e = self.operand(kids[0], pipe.qual())?;
         sel.order_by = Some((e, desc));
+        self.note_null_order();
         Ok(())
+    }
+
+    /// The note of an ORDER BY in the shown translation: the place
+    /// of a NULL key is one of the differences the bridge tolerates
+    /// and tells (spec: the bridges, "each told in a note that names
+    /// it"). The importer told it and the exporter did not:
+    /// `quarb2sql '/t/* @| sort_by(::n) | ::id'` wrote `ORDER BY n`
+    /// with nothing said, and SQLite answered the row of the null
+    /// key first where the query answers it last (the review of
+    /// 2026-12-17, bridges-sql W-3).
+    fn note_null_order(&mut self) {
+        self.note_once(
+            "sort_by, top → ORDER BY: Quarb puts a null key last whichever way the sort runs, \
+             and 'top' passes over one; SQLite and MySQL put a NULL first and PostgreSQL \
+             last, each the other way under DESC",
+        );
+    }
+
+    /// A note of the shown translation, said once however often its
+    /// construct stands in the query.
+    fn note_once(&mut self, note: &str) {
+        if !self.strict && !self.notes.iter().any(|n| n == note) {
+            self.notes.push(note.to_string());
+        }
     }
 
     /// `@| reverse` in a plan. The context reversed: every term of
@@ -4625,6 +6028,7 @@ impl Exporter {
         let e = self.operand(kids[1], pipe.qual())?;
         sel.order_by = Some((e, true));
         sel.limit = Some(n);
+        self.note_null_order();
         Ok(())
     }
 
@@ -4689,10 +6093,15 @@ impl Exporter {
         }
     }
 
-    /// The column a pushed projection body names — `.k(::k)` is a
-    /// subcontext whose one branch is the bare projection; any
-    /// other body is Quarb-side state.
-    fn pushed_column(&mut self, s: NodeId, qual: Option<&str>) -> Result<String, SqlError> {
+    /// The column a pushed projection body names, as the statement
+    /// writes it and by its own name: `.k(::k)` is a subcontext whose
+    /// one branch is the bare projection; any other body is
+    /// Quarb-side state.
+    fn pushed_column(
+        &mut self,
+        s: NodeId,
+        qual: Option<&str>,
+    ) -> Result<(String, String), SqlError> {
         let body = || {
             let q = self.kid(s, "query")?;
             let b = self.kid(q, "branch")?;
@@ -4709,12 +6118,13 @@ impl Exporter {
                 "a push whose body is more than one column (Quarb-side state)".into(),
             )
         })?;
-        let col = self.projection_col(p)?;
-        let col = self.column_ident(&col)?;
-        Ok(match qual {
+        let name = self.projection_col(p)?;
+        let col = self.column_ident(&name)?;
+        let sql = match qual {
             Some(q) => format!("{q}.{col}"),
-            None => col,
-        })
+            None => self.own_column(col),
+        };
+        Ok((sql, name))
     }
 
     /// A HAVING filter after a fold: one comparison of the aggregate
@@ -4849,6 +6259,7 @@ impl Exporter {
         s: NodeId,
         name: &str,
         projected: bool,
+        over_record: bool,
     ) -> Result<bool, SqlError> {
         let mut values = false;
         for k in self.arbor.children(s) {
@@ -4873,16 +6284,35 @@ impl Exporter {
         if values && !projected {
             return Err(not_pushed(
                 Refusal::Reducer,
-                "'count(--values)' over row nodes (project a column: '/table/*::col @| \
-                 count(--values)')"
-                    .into(),
+                if over_record {
+                    "'count(--values)' over a record (a reducer takes one column: \
+                     '/table/*::col @| count(--values)')"
+                        .into()
+                } else {
+                    "'count(--values)' over row nodes (project a column: '/table/*::col @| \
+                     count(--values)')"
+                        .into()
+                },
             ));
         }
         Ok(values)
     }
 }
 
-fn sql_agg(name: &str, col: Option<String>) -> Result<String, SqlError> {
+/// A reducer over a column as the statement writes it.
+///
+/// SQL Server's `AVG` over an integer column answers an integer, the
+/// sum divided as integers are, where the engine's mean is a float:
+/// the mean is asked of the column as a float there. (Found on
+/// 2026-12-18 by the first run of the SQLite fixture on the four test
+/// databases: `/tracks/*::secs @| mean` answered 489 on SQL Server
+/// and 489.2857142857143 on the scan and on the four others.)
+fn sql_agg(
+    name: &str,
+    col: Option<String>,
+    dialect: Option<Dialect>,
+    over_record: bool,
+) -> Result<String, SqlError> {
     let f = match name {
         "count" => "COUNT",
         "sum" => "SUM",
@@ -4892,10 +6322,21 @@ fn sql_agg(name: &str, col: Option<String>) -> Result<String, SqlError> {
         _ => unreachable!("checked by caller"),
     };
     match col {
+        Some(c) if f == "AVG" && dialect == Some(Dialect::Mssql) => {
+            Ok(format!("AVG(CAST({c} AS FLOAT))"))
+        }
         Some(c) => Ok(format!("{f}({c})")),
         // Only COUNT aggregates bare rows; SUM(*) and friends are
         // not SQL.
         None if f == "COUNT" => Ok("COUNT(*)".to_string()),
+        // (`| %(::id; ::n) @| sum` was told as a reducer "over row
+        // nodes", where the thread holds a record)
+        None if over_record => Err(not_pushed(
+            Refusal::Reducer,
+            format!(
+                "'{name}' over a record (a reducer takes one column: '/table/*::col @| {name}')"
+            ),
+        )),
         None => Err(not_pushed(
             Refusal::Reducer,
             format!("'{name}' over row nodes (project a column: '/table/*::col @| {name}')"),
@@ -4905,7 +6346,11 @@ fn sql_agg(name: &str, col: Option<String>) -> Result<String, SqlError> {
 
 #[cfg(test)]
 mod null_and_literal_tests {
-    use super::{Dialect, export, json_key_questions, partial_pushdown, pushdown};
+    use super::{
+        Dialect, TableQuoting, export, head_rows_where, json_key_questions, partial_pushdown,
+        partial_pushdown_resolving, pushdown, pushdown_explained, pushdown_resolving,
+        top_rows_pushdown, top_rows_where,
+    };
 
     // Grouped pipeline that never pushes, so `partial_pushdown` hinges
     // only on the leading predicate (mirrors the crate's partial gate).
@@ -4921,7 +6366,7 @@ mod null_and_literal_tests {
         let p = pushdown(q, Some(Dialect::Postgres)).unwrap();
         assert_eq!(
             p.sql,
-            "SELECT id FROM users WHERE name LIKE 'app-%' ESCAPE '\\'"
+            "SELECT users.id FROM users WHERE users.name LIKE 'app-%' ESCAPE '\\'"
         );
         assert!(pushdown(q, Some(Dialect::Sqlite)).is_none());
         assert!(pushdown(q, Some(Dialect::MySql)).is_none());
@@ -4948,7 +6393,7 @@ mod null_and_literal_tests {
             pushdown("/users/*[::name *= 'web']::id", Some(Dialect::Sqlite))
                 .unwrap()
                 .sql,
-            "SELECT id FROM users WHERE instr(name, 'web') > 0"
+            "SELECT users.id FROM users WHERE instr(users.name, 'web') > 0"
         );
         assert!(pushdown("/users/*[::name *= 'web']::id", Some(Dialect::MySql)).is_none());
         assert!(pushdown("/users/*[::name *= 'web']::id", None).is_none());
@@ -4963,26 +6408,26 @@ mod null_and_literal_tests {
         let sql = |d| pushdown(q, Some(d)).unwrap().sql;
         assert_eq!(
             sql(Dialect::Postgres),
-            "SELECT id FROM orders WHERE ((data::jsonb #>> '{meta,tier}') = 'gold')"
+            "SELECT orders.id FROM orders WHERE ((orders.data::jsonb #>> '{meta,tier}') = 'gold')"
         );
         assert_eq!(
             sql(Dialect::MySql),
-            "SELECT id FROM orders WHERE (JSON_VALID(data) AND \
-             JSON_UNQUOTE(JSON_EXTRACT(data, '$.meta.tier')) = 'gold')"
+            "SELECT orders.id FROM orders WHERE (JSON_VALID(orders.data) AND \
+             JSON_UNQUOTE(JSON_EXTRACT(orders.data, '$.meta.tier')) = 'gold')"
         );
         assert_eq!(
             sql(Dialect::Sqlite),
-            "SELECT id FROM orders WHERE (json_valid(data) AND \
-             json_extract(data, '$.meta.tier') = 'gold')"
+            "SELECT orders.id FROM orders WHERE (json_valid(orders.data) AND \
+             json_extract(orders.data, '$.meta.tier') = 'gold')"
         );
         assert_eq!(
             sql(Dialect::Mssql),
-            "SELECT id FROM orders WHERE (ISJSON(data) = 1 AND \
-             JSON_VALUE(data, '$.meta.tier') = 'gold')"
+            "SELECT orders.id FROM orders WHERE (ISJSON(orders.data) = 1 AND \
+             JSON_VALUE(orders.data, '$.meta.tier') = 'gold')"
         );
         assert_eq!(
             sql(Dialect::Oracle),
-            "SELECT id FROM orders WHERE (JSON_VALUE(data, '$.meta.tier') = 'gold')"
+            "SELECT orders.id FROM orders WHERE (JSON_VALUE(orders.data, '$.meta.tier') = 'gold')"
         );
         // With no dialect, the JSON navigation is not pushable — it
         // falls back to the client-side graft.
@@ -5033,6 +6478,61 @@ mod null_and_literal_tests {
         }
     }
 
+    /// SQL Server's superset of a text equality asks for a column
+    /// that is no number, and for no exact comparison of its text:
+    /// what the collation calls equal holds every row the engine
+    /// calls equal, and the engine checks again. The note of the
+    /// strict attempt that was refused, a text compared exactly, is
+    /// not the statement's: with it the prefilter was declined
+    /// wherever the catalog is asked, no column of that server
+    /// comparing its text exactly.
+    #[test]
+    fn a_text_equality_on_sql_server_is_a_superset() {
+        let part = |q: &str| {
+            partial_pushdown(q, Some(Dialect::Mssql)).map(|p| {
+                (
+                    p.where_sql,
+                    p.column_types.text,
+                    p.column_types.text_superset,
+                )
+            })
+        };
+        assert_eq!(
+            part("/t/*[::a = \"x\"]::b"),
+            Some(("t.a = 'x'".to_string(), vec![], vec!["a".to_string()]))
+        );
+        // beside a number's comparison, which keeps its own note
+        let types = partial_pushdown("/t/*[::a = \"x\" && ::n > 2]::b", Some(Dialect::Mssql))
+            .unwrap()
+            .column_types;
+        assert_eq!(types.text, Vec::<String>::new());
+        assert_eq!(types.text_superset, ["a"]);
+        assert_eq!(types.numeric, ["n"]);
+        // held against a catalog: a text column that compares by a
+        // collation holds, a number column does not
+        let fact = |name: &str, numeric: bool| (name.to_string(), numeric, false, false);
+        assert!(
+            types
+                .unmet(&[fact("a", false), fact("n", true), fact("b", false)])
+                .is_empty()
+        );
+        assert_eq!(
+            types.unmet(&[fact("a", true), fact("n", true), fact("b", false)]),
+            ["a"]
+        );
+        // another operator is no superset under a collation
+        for q in ["/t/*[::a != \"x\"]::b", "/t/*[::a < \"x\"]::b"] {
+            assert!(part(q).is_none_or(|p| p.2.is_empty()), "{q}");
+        }
+        // on a database that compares the text itself the strict form
+        // stands, and its note with it
+        assert_eq!(
+            partial_pushdown("/t/*[::a = \"x\"]::b", Some(Dialect::Sqlite))
+                .map(|p| (p.column_types.text, p.column_types.text_superset)),
+            Some((vec!["a".to_string()], vec![]))
+        );
+    }
+
     #[test]
     fn a_regex_is_narrowed_by_its_literals() {
         let part = |q: &str, d: Dialect| {
@@ -5041,19 +6541,19 @@ mod null_and_literal_tests {
         assert_eq!(
             part("/t/*[::a == (/^Ma.*s$/)]::b", Dialect::Sqlite),
             Some((
-                "instr(a, 'Ma') > 0 AND instr(a, 's') > 0".to_string(),
+                "instr(t.a, 'Ma') > 0 AND instr(t.a, 's') > 0".to_string(),
                 vec!["a".to_string()]
             ))
         );
         assert_eq!(
             part("/t/*[::a == (/50%_off/)]::b", Dialect::Postgres).map(|p| p.0),
-            Some(r"a LIKE '%50\%\_off%' ESCAPE '\'".to_string())
+            Some(r"t.a LIKE '%50\%\_off%' ESCAPE '\'".to_string())
         );
         // a conjunction keeps the side that translates; a
         // disjunction needs both
         assert_eq!(
             part("/t/*[::n > 2 && ::a == (/on/)]::b", Dialect::Sqlite).map(|p| p.0),
-            Some("(n > 2 AND instr(a, 'on') > 0)".to_string())
+            Some("(t.n > 2 AND instr(t.a, 'on') > 0)".to_string())
         );
         assert_eq!(
             part(
@@ -5061,11 +6561,11 @@ mod null_and_literal_tests {
                 Dialect::Sqlite
             )
             .map(|p| p.0),
-            Some("(instr(a, 'on') > 0)".to_string())
+            Some("(instr(t.a, 'on') > 0)".to_string())
         );
         assert_eq!(
             part("/t/*[::a == (/Ven/) || ::a == (/Jup/)]::b", Dialect::Sqlite).map(|p| p.0),
-            Some("(instr(a, 'Ven') > 0 OR instr(a, 'Jup') > 0)".to_string())
+            Some("(instr(t.a, 'Ven') > 0 OR instr(t.a, 'Jup') > 0)".to_string())
         );
         for q in [
             // one side promises nothing: the disjunction is not narrowed
@@ -5085,16 +6585,16 @@ mod null_and_literal_tests {
         // that holds the literal, and some in another case (0.71)
         assert_eq!(
             part("/t/*[::a == (/Ven/)]::b", Dialect::MySql).map(|p| p.0),
-            Some("instr(a, 'Ven') > 0".to_string())
+            Some("instr(t.a, 'Ven') > 0".to_string())
         );
         // under no dialect (DuckDB's, BigQuery's and Athena's doors)
         assert_eq!(
             partial_pushdown("/t/*[::a == (/^Ma.*s$/)]::b", None).map(|p| p.where_sql),
-            Some("strpos(a, 'Ma') > 0 AND strpos(a, 's') > 0".to_string())
+            Some("strpos(t.a, 'Ma') > 0 AND strpos(t.a, 's') > 0".to_string())
         );
         assert_eq!(
             partial_pushdown("/t/*[::n > 2 && ::a == (/on/)]::b", None).map(|p| p.where_sql),
-            Some("(n > 2 AND strpos(a, 'on') > 0)".to_string())
+            Some("(t.n > 2 AND strpos(t.a, 'on') > 0)".to_string())
         );
         // SQL Server and Oracle: not narrowed
         assert_eq!(part("/t/*[::a == (/Ven/)]::b", Dialect::Mssql), None);
@@ -5112,8 +6612,8 @@ mod null_and_literal_tests {
         assert_eq!(p.table, "orders");
         assert_eq!(
             p.where_sql,
-            "(json_valid(payload) AND \
-             json_extract(payload, '$.customer.geo.city') = 'Lyon')"
+            "(json_valid(orders.payload) AND \
+             json_extract(orders.payload, '$.customer.geo.city') = 'Lyon')"
         );
         // Numeric comparison: typed compare, text values escape.
         let p = partial_pushdown(
@@ -5123,14 +6623,14 @@ mod null_and_literal_tests {
         .unwrap();
         assert_eq!(
             p.where_sql,
-            "(json_valid(payload) AND (json_extract(payload, '$.total') > 150 \
-             OR json_type(payload, '$.total') = 'text'))"
+            "(json_valid(orders.payload) AND (json_extract(orders.payload, '$.total') > 150 \
+             OR json_type(orders.payload, '$.total') = 'text'))"
         );
         // Bare existence.
         let p = partial_pushdown("/orders/*[/payload/gift]::id", Some(Dialect::Sqlite)).unwrap();
         assert_eq!(
             p.where_sql,
-            "(json_valid(payload) AND json_type(payload, '$.gift') IS NOT NULL)"
+            "(json_valid(orders.payload) AND json_type(orders.payload, '$.gift') IS NOT NULL)"
         );
         // != floors at existence.
         let p = partial_pushdown(
@@ -5140,7 +6640,7 @@ mod null_and_literal_tests {
         .unwrap();
         assert_eq!(
             p.where_sql,
-            "(json_valid(payload) AND json_type(payload, '$.status') IS NOT NULL)"
+            "(json_valid(orders.payload) AND json_type(orders.payload, '$.status') IS NOT NULL)"
         );
         // A flipped literal flips the operator.
         let p = partial_pushdown(
@@ -5162,15 +6662,15 @@ mod null_and_literal_tests {
         .unwrap();
         assert_eq!(
             p.where_sql,
-            "(CASE WHEN jsonb_typeof(payload::jsonb #> '{total}') = 'number' \
-             THEN ((payload::jsonb #>> '{total}'))::float8 > 150 \
-             WHEN jsonb_typeof(payload::jsonb #> '{total}') = 'string' \
+            "(CASE WHEN jsonb_typeof(orders.payload::jsonb #> '{total}') = 'number' \
+             THEN ((orders.payload::jsonb #>> '{total}'))::float8 > 150 \
+             WHEN jsonb_typeof(orders.payload::jsonb #> '{total}') = 'string' \
              THEN true ELSE false END)"
         );
         let p = partial_pushdown("/orders/*[/payload/gift]::id", Some(Dialect::Postgres)).unwrap();
         assert_eq!(
             p.where_sql,
-            "(jsonb_typeof(payload::jsonb #> '{gift}') IS NOT NULL)"
+            "(jsonb_typeof(orders.payload::jsonb #> '{gift}') IS NOT NULL)"
         );
     }
 
@@ -5229,10 +6729,10 @@ mod null_and_literal_tests {
         assert_eq!(
             json_key_questions(Dialect::Sqlite, "orders", "payload", &path(&["gift"]), None),
             Some((
-                "SELECT 1 FROM orders WHERE (json_valid(payload) AND \
-                 json_type(payload, '$.gift') IS NOT NULL) LIMIT 1"
+                "SELECT 1 FROM orders WHERE (json_valid(orders.payload) AND \
+                 json_type(orders.payload, '$.gift') IS NOT NULL) LIMIT 1"
                     .to_string(),
-                "SELECT 1 FROM orders WHERE json_valid(payload) LIMIT 1".to_string()
+                "SELECT 1 FROM orders WHERE json_valid(orders.payload) LIMIT 1".to_string()
             ))
         );
         assert_eq!(
@@ -5244,11 +6744,11 @@ mod null_and_literal_tests {
                 Some("id > 1")
             ),
             Some((
-                "SELECT 1 FROM orders WHERE (id > 1) AND (json_valid(payload) AND \
-                 json_type(payload, '$.geo.city') IS NOT NULL) LIMIT 1"
+                "SELECT 1 FROM orders WHERE (id > 1) AND (json_valid(orders.payload) AND \
+                 json_type(orders.payload, '$.geo.city') IS NOT NULL) LIMIT 1"
                     .to_string(),
-                "SELECT 1 FROM orders WHERE (id > 1) AND (json_valid(payload) AND \
-                 json_type(payload, '$.geo') IS NOT NULL) LIMIT 1"
+                "SELECT 1 FROM orders WHERE (id > 1) AND (json_valid(orders.payload) AND \
+                 json_type(orders.payload, '$.geo') IS NOT NULL) LIMIT 1"
                     .to_string()
             ))
         );
@@ -5273,13 +6773,13 @@ mod null_and_literal_tests {
         let q = "/orders/*[/payload/customer/geo::city = 'Lyon']::id";
         assert_eq!(
             pushdown(q, Some(Dialect::Sqlite)).unwrap().sql,
-            "SELECT id FROM orders WHERE (json_valid(payload) AND \
-             ((json_type(payload, '$.customer.geo.city') = 'text' AND \
-             json_extract(payload, '$.customer.geo.city') = 'Lyon') OR \
-             (json_type(payload, '$.customer.geo.city') = 'array' AND \
-             EXISTS (SELECT 1 FROM json_each(payload, '$.customer.geo.city') \
+            "SELECT orders.id FROM orders WHERE (json_valid(orders.payload) AND \
+             ((json_type(orders.payload, '$.customer.geo.city') = 'text' AND \
+             json_extract(orders.payload, '$.customer.geo.city') = 'Lyon') OR \
+             (json_type(orders.payload, '$.customer.geo.city') = 'array' AND \
+             EXISTS (SELECT 1 FROM json_each(orders.payload, '$.customer.geo.city') \
              WHERE json_each.type = 'text' AND json_each.value = 'Lyon') AND \
-             NOT EXISTS (SELECT 1 FROM json_each(payload, '$.customer.geo.city') \
+             NOT EXISTS (SELECT 1 FROM json_each(orders.payload, '$.customer.geo.city') \
              WHERE json_each.type IN ('array', 'object')))))"
         );
         // a property of the column's own value
@@ -5290,7 +6790,7 @@ mod null_and_literal_tests {
             )
             .unwrap()
             .sql
-            .contains("json_extract(payload, '$.city') = 'Lyon'")
+            .contains("json_extract(orders.payload, '$.city') = 'Lyon'")
         );
         // the other engines' array branches are not verified: no
         // whole push there, and none with no dialect
@@ -5329,25 +6829,25 @@ mod null_and_literal_tests {
         // a list matches when any item does, and the engine decides
         assert_eq!(
             sqlite("/orders/*[/payload::total > 150]::id").unwrap(),
-            "(json_valid(payload) AND (json_extract(payload, '$.total') > 150 \
-             OR json_type(payload, '$.total') IN ('text', 'array')))"
+            "(json_valid(orders.payload) AND (json_extract(orders.payload, '$.total') > 150 \
+             OR json_type(orders.payload, '$.total') IN ('text', 'array')))"
         );
         assert_eq!(
             sqlite("/orders/*[/payload/customer::tier < 'm']::id").unwrap(),
-            "(json_valid(payload) AND (json_extract(payload, '$.customer.tier') < 'm' \
-             OR json_type(payload, '$.customer.tier') = 'array'))"
+            "(json_valid(orders.payload) AND (json_extract(orders.payload, '$.customer.tier') < 'm' \
+             OR json_type(orders.payload, '$.customer.tier') = 'array'))"
         );
         // a bare property: present, as the child form
         assert_eq!(
             sqlite("/orders/*[/payload::gift]::id").unwrap(),
-            "(json_valid(payload) AND json_type(payload, '$.gift') IS NOT NULL)"
+            "(json_valid(orders.payload) AND json_type(orders.payload, '$.gift') IS NOT NULL)"
         );
         // `!=` keeps a row whose key is absent: its floor is the node
         // the property is read on, and on the column itself there is
         // none
         assert_eq!(
             sqlite("/orders/*[/payload/customer::tier != 'x']::id").unwrap(),
-            "(json_valid(payload) AND json_type(payload, '$.customer') IS NOT NULL)"
+            "(json_valid(orders.payload) AND json_type(orders.payload, '$.customer') IS NOT NULL)"
         );
         assert!(sqlite("/orders/*[/payload::status != 'x']::id").is_none());
         // PostgreSQL: the equality as a prefilter, the arrays through
@@ -5358,9 +6858,9 @@ mod null_and_literal_tests {
             )
             .unwrap()
             .where_sql,
-            "(CASE WHEN jsonb_typeof(payload::jsonb #> '{customer,geo,city}') = 'string' \
-             THEN (payload::jsonb #>> '{customer,geo,city}') = 'Lyon' \
-             WHEN jsonb_typeof(payload::jsonb #> '{customer,geo,city}') = 'array' \
+            "(CASE WHEN jsonb_typeof(orders.payload::jsonb #> '{customer,geo,city}') = 'string' \
+             THEN (orders.payload::jsonb #>> '{customer,geo,city}') = 'Lyon' \
+             WHEN jsonb_typeof(orders.payload::jsonb #> '{customer,geo,city}') = 'array' \
              THEN true ELSE false END)"
         );
         assert_eq!(
@@ -5370,9 +6870,9 @@ mod null_and_literal_tests {
             )
             .unwrap()
             .where_sql,
-            "(CASE WHEN jsonb_typeof(payload::jsonb #> '{total}') = 'number' \
-             THEN ((payload::jsonb #>> '{total}'))::float8 > 150 \
-             WHEN jsonb_typeof(payload::jsonb #> '{total}') IN ('string', 'array') \
+            "(CASE WHEN jsonb_typeof(orders.payload::jsonb #> '{total}') = 'number' \
+             THEN ((orders.payload::jsonb #>> '{total}'))::float8 > 150 \
+             WHEN jsonb_typeof(orders.payload::jsonb #> '{total}') IN ('string', 'array') \
              THEN true ELSE false END)"
         );
         // no type probe, no prefilter
@@ -5399,7 +6899,7 @@ mod null_and_literal_tests {
             partial_pushdown("/orders/*[/data/a:: = '[1,2]']::id", Some(Dialect::Sqlite))
                 .unwrap()
                 .where_sql,
-            "(json_valid(data) AND json_extract(data, '$.a') = '[1,2]')"
+            "(json_valid(orders.data) AND json_extract(orders.data, '$.a') = '[1,2]')"
         );
     }
 
@@ -5413,7 +6913,7 @@ mod null_and_literal_tests {
             Some(Dialect::Sqlite),
         )
         .unwrap();
-        assert_eq!(p.where_sql, "status = 'shipped'");
+        assert_eq!(p.where_sql, "orders.status = 'shipped'");
     }
 
     #[test]
@@ -5431,11 +6931,11 @@ mod null_and_literal_tests {
         );
         assert_eq!(
             pushdown("/t/*[::x = null] | ::x", None).unwrap().sql,
-            "SELECT x FROM t WHERE x IS NULL"
+            "SELECT t.x FROM t WHERE t.x IS NULL"
         );
         assert_eq!(
             pushdown("/t/*[::x != null] | ::x", None).unwrap().sql,
-            "SELECT x FROM t WHERE x IS NOT NULL"
+            "SELECT t.x FROM t WHERE t.x IS NOT NULL"
         );
     }
 
@@ -5447,16 +6947,16 @@ mod null_and_literal_tests {
         // answers beside the plan's: tests/sql.rs).
         assert_eq!(
             pushdown("/t/*[::x != 5] | ::x", None).unwrap().sql,
-            "SELECT x FROM t WHERE (x <> 5 OR x IS NULL)"
+            "SELECT t.x FROM t WHERE (t.x <> 5 OR t.x IS NULL)"
         );
         assert_eq!(
             pushdown("/t/*[::x != ::y] | ::x", None).unwrap().sql,
-            "SELECT x FROM t WHERE (x <> y OR (x IS NULL AND y IS NOT NULL) OR (x IS NOT NULL \
-             AND y IS NULL))"
+            "SELECT t.x FROM t WHERE (t.x <> t.y OR (t.x IS NULL AND t.y IS NOT NULL) OR (t.x IS NOT NULL \
+             AND t.y IS NULL))"
         );
         assert_eq!(
             pushdown("/t/*[!(::x = 5)] | ::x", None).unwrap().sql,
-            "SELECT x FROM t WHERE (CASE WHEN (x = 5) THEN 0 ELSE 1 END = 1)"
+            "SELECT t.x FROM t WHERE (CASE WHEN (t.x = 5) THEN 0 ELSE 1 END = 1)"
         );
         // written bare, the negation takes `::x` alone (ruling
         // 2026-11-29) and the comparison is of its truth value: no
@@ -5466,24 +6966,24 @@ mod null_and_literal_tests {
         // the same form
         assert_eq!(
             pushdown("/t/*[::x !> 5] | ::x", None).unwrap().sql,
-            "SELECT x FROM t WHERE (CASE WHEN x > 5 THEN 0 ELSE 1 END = 1)"
+            "SELECT t.x FROM t WHERE (CASE WHEN t.x > 5 THEN 0 ELSE 1 END = 1)"
         );
         assert_eq!(
             pushdown("/t/*[::x !<= ::y] | ::x", None).unwrap().sql,
-            "SELECT x FROM t WHERE (CASE WHEN x <= y THEN 0 ELSE 1 END = 1)"
+            "SELECT t.x FROM t WHERE (CASE WHEN t.x <= t.y THEN 0 ELSE 1 END = 1)"
         );
         // two NULLs are equal in Quarb: an equality of two columns
         // says so
         assert_eq!(
             pushdown("/t/*[::x = ::y] | ::x", None).unwrap().sql,
-            "SELECT x FROM t WHERE (x = y OR (x IS NULL AND y IS NULL))"
+            "SELECT t.x FROM t WHERE (t.x = t.y OR (t.x IS NULL AND t.y IS NULL))"
         );
         // the prefilter takes them too
         assert_eq!(
             partial_pushdown(&format!("/t/*[::x != 5]{GROUPED}"), None)
                 .unwrap()
                 .where_sql,
-            "(x <> 5 OR x IS NULL)"
+            "(t.x <> 5 OR t.x IS NULL)"
         );
         // The shown translation writes the same exact form, and
         // says nothing (it kept `<>` with a note of the rows it
@@ -5505,7 +7005,561 @@ mod null_and_literal_tests {
             pushdown("/t/*[::name = \"rare\"] | ::name", None)
                 .unwrap()
                 .sql,
-            "SELECT name FROM t WHERE name = 'rare'"
+            "SELECT t.name FROM t WHERE t.name = 'rare'"
         );
+    }
+
+    /// The rows of a `top` or `bottom` as a condition on the table's
+    /// key (`SQL-OPTIMIZATION.md`, section 7, item 3): the keys of
+    /// the first k by the command's order, in each dialect's own
+    /// words for the first rows of a subquery.
+    #[test]
+    fn the_rows_of_a_top_are_a_condition_on_the_key() {
+        let rows = |q: &str, d: Dialect, quoting: TableQuoting, key: &str, nan: Option<&str>| {
+            let p = top_rows_pushdown(q, Some(d), true, quoting).ok()?;
+            top_rows_where(Some(d), &p, key, nan)
+        };
+        assert_eq!(
+            rows(
+                "/t/* @| top(3; ::n)",
+                Dialect::Postgres,
+                TableQuoting::DoubleLower,
+                "\"id\"",
+                None
+            )
+            .as_deref(),
+            Some(
+                "t.\"id\" IN (SELECT t.\"id\" FROM t WHERE t.n IS NOT NULL \
+                 ORDER BY t.n DESC, t.\"id\" LIMIT 3)"
+            )
+        );
+        // `bottom` ascends, the row step's conditions stand before
+        // the key's, and a float that is nan is kept out by the
+        // database's own test
+        assert_eq!(
+            rows(
+                "/t/*[::n > 2][::m < 9] @| bottom(5; ::x) | ::n",
+                Dialect::Postgres,
+                TableQuoting::DoubleLower,
+                "\"id\"",
+                Some("{} = 'NaN'")
+            )
+            .as_deref(),
+            Some(
+                "t.\"id\" IN (SELECT t.\"id\" FROM t WHERE t.n > 2 AND t.m < 9 AND t.x IS NOT NULL \
+                 AND NOT (t.x = 'NaN') ORDER BY t.x, t.\"id\" LIMIT 5)"
+            )
+        );
+        // MySQL takes no limit in an IN subquery
+        assert_eq!(
+            rows(
+                "/t/* @| top(3; ::n)",
+                Dialect::MySql,
+                TableQuoting::Backtick,
+                "`id`",
+                None
+            )
+            .as_deref(),
+            Some(
+                "t.`id` IN (SELECT quarb_top.k FROM (SELECT t.`id` AS k FROM t WHERE t.n IS NOT NULL \
+                 ORDER BY t.n DESC, t.`id` LIMIT 3) AS quarb_top)"
+            )
+        );
+        assert_eq!(
+            rows(
+                "/t/* @| top(3; ::n)",
+                Dialect::Mssql,
+                TableQuoting::Bracket,
+                "[id]",
+                None
+            )
+            .as_deref(),
+            Some(
+                "t.[id] IN (SELECT TOP (3) t.[id] FROM t WHERE t.n IS NOT NULL \
+                 ORDER BY t.n DESC, t.[id])"
+            )
+        );
+        assert_eq!(
+            rows(
+                "/t/* @| bottom(3; ::n)",
+                Dialect::Oracle,
+                TableQuoting::Double,
+                "\"ID\"",
+                Some("{} IS NAN")
+            )
+            .as_deref(),
+            Some(
+                "t.\"ID\" IN (SELECT t.\"ID\" FROM t WHERE t.n IS NOT NULL AND NOT (t.n IS NAN) \
+                 ORDER BY t.n, t.\"ID\" FETCH FIRST 3 ROWS ONLY)"
+            )
+        );
+        // A sorted prefix keeps a null key, last, and a nan before
+        // it, after every number whichever way the numbers run: no
+        // condition on the key, and the order says where they stand.
+        let q = "/t/*[::m > 1] @| sort_by(::n; --desc) @| [..4] | ::m";
+        assert_eq!(
+            rows(
+                q,
+                Dialect::Postgres,
+                TableQuoting::DoubleLower,
+                "\"id\"",
+                None
+            )
+            .as_deref(),
+            Some(
+                "t.\"id\" IN (SELECT t.\"id\" FROM t WHERE t.m > 1 \
+                 ORDER BY t.n DESC NULLS LAST, t.\"id\" LIMIT 4)"
+            )
+        );
+        assert_eq!(
+            rows(
+                q,
+                Dialect::Postgres,
+                TableQuoting::DoubleLower,
+                "\"id\"",
+                Some("{} = 'NaN'")
+            )
+            .as_deref(),
+            Some(
+                "t.\"id\" IN (SELECT t.\"id\" FROM t WHERE t.m > 1 ORDER BY CASE WHEN t.n IS NULL \
+                 THEN 2 WHEN t.n = 'NaN' THEN 1 ELSE 0 END, t.n DESC, t.\"id\" LIMIT 4)"
+            )
+        );
+        let q = "/t/* @| sort_by(::n) @| [..2]";
+        assert_eq!(
+            rows(q, Dialect::MySql, TableQuoting::Backtick, "`id`", None).as_deref(),
+            Some(
+                "t.`id` IN (SELECT quarb_top.k FROM (SELECT t.`id` AS k FROM t \
+                 ORDER BY (t.n IS NULL), t.n, t.`id` LIMIT 2) AS quarb_top)"
+            )
+        );
+        assert_eq!(
+            rows(q, Dialect::Mssql, TableQuoting::Bracket, "[id]", None).as_deref(),
+            Some(
+                "t.[id] IN (SELECT TOP (2) t.[id] FROM t \
+                 ORDER BY CASE WHEN t.n IS NULL THEN 1 ELSE 0 END, t.n, t.[id])"
+            )
+        );
+        assert_eq!(
+            rows(q, Dialect::Oracle, TableQuoting::Double, "\"ID\"", None).as_deref(),
+            Some(
+                "t.\"ID\" IN (SELECT t.\"ID\" FROM t ORDER BY t.n NULLS LAST, t.\"ID\" \
+                 FETCH FIRST 2 ROWS ONLY)"
+            )
+        );
+        // what the plan notes: the key numeric, and whether the
+        // conditions take it for a number too
+        let noted = |q: &str| {
+            let p = top_rows_pushdown(q, None, true, TableQuoting::Double).unwrap();
+            let top = p.top.unwrap();
+            (
+                p.column_types.numeric,
+                top.column,
+                top.desc,
+                top.limit,
+                top.compared,
+            )
+        };
+        assert_eq!(
+            noted("/t/*[::m > 1] @| top(4; ::n)"),
+            (
+                vec!["m".to_string(), "n".to_string()],
+                "n".to_string(),
+                true,
+                4,
+                false
+            )
+        );
+        assert_eq!(
+            noted("/t/*[::n > 1] @| bottom(2; ::n)"),
+            (vec!["n".to_string()], "n".to_string(), false, 2, true)
+        );
+    }
+
+    /// Where the rows of a `top` are not a condition: the command
+    /// is not the pipeline's first, it orders by more than one
+    /// column of the table or takes an option, it keeps no row, a
+    /// sort is not cut at its first rows right after it, a
+    /// condition before it is one the database does not take
+    /// exactly (the first k of more rows are not the first k of the
+    /// rows the query keeps), or the query is none a prefilter
+    /// serves.
+    #[test]
+    fn the_rows_of_a_top_are_not_always_a_condition() {
+        for q in [
+            "/t/* @| count",
+            "/t/*[::n > 1]::m",
+            "/t/* @| sort_by(::m) @| top(3; ::n)",
+            "/t/* @| [..5] @| top(3; ::n)",
+            "/t/* | ::n @| top(3)",
+            "/t/* @| top(3; ::n + 1)",
+            "/t/* @| top(3; ::n; -i)",
+            "/t/* @| top(0; ::n)",
+            "/t/* @| top(3; /u::n)",
+            "/t/* @| sort_by(::n)",
+            "/t/* @| sort_by(::n) @| count",
+            "/t/* @| sort_by(::n) @| reverse @| [..3]",
+            "/t/* @| sort_by(::n) @| [2..3]",
+            "/t/* @| sort_by(::n) @| [3]",
+            "/t/* @| sort_by(::n; -i) @| [..3]",
+            "/t/* @| sort_by(::n + 1) @| [..3]",
+            "/t/*[2..4] @| top(3; ::n)",
+            "/t/*[::n > 1][3] @| top(3; ::n)",
+            "/t/*[::a -->::k = 1] @| top(3; ::n)",
+            "/t/*/* @| top(3; ::n)",
+            "/t/*, /u/* @| top(3; ::n)",
+        ] {
+            assert!(
+                top_rows_pushdown(q, Some(Dialect::Sqlite), true, TableQuoting::Double).is_err(),
+                "{q}"
+            );
+        }
+        // a text equality SQL Server takes by its collation is a
+        // superset there, and exact on SQLite
+        let q = "/t/*[::a = \"x\"] @| top(3; ::n)";
+        assert!(top_rows_pushdown(q, Some(Dialect::Mssql), true, TableQuoting::Bracket).is_err());
+        assert!(top_rows_pushdown(q, Some(Dialect::Sqlite), true, TableQuoting::Double).is_ok());
+    }
+
+    /// The first or the last k of the rows the conditions keep, as
+    /// a condition on the table's key (`SQL-OPTIMIZATION.md`,
+    /// section 7, item 4): by the key alone, which is the table's
+    /// order, in each dialect's words for the first rows of a
+    /// subquery.
+    #[test]
+    fn a_cut_after_conditions_is_a_condition_on_the_key() {
+        let rows = |q: &str, d: Dialect, quoting: TableQuoting, key: &str| {
+            let p = top_rows_pushdown(q, Some(d), true, quoting).ok()?;
+            assert!(p.top.is_none(), "{q}");
+            head_rows_where(Some(d), &p, key)
+        };
+        let pg = |q: &str| rows(q, Dialect::Postgres, TableQuoting::DoubleLower, "\"id\"");
+        let first = "t.\"id\" IN (SELECT t.\"id\" FROM t WHERE t.n > 1 ORDER BY t.\"id\" LIMIT 3)";
+        // the cut at the pipeline's head, in its two spellings, and
+        // the step's own
+        for q in [
+            "/t/*[::n > 1] @| [..3]",
+            "/t/*[::n > 1] @| first(3)",
+            "/t/*[::n > 1][..3]",
+            "/t/*[::n > 1] @| [..3] | ::m-->::name",
+            "/t/*[::n > 1][..3] @| top(2; ::m)",
+        ] {
+            assert_eq!(pg(q).as_deref(), Some(first), "{q}");
+        }
+        let last =
+            "t.\"id\" IN (SELECT t.\"id\" FROM t WHERE t.n > 1 ORDER BY t.\"id\" DESC LIMIT 3)";
+        for q in [
+            "/t/*[::n > 1] @| [-3..]",
+            "/t/*[::n > 1] @| last(3)",
+            "/t/*[::n > 1][-3..]",
+        ] {
+            assert_eq!(pg(q).as_deref(), Some(last), "{q}");
+        }
+        // with no count, the one row
+        assert_eq!(
+            pg("/t/*[::n > 1][::m < 9] @| first").as_deref(),
+            Some(
+                "t.\"id\" IN (SELECT t.\"id\" FROM t WHERE t.n > 1 AND t.m < 9 \
+                 ORDER BY t.\"id\" LIMIT 1)"
+            )
+        );
+        assert_eq!(
+            pg("/t/*[::n > 1] @| last").as_deref(),
+            Some(
+                "t.\"id\" IN (SELECT t.\"id\" FROM t WHERE t.n > 1 ORDER BY t.\"id\" DESC LIMIT 1)"
+            )
+        );
+        let q = "/t/*[::n > 1] @| first(3)";
+        assert_eq!(
+            rows(q, Dialect::MySql, TableQuoting::Backtick, "`id`").as_deref(),
+            Some(
+                "t.`id` IN (SELECT quarb_top.k FROM (SELECT t.`id` AS k FROM t WHERE t.n > 1 \
+                 ORDER BY t.`id` LIMIT 3) AS quarb_top)"
+            )
+        );
+        assert_eq!(
+            rows(q, Dialect::Mssql, TableQuoting::Bracket, "[id]").as_deref(),
+            Some("t.[id] IN (SELECT TOP (3) t.[id] FROM t WHERE t.n > 1 ORDER BY t.[id])")
+        );
+        assert_eq!(
+            rows(q, Dialect::Oracle, TableQuoting::Double, "\"ID\"").as_deref(),
+            Some(
+                "t.\"ID\" IN (SELECT t.\"ID\" FROM t WHERE t.n > 1 ORDER BY t.\"ID\" \
+                 FETCH FIRST 3 ROWS ONLY)"
+            )
+        );
+        // Not taken: a cut with no condition before it (the engine
+        // asks the source for a prefix itself), one that is neither
+        // the first rows nor the last, a cut under a stride or an
+        // option, a condition after the step's cut, a cut that is
+        // not the pipeline's first command, and a condition the
+        // database takes as a superset.
+        for q in [
+            "/t/* @| [..3]",
+            "/t/* @| first(3)",
+            "/t/*[..3]",
+            "/t/*[::n > 1] @| [2..3]",
+            "/t/*[::n > 1] @| [3]",
+            "/t/*[::n > 1][2]",
+            "/t/*[::n > 1] @| [..6;2]",
+            "/t/*[::n > 1] @| first(0)",
+            "/t/*[::n > 1] @| first(3; --of=::m)",
+            "/t/*[::n > 1][..3][::m < 9]",
+            "/t/*[::n > 1] @| count @| first",
+            "/t/*[::a -->::k = 1] @| first(3)",
+        ] {
+            assert!(pg(q).is_none(), "{q}");
+        }
+        let q = "/t/*[::a = \"x\"] @| first(3)";
+        assert!(rows(q, Dialect::Mssql, TableQuoting::Bracket, "[id]").is_none());
+        assert!(rows(q, Dialect::Sqlite, TableQuoting::Double, "rowid").is_some());
+    }
+
+    /// A reference in a comparison of the row step, as a semi-join
+    /// (`SQL-OPTIMIZATION.md`, section 7, item 5): the comparison is
+    /// one of the far table's column, inside the EXISTS that joins
+    /// the far key to the column that refers. A row whose reference
+    /// lands on no row fails it, the `!=` too, and a negation stands
+    /// outside. The far table and its key are the catalog's to name.
+    #[test]
+    fn a_reference_in_a_comparison_is_a_semi_join() {
+        let sqlite = Some(Dialect::Sqlite);
+        let target = |table: &str, column: &str| match (table, column) {
+            ("books", "author_id" | "editor_id") => Some(("authors".to_string(), "id".to_string())),
+            ("staff", "boss") => Some(("staff".to_string(), "id".to_string())),
+            _ => None,
+        };
+        let plan = |q: &str| {
+            let mut plan = pushdown_resolving(q, sqlite).ok()?;
+            assert!(!plan.refs.is_empty(), "{q}");
+            plan.resolve_refs(sqlite, &target).is_ok().then_some(plan)
+        };
+        let sql = |q: &str| plan(q).map(|p| p.sql);
+        assert_eq!(
+            sql("/books/*[::author_id-->::name = \"Tolstoy\"] | ::id").as_deref(),
+            Some(
+                "SELECT books.id FROM books WHERE EXISTS (SELECT 1 FROM authors quarb_r1 \
+                 WHERE quarb_r1.id = books.author_id AND quarb_r1.name = 'Tolstoy')"
+            )
+        );
+        // a null of the far column is no `Twain`, as a null of the
+        // table's own is not
+        assert_eq!(
+            sql("/books/*[::author_id-->::name != \"Twain\"] | ::id").as_deref(),
+            Some(
+                "SELECT books.id FROM books WHERE EXISTS (SELECT 1 FROM authors quarb_r1 \
+                 WHERE quarb_r1.id = books.author_id AND (quarb_r1.name <> 'Twain' OR \
+                 quarb_r1.name IS NULL))"
+            )
+        );
+        // a negated ordering is the negation of its ordering, and
+        // the negation stands outside the EXISTS
+        assert_eq!(
+            sql("/books/*[::author_id-->::born !> 1800] | ::id").as_deref(),
+            Some(
+                "SELECT books.id FROM books WHERE (CASE WHEN EXISTS (SELECT 1 FROM authors \
+                 quarb_r1 WHERE quarb_r1.id = books.author_id AND quarb_r1.born > 1800) \
+                 THEN 0 ELSE 1 END = 1)"
+            )
+        );
+        // beside a column of the table's own, and two references,
+        // each under its own name
+        assert_eq!(
+            sql("/books/*[::author_id-->::born > ::pages] @| count").as_deref(),
+            Some(
+                "SELECT COUNT(*) FROM books WHERE EXISTS (SELECT 1 FROM authors quarb_r1 \
+                 WHERE quarb_r1.id = books.author_id AND quarb_r1.born > books.pages)"
+            )
+        );
+        assert_eq!(
+            sql("/books/*[::author_id-->::born > 1800 && ::editor_id-->::born < 1830] | ::id")
+                .as_deref(),
+            Some(
+                "SELECT books.id FROM books WHERE (EXISTS (SELECT 1 FROM authors quarb_r1 \
+                 WHERE quarb_r1.id = books.author_id AND quarb_r1.born > 1800) AND EXISTS \
+                 (SELECT 1 FROM authors quarb_r2 WHERE quarb_r2.id = books.editor_id AND \
+                 quarb_r2.born < 1830))"
+            )
+        );
+        // a table that refers to itself
+        assert_eq!(
+            sql("/staff/*[::boss-->::name = \"ada\"] | ::name").as_deref(),
+            Some(
+                "SELECT staff.name FROM staff WHERE EXISTS (SELECT 1 FROM staff quarb_r1 \
+                 WHERE quarb_r1.id = staff.boss AND quarb_r1.name = 'ada')"
+            )
+        );
+        // what the plan holds once the names are written: the far
+        // table among its tables, the two keys held to numbers
+        let held = plan("/books/*[::author_id-->::name = \"Tolstoy\"] | ::id").unwrap();
+        assert_eq!(held.tables, ["books", "authors"]);
+        assert!(held.refs.is_empty());
+        for key in ["author_id", "id"] {
+            assert!(held.column_types.numeric.iter().any(|c| c == key), "{key}");
+            assert!(held.column_types.named.iter().any(|c| c == key), "{key}");
+        }
+        assert_eq!(held.column_types.text, ["name"]);
+        // a column the catalog declares no one key for
+        assert!(plan("/books/*[::code-->::name = \"Twain\"] | ::id").is_none());
+        // a far name the database would read as another when it is
+        // written bare
+        let capitals = |_: &str, _: &str| Some(("Authors".to_string(), "id".to_string()));
+        let q = "/books/*[::author_id-->::name = \"Tolstoy\"] | ::id";
+        let mut plan = pushdown_resolving(q, Some(Dialect::Postgres)).unwrap();
+        assert_eq!(
+            plan.resolve_refs(Some(Dialect::Postgres), &capitals),
+            Err(("books".to_string(), "author_id".to_string()))
+        );
+        // unasked, the reference is refused as it was
+        assert!(pushdown_explained(q, sqlite).is_err());
+        // The prefilter's condition is written the same way.
+        let mut part = partial_pushdown_resolving(
+            "/books/*[::author_id-->::name != \"Twain\"]",
+            sqlite,
+            true,
+            TableQuoting::Double,
+        )
+        .unwrap();
+        assert_eq!(part.refs.len(), 1);
+        assert_eq!(part.resolve_refs(sqlite, &target), Ok(()));
+        assert_eq!(
+            part.where_sql,
+            "EXISTS (SELECT 1 FROM authors quarb_r1 WHERE quarb_r1.id = books.author_id AND \
+             (quarb_r1.name <> 'Twain' OR quarb_r1.name IS NULL))"
+        );
+        assert_eq!(part.far_tables, ["authors"]);
+        assert!(partial_pushdown("/books/*[::author_id-->::name != \"Twain\"]", sqlite).is_none());
+    }
+
+    /// What is no reference a semi-join is written for: two in one
+    /// comparison, a chain of two, a condition on the step, a
+    /// reference by a label, a read with no comparison, and a
+    /// reference inside arithmetic. Each is refused as before.
+    #[test]
+    fn a_semi_join_is_written_for_one_plain_reference() {
+        for q in [
+            "/books/*[::author_id-->::name = ::editor_id-->::name] | ::id",
+            "/books/*[::author_id-->::agent_id-->::name = \"x\"] | ::id",
+            "/books/*[::author_id-->[::born > 1]::name = \"x\"] | ::id",
+            "/books/*[->author::name = \"x\"] | ::id",
+            "/books/*[::author_id-->::name] | ::id",
+            "/books/*[::author_id-->] | ::id",
+            "/books/*[::author_id-->::born + 1 > 1800] | ::id",
+            "/books/*[::author_id-->/x::y = 1] | ::id",
+        ] {
+            let refs = pushdown_resolving(q, Some(Dialect::Sqlite)).map(|p| p.refs.len());
+            assert!(!matches!(refs, Ok(n) if n > 0), "{q}: {refs:?}");
+        }
+    }
+
+    /// A float at or past 2^53 is no literal of a plan: the engine
+    /// compares a whole number with it as two doubles, and a
+    /// database compares them exactly, so the two answered other
+    /// rows (the review of 2026-12-17, bridges-sql B-P3). A whole
+    /// number written as one stays an integer on both sides.
+    #[test]
+    fn a_float_past_two_to_the_53_is_no_literal_of_a_plan() {
+        let sqlite = Some(Dialect::Sqlite);
+        for q in [
+            // (a whole number no integer holds is read as a float)
+            "/t/*[::n = 9223372036854775808]::id",
+            "/t/*[::n < 9223372036854775808]::id",
+            "/t/*[::n = 9007199254740992.0]::id",
+            "/t/*[::n > -9007199254740992.0]::id",
+            "/t/*[::n < 1e19]::id",
+        ] {
+            assert!(pushdown(q, sqlite).is_none(), "{q}");
+            assert!(partial_pushdown(q, sqlite).is_none(), "{q}");
+        }
+        for (q, sql) in [
+            // (a whole number a float holds stands as it is)
+            (
+                "/t/*[::n = 9007199254740994]::id",
+                "SELECT t.id FROM t WHERE t.n = 9007199254740994",
+            ),
+            (
+                "/t/*[::n = 9007199254740991.0]::id",
+                "SELECT t.id FROM t WHERE t.n = 9007199254740991.0",
+            ),
+            (
+                "/t/*[::n < 1e15]::id",
+                "SELECT t.id FROM t WHERE t.n < 1000000000000000.0",
+            ),
+        ] {
+            assert_eq!(
+                pushdown(q, sqlite).map(|p| p.sql).as_deref(),
+                Some(sql),
+                "{q}"
+            );
+        }
+    }
+
+    /// SQLite compares a whole number with a float exactly, and the
+    /// engine as two floats (the specification's rule). A whole
+    /// literal that no float holds is written twice on SQLite, as it
+    /// stands for the values that are no floats and as the float
+    /// nearest it for those that are, each half with its own
+    /// comparison on the column. Two columns compared as numbers are
+    /// held to one kind there. The other dialects turn the whole
+    /// number into a float themselves and are written plain. (The
+    /// review of 2026-12-17, bridges-sql B-P3, its second half.)
+    #[test]
+    fn a_whole_number_past_two_to_the_53_beside_a_float_on_sqlite() {
+        let sqlite = Some(Dialect::Sqlite);
+        for (q, sql) in [
+            (
+                "/t/*[::r = 9007199254740993]::id",
+                "SELECT t.id FROM t WHERE ((typeof(t.r) <> 'real' AND t.r = 9007199254740993) \
+                 OR (typeof(t.r) = 'real' AND t.r = 9007199254740992.0))",
+            ),
+            (
+                "/t/*[9007199254740993 > ::r]::id",
+                "SELECT t.id FROM t WHERE ((typeof(t.r) <> 'real' AND 9007199254740993 > t.r) \
+                 OR (typeof(t.r) = 'real' AND 9007199254740992.0 > t.r))",
+            ),
+            // (a null is no float: the first half says its case)
+            (
+                "/t/*[::r != 9007199254740993]::id",
+                "SELECT t.id FROM t WHERE ((typeof(t.r) <> 'real' AND (t.r <> \
+                 9007199254740993 OR t.r IS NULL)) OR (typeof(t.r) = 'real' AND (t.r <> \
+                 9007199254740992.0 OR t.r IS NULL)))",
+            ),
+        ] {
+            assert_eq!(
+                pushdown(q, sqlite).map(|p| p.sql).as_deref(),
+                Some(sql),
+                "{q}"
+            );
+        }
+        // the servers compare the two as floats, as the engine does
+        for dialect in [
+            Dialect::Postgres,
+            Dialect::MySql,
+            Dialect::Mssql,
+            Dialect::Oracle,
+        ] {
+            assert_eq!(
+                pushdown("/t/*[::r = 9007199254740993]::id", Some(dialect))
+                    .map(|p| p.sql)
+                    .as_deref(),
+                Some("SELECT t.id FROM t WHERE t.r = 9007199254740993"),
+                "{dialect:?}"
+            );
+        }
+        // two columns compared, and the columns of a computation
+        // beside one: held to one kind on SQLite, and nowhere else
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let held =
+            |q: &str, dialect: Dialect| pushdown(q, Some(dialect)).unwrap().column_types.one_kind;
+        assert_eq!(
+            held("/t/*[::n > ::r]::id", Dialect::Sqlite),
+            [pair("n", "r")]
+        );
+        assert_eq!(
+            held("/t/*[::n + ::m > ::r]::id", Dialect::Sqlite),
+            [pair("n", "m"), pair("n", "r"), pair("m", "r")]
+        );
+        assert_eq!(held("/t/*[::n > 1]::id", Dialect::Sqlite), []);
+        assert_eq!(held("/t/*[::n > ::r]::id", Dialect::Postgres), []);
     }
 }

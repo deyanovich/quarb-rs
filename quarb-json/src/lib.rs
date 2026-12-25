@@ -7,11 +7,16 @@
 //! - A node's *name* is the object key or the ordinal that leads to
 //!   it, counted from one, so `/users/1/name` navigates by key and
 //!   ordinal just like a file path. The root is unnamed.
-//! - A node's *trait* is its JSON type (`<object>`, `<string>`,
-//!   `<number>`, `<boolean>`, `<null>`), so the value type is
-//!   available for filtering alongside the key. An array's trait is
-//!   `<list>`, Quarb's word for it (since 0.79), and `:::type`
-//!   keeps the JSON type, `array`.
+//! - A primitive's *trait* is its JSON type (`<string>`, `<number>`,
+//!   `<boolean>`, `<null>`), so the value type is available for
+//!   filtering alongside the key, and `<scalar>` stands beside it.
+//!   An array's trait is `<list>`, Quarb's word for it (since 0.79).
+//!   An object carries no trait (since 0.80): it is the plain node,
+//!   `:kind` answers `node` for it, and `<!*>` selects it.
+//! - `:::type` keeps the JSON type, `object` and `array` for the
+//!   two containers. A format read through this adapter answers
+//!   `:::type` in its own words for them
+//!   ([`JsonAdapter::with_container_types`]).
 //! - A primitive's default projection (`::`) is its value.
 //! - A scalar-valued object field is *also* a property of its
 //!   object (`::port` where `port` holds a primitive) — dual
@@ -43,8 +48,11 @@
 //! node: a document that is a scalar, or an array of scalars,
 //! carries it as the root's `::`.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use serde_json::Value as Json;
+
+mod kept;
+pub use kept::Kept;
 
 /// How a document is read onto the arbor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -56,7 +64,8 @@ pub enum Reading {
     Property,
 }
 
-/// The JSON type of a node, used as its trait.
+/// The JSON type of a node: the trait of a primitive, `list` for an
+/// array, and no trait for an object.
 #[derive(Clone, Copy)]
 enum Kind {
     Object,
@@ -65,6 +74,11 @@ enum Kind {
     Number,
     Boolean,
     Null,
+    /// A point of the timeline, which JSON cannot write: a TOML
+    /// offset date-time, put back on its node after the build
+    /// ([`JsonAdapter::restore`]). Its word is the one the CBOR
+    /// adapter says for the same value.
+    Instant,
 }
 
 impl Kind {
@@ -85,10 +99,16 @@ impl Kind {
             Value::Int(_) | Value::Float(_) => Kind::Number,
             Value::Bool(_) => Kind::Boolean,
             Value::Null => Kind::Null,
+            Value::Instant { .. } => Kind::Instant,
             _ => Kind::Array,
         }
     }
 
+    /// The kind's word. A primitive's and an array's is the node's
+    /// trait. An object's is no trait: the container that holds its
+    /// members under names is the plain node (the user's ruling of
+    /// 2026-12-22; `object` was its trait until 0.80), and its word
+    /// is kept for `:::type` alone.
     fn name(self) -> &'static str {
         match self {
             Kind::Object => "object",
@@ -97,6 +117,7 @@ impl Kind {
             Kind::Number => "number",
             Kind::Boolean => "boolean",
             Kind::Null => "null",
+            Kind::Instant => "instant",
         }
     }
 
@@ -109,6 +130,24 @@ impl Kind {
             other => other.name(),
         }
     }
+}
+
+/// A format's own words for its two containers, as `:::type` answers
+/// them: the one that holds its members under names, and the one
+/// that holds them in order (the user's ruling of 2026-12-22, "the
+/// table as given": `object` and `array` in JSON, `mapping` and
+/// `sequence` in YAML, `table` and `array` in TOML).
+#[derive(Clone, Copy)]
+struct Containers {
+    keyed: &'static str,
+    ordered: &'static str,
+}
+
+impl Containers {
+    const JSON: Containers = Containers {
+        keyed: "object",
+        ordered: "array",
+    };
 }
 
 /// A list item's name: its ordinal ([`quarb::item_name`]).
@@ -150,6 +189,8 @@ pub struct JsonAdapter {
     key_index: std::collections::HashMap<String, u32>,
     root: NodeId,
     reading: Reading,
+    /// The format's own words for its two containers (`:::type`).
+    containers: Containers,
 }
 
 /// The arena under construction: the nodes and the key table. The
@@ -216,6 +257,7 @@ impl Builder {
             key_index: self.key_index,
             root: NodeId(0),
             reading,
+            containers: Containers::JSON,
         }
     }
 }
@@ -675,6 +717,19 @@ impl JsonAdapter {
         self.reading
     }
 
+    /// Name the two containers as the format this document was
+    /// written in names them: `keyed` the one that holds its members
+    /// under names, `ordered` the one that holds them in order.
+    /// `:::type` answers these words (`mapping` and `sequence` for a
+    /// YAML document, `table` and `array` for a TOML one), where it
+    /// answered JSON's `object` and `array` for every format read
+    /// through this adapter. The traits are the same in every
+    /// format, and a query written by them reads all of them.
+    pub fn with_container_types(mut self, keyed: &'static str, ordered: &'static str) -> Self {
+        self.containers = Containers { keyed, ordered };
+        self
+    }
+
     /// Parse newline-delimited JSON (JSONL / NDJSON): every
     /// non-empty line is one value, and the document is their
     /// array — so `/*` iterates the lines, exactly as it would
@@ -861,6 +916,16 @@ fn property_value(value: &Json) -> Value {
 /// The property reading over a parsed tree: intern `value` as a
 /// node when it is a container (or the root), its scalar fields
 /// and elements kept as values on it.
+///
+/// The nodes are numbered as the streaming build numbers them
+/// ([`PropSeed`]), so that one document has the same ids whichever
+/// door builds it. That build cannot know that an array under a key
+/// is a node until a container shows among its elements, and makes
+/// the array's node then, after every node of that element: the
+/// same order is kept here. (The array's node was made before its
+/// elements, and `/teams/1/members/1:id` answered 4 for a YAML or a
+/// TOML file under the property reading where the JSON file's
+/// answered 2: found on 2026-12-10.)
 fn build_property(
     value: &Json,
     name: Option<Name>,
@@ -874,7 +939,24 @@ fn build_property(
     } else {
         Value::Null
     };
+    // The first container among the elements of an array under a
+    // key, built before the array's own node under a placeholder
+    // parent, as the streaming build has it.
+    let first = match (value, name) {
+        (Json::Array(arr), Some(Name::Key(_))) => arr
+            .iter()
+            .position(|v| matches!(v, Json::Object(_) | Json::Array(_)))
+            .map(|i| {
+                let placeholder = Some(NodeId(u64::MAX));
+                let child = build_property(&arr[i], Some(Name::Index(i as u32)), placeholder, b);
+                (i, child)
+            }),
+        _ => None,
+    };
     let this = b.push(name, kind, scalar, parent);
+    if let Some((_, child)) = first {
+        b.reparent(child, this);
+    }
     match value {
         Json::Object(map) => {
             for (k, v) in map {
@@ -889,6 +971,9 @@ fn build_property(
         Json::Array(arr) => {
             let root_list = parent.is_none() && is_property_shaped(value);
             for (i, v) in arr.iter().enumerate() {
+                if first.is_some_and(|(built, _)| built == i) {
+                    continue;
+                }
                 if matches!(v, Json::Object(_) | Json::Array(_)) {
                     build_property(v, Some(Name::Index(i as u32)), Some(this), b);
                 } else if !root_list {
@@ -916,7 +1001,7 @@ fn scalar_of(value: &Json) -> Value {
     }
 }
 
-impl AstAdapter for JsonAdapter {
+impl ArborAdapter for JsonAdapter {
     /// The arena knows exactly how many nodes a step reaches; a
     /// conjunct makes that an upper bound. Nothing is read.
     fn estimate(&self, scope: &[&str], plan: &quarb::StepPlan<'_>) -> Option<quarb::Estimate> {
@@ -945,17 +1030,25 @@ impl AstAdapter for JsonAdapter {
         self.nodes[node.0 as usize].parent
     }
 
-    /// The node's JSON type: `<object>`, `<string>`, `<number>`, …
-    /// The value type, and `scalar` over the primitive types — the
-    /// ones dual exposure answers as properties (string, number,
-    /// boolean, and null: a null field is exposed too).
+    /// A primitive's JSON type, `<string>`, `<number>`, …, and
+    /// `scalar` over the primitive types — the ones dual exposure
+    /// answers as properties (string, number, boolean, and null: a
+    /// null field is exposed too). An array's `list`.
+    ///
+    /// An object carries no trait, in either reading (the user's
+    /// ruling of 2026-12-22, "Agreed": no trait for the container
+    /// that holds its members under names; it is the plain node).
+    /// The engine answers `node` for its `:kind`, as for any node
+    /// with no trait, `<node>` selects nothing, and `<!*>` selects
+    /// such nodes. It carried `object`, and `:::type` still says
+    /// that word.
     fn traits(&self, node: NodeId) -> Vec<String> {
         let kind = self.nodes[node.0 as usize].kind;
-        let mut out = vec![kind.name().to_string()];
-        if !matches!(kind, Kind::Object | Kind::Array) {
-            out.push("scalar".to_string());
+        match kind {
+            Kind::Object => Vec::new(),
+            Kind::Array => vec![kind.name().to_string()],
+            _ => vec![kind.name().to_string(), "scalar".to_string()],
         }
-        out
     }
 
     /// Dual exposure: a scalar-valued object field answers as a
@@ -1043,6 +1136,39 @@ impl AstAdapter for JsonAdapter {
         }
     }
 
+    /// The names `::name` answers for. In the property reading they
+    /// are the scalar members', a child being a container there,
+    /// which answers to navigation alone and is no property (the
+    /// user's ruling of 2026-12-22, L103); the engine's default asks
+    /// each child's name of `property` to the same answer, at a cost
+    /// that grows with the members times the children. In the node
+    /// reading the default's rule is the one that holds: a member
+    /// that is a scalar reads under its name, a container does not.
+    fn property_names(&self, node: NodeId) -> Vec<String> {
+        // (a member that is null has no value and is not listed: the
+        // user's ruling of 2026-12-22, L108)
+        if self.reading == Reading::Property {
+            return self
+                .properties(node)
+                .into_iter()
+                .filter(|(_, v)| !matches!(v, Value::Null))
+                .map(|(k, _)| k)
+                .collect();
+        }
+        let mut names: Vec<String> = Vec::new();
+        for &c in &self.nodes[node.0 as usize].children {
+            if let Some(name) = self.name(c)
+                && !names.contains(&name)
+                && self
+                    .property(node, &name)
+                    .is_some_and(|v| !matches!(v, Value::Null))
+            {
+                names.push(name);
+            }
+        }
+        names
+    }
+
     /// A primitive projects to its value; a container has no default
     /// projection (navigate into it instead).
     fn default_value(&self, node: NodeId) -> Option<Value> {
@@ -1073,17 +1199,27 @@ impl AstAdapter for JsonAdapter {
         &["type", "length"]
     }
 
-    /// `:::type` (the JSON type) and `:::length` (element count for a
-    /// container, character count for a string).
+    /// `:::type` (the type in the format's own word: the JSON type,
+    /// and for a container what the document's format calls it) and
+    /// `:::length` (element count for a container, character count
+    /// for a string).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         // (the trait a list node carried until 0.79, for the
         // engine's note: KIND_RENAMED)
         if key == quarb::adapter::KINDS_RENAMED {
-            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+            return (node == self.root())
+                .then(|| quarb::adapter::container_traits_renamed("object"));
         }
         let n = &self.nodes[node.0 as usize];
         match key {
-            "type" => Some(Value::Str(n.kind.json_type().to_string())),
+            "type" => Some(Value::Str(
+                match n.kind {
+                    Kind::Object => self.containers.keyed,
+                    Kind::Array => self.containers.ordered,
+                    scalar => scalar.json_type(),
+                }
+                .to_string(),
+            )),
             "length" => match n.kind {
                 Kind::Object | Kind::Array => Some(Value::Int(
                     (n.children.len() + n.fields.len() + n.items.len()) as i64,
@@ -1364,7 +1500,7 @@ impl JsonLines {
     }
 }
 
-impl AstAdapter for JsonLines {
+impl ArborAdapter for JsonLines {
     fn estimate(&self, _scope: &[&str], plan: &quarb::StepPlan<'_>) -> Option<quarb::Estimate> {
         let n = self.offsets.len() as u64;
         let nodes = match plan.limit {
@@ -1382,6 +1518,23 @@ impl AstAdapter for JsonLines {
 
     fn root(&self) -> NodeId {
         NodeId(0)
+    }
+
+    /// The root, a line the file holds, and a node of that line's
+    /// own arbor. (The default guard asks `parent`, which answers
+    /// the root for the first node of ANY line, by arithmetic: the
+    /// first node of line 100,000 of a file of two lines was a
+    /// node.)
+    fn has_node(&self, node: NodeId) -> bool {
+        match Self::unpack(node) {
+            None => node.0 == 0,
+            Some((i, local)) => {
+                (i as usize) < self.offsets.len()
+                    && (local.0 == 1
+                        || (local.0 > 1
+                            && self.with_line(i, |a| a.has_node(local)).unwrap_or(false)))
+            }
+        }
     }
 
     fn walks_for_references(&self) -> bool {
@@ -1482,7 +1635,8 @@ impl AstAdapter for JsonLines {
         // (the trait a list node carried until 0.79, for the
         // engine's note: KIND_RENAMED)
         if key == quarb::adapter::KINDS_RENAMED {
-            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+            return (node == self.root())
+                .then(|| quarb::adapter::container_traits_renamed("object"));
         }
         match Self::unpack(node) {
             None => match key {
@@ -1896,7 +2050,7 @@ fn scan_arrays(bytes: &[u8]) -> Option<Vec<Scanned>> {
     }
 }
 
-impl AstAdapter for JsonArray {
+impl ArborAdapter for JsonArray {
     fn estimate(&self, _scope: &[&str], plan: &quarb::StepPlan<'_>) -> Option<quarb::Estimate> {
         let n = self.offsets.len() as u64;
         let nodes = match plan.limit {
@@ -1914,6 +2068,22 @@ impl AstAdapter for JsonArray {
 
     fn root(&self) -> NodeId {
         self.prefix.root()
+    }
+
+    /// A node of the document around the array, an item the array
+    /// holds, and a node of that item's own arbor. (The default
+    /// guard asks `parent`, which answers the array for the first
+    /// node of ANY item, by arithmetic.)
+    fn has_node(&self, node: NodeId) -> bool {
+        match Self::unpack(node) {
+            None => self.prefix.has_node(node),
+            Some((i, local)) => {
+                (i as usize) < self.offsets.len()
+                    && (local.0 == 1
+                        || (local.0 > 1
+                            && self.with_element(i, |a| a.has_node(local)).unwrap_or(false)))
+            }
+        }
     }
 
     fn walks_for_references(&self) -> bool {
@@ -2013,7 +2183,8 @@ impl AstAdapter for JsonArray {
         // (the trait a list node carried until 0.79, for the
         // engine's note: KIND_RENAMED)
         if key == quarb::adapter::KINDS_RENAMED {
-            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+            return (node == self.root())
+                .then(|| quarb::adapter::container_traits_renamed("object"));
         }
         match Self::unpack(node) {
             Some((i, local)) => self.with_element(i, |a| a.metadata(local, key)).flatten(),

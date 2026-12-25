@@ -29,6 +29,7 @@
 
 use crate::QuarbError;
 use crate::graph::source::READINGS;
+use crate::target::Target;
 
 /// One mount string, read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,17 +41,32 @@ pub struct MountString {
     /// target stands here without its quotes, with `./` in front
     /// where its own text would read as a name or a word and a colon
     /// (`./year=2024/fleet.json`), so that this text reads back as
-    /// itself.
-    pub target: String,
+    /// itself. It prints masked ([`Target`]); an opener asks for
+    /// `target.raw()`.
+    pub target: Target,
 }
 
 impl MountString {
     /// The mount string as one text that reads back as this one:
-    /// `NAME=TARGET`, or the target alone.
-    pub fn text(&self) -> String {
+    /// `NAME=TARGET`, or the target alone, AS WRITTEN, a password
+    /// with it. For a host that reads the string again or keys a
+    /// session by it, never for a text a person reads: that is the
+    /// string printed (`{}`), which is masked.
+    pub fn raw_text(&self) -> String {
         match &self.name {
-            Some(name) => format!("{name}={}", self.target),
-            None => self.target.clone(),
+            Some(name) => format!("{name}={}", self.target.raw()),
+            None => self.target.raw().to_string(),
+        }
+    }
+}
+
+/// The mount string as a text may quote it: `NAME=TARGET`, or the
+/// target alone, what is secret in the target masked.
+impl std::fmt::Display for MountString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.name {
+            Some(name) => write!(f, "{name}={}", self.target),
+            None => write!(f, "{}", self.target),
         }
     }
 }
@@ -138,13 +154,9 @@ pub fn read_mount_string_with(
     // string that does not read)
     let refused = |why: String| {
         // (the reason may write the target again, as the line to
-        // write in its place: every word of it is taken through the
-        // same masking as the string it quotes)
-        let why = why
-            .split(' ')
-            .map(crate::target::redact)
-            .collect::<Vec<_>>()
-            .join(" ");
+        // write in its place. The error masks its words whole where
+        // it is made. Word by word, a password in quotes that holds
+        // spaces was cut at its first space and its tail printed.)
         QuarbError::parse(format!(
             "the mount string '{}': {why}",
             crate::target::redact(written)
@@ -174,7 +186,10 @@ pub fn read_mount_string_with(
         if after.starts_with("//") {
             // a URL, whole: its `?` is its own
             target.push_str(rest);
-            return Ok(MountString { name, target });
+            return Ok(MountString {
+                name,
+                target: Target::new(target),
+            });
         }
         if word.len() == 1 && (after.starts_with('\\') || after.starts_with('/')) {
             // a drive
@@ -189,7 +204,10 @@ pub fn read_mount_string_with(
         if knows(word) {
             // a source's own scheme (`kafka:topic`): whole
             target.push_str(rest);
-            return Ok(MountString { name, target });
+            return Ok(MountString {
+                name,
+                target: Target::new(target),
+            });
         }
         if let Some(notation) = formats(word) {
             let named = name.as_deref().map(|n| format!("{n}=")).unwrap_or_default();
@@ -275,7 +293,10 @@ pub fn read_mount_string_with(
         }
         target.push_str(rest);
     }
-    Ok(MountString { name, target })
+    Ok(MountString {
+        name,
+        target: Target::new(target),
+    })
 }
 
 /// A target's path and its options: the options open at the first
@@ -341,27 +362,47 @@ pub fn target_source(target: &str) -> String {
             .collect::<Vec<_>>()
             .join(" ");
     }
-    let (mut path, _) = target_and_options(target);
+    // the readings written in front
+    let mut path = target;
     while let Some((word, rest)) = path.split_once(':') {
         if !crate::source::READINGS.contains(&word) {
             break;
         }
         path = rest;
     }
-    let path = unquoted_target(path);
-    let Some((scheme, rest)) = path.split_once("://") else {
-        return path.into_owned();
-    };
-    // (a `#` opens a fragment, which names no store either)
-    let rest = rest.split('#').next().unwrap_or(rest);
-    // The userinfo ends at the last `@` before the first `/` (a
-    // password may hold `@`).
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    let rest = match rest[..authority_end].rfind('@') {
-        Some(at) => &rest[at + 1..],
-        None => rest,
-    };
-    format!("{scheme}://{rest}")
+    // A store's address: its scheme stands at the head of what the
+    // readings leave, so nothing that opens a path or an option
+    // stands before its `://`. (The first `://` anywhere was taken
+    // for one: a file whose option holds a URL,
+    // `web:mouseion?base=https://mouseion.example/`, was an address
+    // of the scheme `mouseion?base=https`, and its source was the
+    // target with its options, where a source keeps none. The cloud
+    // review of 2026-12-18.)
+    //
+    // Its userinfo is found first, as the address is parted
+    // (`target::login`): a password may hold the `/`, the `?` and the
+    // `#` that would open what follows, and none of it is a part of
+    // the source. (Cut at the first `?` or `#`, a password that held
+    // one was written into `:source` up to it. Read as the mask reads
+    // it, to the last `@` of the address, an `@` in a path or an
+    // option beside a password took the host and the path with it:
+    // `neo4j://u:pw@db:7687/app?key=a@b` was the store `neo4j://b`.
+    // The cloud review of 2026-12-18.)
+    if !path.starts_with('"')
+        && let Some((scheme, rest)) = path.split_once("://")
+        && !scheme.contains(['?', '#', '/', '\\', '"', ' '])
+    {
+        let rest = match crate::target::login(rest) {
+            Some(info) => &rest[info.end + 1..],
+            None => rest,
+        };
+        // (an option names no store, and neither does a fragment)
+        let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+        return format!("{scheme}://{rest}");
+    }
+    // a file's path, its options set aside and its quotes taken off
+    let (path, _) = target_and_options(path);
+    unquoted_target(path).into_owned()
 }
 
 /// A target's path as an opener takes it to the disk: the quotes a
@@ -484,8 +525,43 @@ mod source_tests {
                 "kafka://ada:pw@a:9092,b:9092?sasl=plain&tls=1",
                 "kafka://a:9092,b:9092",
             ),
-            // an `@` after the authority is the path's own
+            // a password that holds `/`, `?` or `#` is no part of
+            // the source, to its last letter
+            ("neo4j://virgil:Made/Up7@db:7687/app", "neo4j://db:7687/app"),
+            (
+                "neo4j://virgil:Made?Up7@db:7687/app?key=id",
+                "neo4j://db:7687/app",
+            ),
+            (
+                "text:neo4j://virgil:Made#Up7@db:7687/app",
+                "neo4j://db:7687/app",
+            ),
+            // a file whose option holds a URL is a file: the scheme
+            // of an address stands at its head
+            ("web:mouseion?base=https://mouseion.example/", "mouseion"),
+            ("site.tar?base=https://example.org/", "site.tar"),
+            ("notes/a.md?base=http://ada:pw@host/x", "notes/a.md"),
+            // (a scheme behind a source's own word is one)
+            (
+                "sparql:http://ada:pw@host/query?limit=5",
+                "sparql:http://host/query",
+            ),
+            // an `@` after the authority is the path's own, beside
+            // a password too
+            ("neo4j://u:pw@db:7687/app?key=a@b", "neo4j://db:7687/app"),
+            (
+                "imaps://ada:pw@host/Lists/dev@lists",
+                "imaps://host/Lists/dev@lists",
+            ),
+            (
+                "mongodb://u:pw@h1:27017,h2:27017/app?x=a@b",
+                "mongodb://h1:27017,h2:27017/app",
+            ),
             ("https://host/users/@ada", "https://host/users/@ada"),
+            (
+                "https://host:8443/users/@ada?x=1",
+                "https://host:8443/users/@ada",
+            ),
             // the keyword form of a PostgreSQL connection
             (
                 "host=db.example.org port=5432 user=ada password=s3cret dbname=app sslmode=require",

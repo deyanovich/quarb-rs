@@ -37,7 +37,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::graph::adapter::{AstAdapter, Conjunct, Estimate, Selection, StepPlan};
+use crate::graph::adapter::{ArborAdapter, Conjunct, Estimate, Selection, StepPlan};
 use crate::value::quantity::{is_name_char, parse_unit_text, unscale_by};
 use crate::{Diagnostic, NodeId, Value};
 
@@ -743,7 +743,7 @@ impl Plan {
 /// The adapter `inner` under the convention: node ids are its own,
 /// the properties of every node read through the plan its names
 /// decide.
-pub struct AutoUnits<A: AstAdapter> {
+pub struct AutoUnits<A: ArborAdapter> {
     pub inner: A,
     suffixes: Option<Suffixes>,
     /// `?slugs` / `?slugs=-`: the separator of the slugged names.
@@ -776,7 +776,7 @@ pub struct AutoUnits<A: AstAdapter> {
 /// deciding cells in.
 const PROBE: usize = 32;
 
-impl<A: AstAdapter> AutoUnits<A> {
+impl<A: ArborAdapter> AutoUnits<A> {
     pub fn new(inner: A, suffixes: Suffixes, target: &str) -> Self {
         Self::with(inner, Some(suffixes), None, target)
     }
@@ -1145,14 +1145,43 @@ impl<A: AstAdapter> AutoUnits<A> {
             return plan.clone();
         }
         let shaped = self.inner.row_columns(node);
-        let names = shaped
-            .clone()
-            .unwrap_or_else(|| self.inner.property_names(node));
+        let names = shaped.clone().unwrap_or_else(|| self.member_names(node));
         let plan = self.plan_for(node, &names);
         if let (Some(p), Some(_)) = (parent, shaped) {
             self.by_parent.borrow_mut().insert(p, plan.clone());
         }
         plan
+    }
+
+    /// The names a plan is drawn over: every member of the node,
+    /// whatever its value, its properties, then what the source lists
+    /// beside them, then its children. The source's own list of
+    /// property names holds the properties that have a value, a null
+    /// being no field of a record (the user's ruling of 2026-12-22,
+    /// L108). A plan drawn over that list lost the rename of a member
+    /// that is null in one record: under `?autounits` the leg whose
+    /// `time_min` is null kept the member's raw name, and `/legs/* @|
+    /// #` had a column `time_min` beside `time`.
+    fn member_names(&self, node: NodeId) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .inner
+            .properties(node)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        for name in self.inner.property_names(node) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        for child in self.inner.children(node) {
+            if let Some(name) = self.inner.name(child)
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
+        }
+        names
     }
 
     /// The plan a member node reads through — a document's record
@@ -1215,7 +1244,7 @@ impl<A: AstAdapter> AutoUnits<A> {
                 n,
                 self.inner
                     .row_columns(n)
-                    .unwrap_or_else(|| self.inner.property_names(n)),
+                    .unwrap_or_else(|| self.member_names(n)),
             )
         });
         self.headers.borrow_mut().insert(node, header.clone());
@@ -1277,10 +1306,10 @@ impl<A: AstAdapter> AutoUnits<A> {
     }
 }
 
-impl<A: AstAdapter> AstAdapter for AutoUnits<A> {
+impl<A: ArborAdapter> ArborAdapter for AutoUnits<A> {
     // (`surface` is left at the default, open: the convention renames
     // the properties, and the inner names would warn of the new ones)
-    crate::forward_ast_adapter!(inner; except property, properties, property_names,
+    crate::forward_arbor_adapter!(inner; except property, properties, property_names,
         row_columns, surface, row_text, prefetch_properties, select, select_plan, estimate, count,
         index_lookup, property_withheld, reference_properties, resolve,
         name, children_named, answers_to, default_value, descendants_named, descendants_where);
@@ -1387,7 +1416,7 @@ impl<A: AstAdapter> AstAdapter for AutoUnits<A> {
             &self
                 .inner
                 .row_columns(node)
-                .unwrap_or_else(|| names.clone()),
+                .unwrap_or_else(|| self.member_names(node)),
             node,
         );
         if plan.is_empty() {
@@ -1651,7 +1680,7 @@ mod tests {
     use super::*;
 
     struct Probe;
-    impl AstAdapter for Probe {
+    impl ArborAdapter for Probe {
         fn root(&self) -> NodeId {
             NodeId(1)
         }

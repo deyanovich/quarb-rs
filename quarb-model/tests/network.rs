@@ -4,7 +4,7 @@
 //! The refs resolve by a key property, and the edge connects the
 //! very nodes they resolved to.
 
-use quarb::AstAdapter as _;
+use quarb::ArborAdapter as _;
 use quarb_json::JsonAdapter;
 use quarb_model::{ModelAdapter, parse_model};
 

@@ -26,12 +26,33 @@ fn hosts(tag: &str) -> (PathBuf, String) {
     (dir, mount)
 }
 
+/// The command line of a run. A query that opens with an expression
+/// head reads no source, and the tool tells of one named beside it
+/// (SOURCE_UNREAD): such a query is run with none, the sources that
+/// follow it on the line left out.
+fn command_line<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let head = |a: &&str| {
+        let a = a.trim_start();
+        a.starts_with('=')
+            || ((a.starts_with("def ") || a.starts_with("macro ")) && quarb::opens_with_head(a))
+    };
+    // (an environment is no source: `sh=shell:`, `u=exec:DIR`)
+    let environment = |a: &str| a.contains("=shell:") || a.contains("=exec:");
+    match args.iter().rposition(head) {
+        Some(query) if args[query + 1..].iter().all(|a| !a.starts_with('-')) => {
+            let mut line = args[..=query].to_vec();
+            line.extend(args[query + 1..].iter().copied().filter(|a| environment(a)));
+            line
+        }
+        _ => args.to_vec(),
+    }
+}
+
 fn run(query: &str, mount: &str, flags: &[&str]) -> std::process::Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
         .env("QUARB_LOCALE", "C")
         .args(flags)
-        .arg(query)
-        .arg(mount)
+        .args(command_line(&[query, mount]))
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap()
@@ -380,4 +401,90 @@ fn the_keys_of_correlate_that_no_label_could_match_are_told() {
         &["--fail-on-warning"],
     );
     assert_eq!(out.status.code(), Some(3));
+}
+
+/// A comparison is told by its place, and a copy of it keeps the
+/// place: `map` evaluates a copy of its body, and the count was kept
+/// under the comparison's address, so the second `map` of a query,
+/// whose copy stood where the first one's had, was counted as the
+/// first. Two comparisons were told as one line of six pairs, and a
+/// comparison lost its warning whole to the looks another had spent
+/// at that address. (The review of 2026-12-17, values B3.)
+#[test]
+fn a_comparison_is_told_by_its_place_and_not_by_where_a_copy_stood() {
+    let (_dir, m) = hosts("place");
+    // two comparisons, each in a `map`: a line each, three pairs each
+    let (rows, lines) = told(
+        "= @(5_km; 6_km; 7_km) | %(a = map(> 1_s); b = map(> 2_kg))",
+        &m,
+    );
+    assert_eq!(
+        rows,
+        ["%(a = @(false; false; false); b = @(false; false; false))"]
+    );
+    assert_eq!(
+        lines,
+        [
+            line(
+                "$_ > 1_s",
+                "3 pairs compared quantities of unlike dimensions (the first: 5_km against \
+                 1_s, m and s)"
+            ),
+            line(
+                "$_ > 2_kg",
+                "3 pairs compared quantities of unlike dimensions (the first: 5_km against \
+                 2_kg, m and kg)"
+            ),
+        ]
+    );
+    // the same of texts that write numbers
+    let texts = |site: &str, met: &str| {
+        format!(
+            "warning NUMBERS_AS_TEXT ({site}): {met}: a comparison of two texts is made on \
+             the texts; read them as numbers with the type on a read, '::x<int>' or \
+             '<float>'; a value the query writes is written bare. Spell it another way: qua \
+             man NUMBERS_AS_TEXT"
+        )
+    };
+    let (rows, lines) = told(
+        r#"= @("10"; "9"; "8") | %(a = map(< "5"); b = map(> "7"))"#,
+        &m,
+    );
+    assert_eq!(
+        rows,
+        ["%(a = @(true; false; false); b = @(false; true; true))"]
+    );
+    assert_eq!(
+        lines,
+        [
+            texts(
+                r#"$_ < "5""#,
+                r#"3 pairs of texts that write numbers were ordered as texts (the first: "10" and "5")"#
+            ),
+            texts(
+                r#"$_ > "7""#,
+                r#"3 pairs of texts that write numbers were ordered as texts (the first: "10" and "7")"#
+            ),
+        ]
+    );
+    // a comparison that read 1,200 pairs to no purpose spends its
+    // own looks, and the one after it is told
+    let (rows, lines) = told(
+        r#"= @(1..1200) | map("${$_}") | %(a = map(= "0"); b = map(< "5")) | :b | count"#,
+        &m,
+    );
+    assert_eq!(rows, ["1200"]);
+    assert_eq!(
+        lines,
+        [texts(
+            r#"$_ < "5""#,
+            r#"1199 pairs of texts that write numbers were ordered as texts (the first: "1" and "5")"#
+        )]
+    );
+    // written without `map` the two were told apart already
+    let (_, lines) = told(
+        "= @(5_km; 6_km; 7_km) $| %(a = ($_ > 1_s); b = ($_ > 2_kg))",
+        &m,
+    );
+    assert_eq!(lines.len(), 2);
 }

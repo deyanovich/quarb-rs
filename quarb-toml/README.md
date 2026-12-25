@@ -39,10 +39,12 @@ $ qua '/shelves/* | %(:name; ::subject; n = /scrolls:::length)' room.toml
 The file is at <https://data.quarb.org/adapters/room.toml>.
 
 A table header, a dotted key and an inline table all make a nested
-table, with the trait `<object>`. An array of tables is one
-`<array>` node, and its tables are named by ordinal, counted from
-one. A date and a time are read as the text they are written as.
-The prefix `toml2:` takes the property reading of the JSON adapter.
+table: a node with no trait, whose `:::type` is `table`. An array of
+tables is one `<list>` node, its `:::type` `array`, and its tables
+are named by ordinal, counted from one. An offset date-time is an
+instant. A local date-time, a local date and a local time are read
+as the text they are written as. The prefix `toml2:` takes the
+property reading of the JSON adapter.
 
 ## Where it is used
 

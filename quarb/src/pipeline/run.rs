@@ -93,6 +93,16 @@ pub struct SessionStore {
     /// opens. What a host shows: the host reads it before a run
     /// starts, since the layer is made for the run that asks.
     pub prov: bool,
+    /// The digests the session asks for with every result that
+    /// follows, each by a setting of its own
+    /// (`session(--node-digest)`, `session(--ancestry-digest)`,
+    /// `session(--subtree-digest)`, and `=off` stops asking; spec:
+    /// The Provenance Layer, "A digest is asked in the same two
+    /// ways"). None as the session opens. A host reads them before
+    /// a run starts and hands them to the run
+    /// ([`crate::Run::entry_digests`]): a setting alone asks for a
+    /// layer of digests.
+    pub digests: EntryDigests,
     /// The bound of the origins a value keeps by name
     /// (`session(--origins=n)`; spec: Provenance of a Value): a
     /// number, `usize::MAX` for `all`, and `None` (the opening
@@ -120,6 +130,7 @@ impl Default for SessionStore {
             diagnostics: crate::diagnostic::Severity::Warning,
             seed: None,
             prov: false,
+            digests: EntryDigests::default(),
             origins: None,
             reproducible: false,
         }
@@ -225,6 +236,15 @@ impl SessionStore {
         if self.prov {
             fields.push(("prov".to_string(), Value::Bool(true)));
         }
+        for (name, on) in [
+            ("node-digest", self.digests.node),
+            ("ancestry-digest", self.digests.ancestry),
+            ("subtree-digest", self.digests.subtree),
+        ] {
+            if on {
+                fields.push((name.to_string(), Value::Bool(true)));
+            }
+        }
         match self.origins {
             Some(usize::MAX) => fields.push(("origins".to_string(), Value::Str("all".into()))),
             Some(n) => fields.push(("origins".to_string(), Value::Int(n as i64))),
@@ -275,6 +295,39 @@ pub fn session_memory() -> SessionMemory {
 /// the run in progress — never from an adapter method or a global.
 /// (`quarb::Run` is the graph's, which holds these and the targets,
 /// the budget and the plan.)
+/// Which digests of its node an entry of a provenance bears where
+/// it is made for a reader: the provenance string, the record forms
+/// and a layer's entry (spec: Digests; the user's ruling of
+/// 2026-12-23: "--prov writes no digest; we should have separate
+/// --ancestor-digest, --node-digest, and --subtree-digest"). None by
+/// default: a run that asks for provenance alone takes no digest.
+/// The subtree digest of an entry's node is taken over every node
+/// beneath it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EntryDigests {
+    pub node: bool,
+    pub ancestry: bool,
+    pub subtree: bool,
+}
+
+impl EntryDigests {
+    /// Whether any digest is asked.
+    pub fn any(self) -> bool {
+        self.node || self.ancestry || self.subtree
+    }
+
+    /// The setting that an option of the session statement names,
+    /// `--node-digest`, `--ancestry-digest` or `--subtree-digest`.
+    pub fn named(&mut self, option: &str) -> Option<&mut bool> {
+        match option {
+            "--node-digest" => Some(&mut self.node),
+            "--ancestry-digest" => Some(&mut self.ancestry),
+            "--subtree-digest" => Some(&mut self.subtree),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct RunOptions {
     /// The session memory the run reads and files into, if the host
@@ -300,15 +353,15 @@ pub struct RunOptions {
     pub allow_shell: bool,
     /// The bound on open path quantifiers and iterations
     /// (`qua --quantifier-bound`); `None` leaves the adapter's own
-    /// ([`AstAdapter::quantifier_bound`], 32 unless its structures
+    /// ([`ArborAdapter::quantifier_bound`], 32 unless its structures
     /// run deeper).
     pub quantifier_bound: Option<usize>,
     /// The bound on the expansion paths one round of a quantified
     /// walk holds in flight (`qua --frontier-bound`); `None` leaves
-    /// the adapter's own ([`AstAdapter::frontier_bound`], 100,000).
+    /// the adapter's own ([`ArborAdapter::frontier_bound`], 100,000).
     pub frontier_bound: Option<usize>,
     /// The graph bound override; the adapter's own
-    /// ([`AstAdapter::graph_bound`]) otherwise.
+    /// ([`ArborAdapter::graph_bound`]) otherwise.
     pub graph_bound: Option<usize>,
     /// Whether the run raises its debug diagnostics (the level asks
     /// for `debug`): what the evaluation did on the way, round by
@@ -323,6 +376,12 @@ pub struct RunOptions {
     /// When the file of an apex mount was last modified (see
     /// `Run::apex_modified`).
     pub apex_modified: Option<(i64, u32)>,
+    /// The name of the run's one source mounted alone (see
+    /// `Run::apex_source`).
+    pub apex_source: Option<String>,
+    /// The digests an entry made for a reader bears (see
+    /// `Run::entry_digests`).
+    pub entry_digests: EntryDigests,
     /// The bound of the origins a value keeps by name (`--origins`):
     /// a number, `usize::MAX` for all, `None` for the default, eight.
     pub origins: Option<usize>,
@@ -386,6 +445,13 @@ impl RunOptions {
     }
 }
 
+/// Which items of a list an index kept ([`RunState::kept_items`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum KeptItems {
+    One(usize),
+    Several(Vec<usize>),
+}
+
 /// The state of one run — what used to live in a thread-local
 /// each: the first refusal, the enclosing topics of the value
 /// threads being navigated, the unresolved external references, the
@@ -394,17 +460,17 @@ impl RunOptions {
 /// a query evaluated from inside another (an adapter that answers
 /// through the engine, as the model's tree identities do) gets its
 /// own state and gives the outer run's back on return, untouched.
-/// Which items of a list an index kept ([`RunState::kept_items`]).
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum KeptItems {
-    One(usize),
-    Several(Vec<usize>),
-}
-
 #[derive(Default)]
 pub(crate) struct RunState {
     /// What this run was given.
     pub(crate) options: RunOptions,
+    /// The run is of a query that opens with an expression head: it
+    /// has no source, so no root and no position to step from (the
+    /// user's ruling of 2026-12-22: "When a query starts with \"=\",
+    /// it sees no source - no root, no navigation, nothing"). Set by
+    /// the door that enters the run ([`set_no_source`]) and read
+    /// where a path's start is resolved.
+    pub(crate) no_source: bool,
     /// The topics of the value capsas whose path operands are
     /// being navigated, innermost last: what `$_` answers inside
     /// such a path's predicates, where the predicate scope has no
@@ -739,6 +805,48 @@ pub(crate) fn items_of() -> Option<usize> {
     ITEMS_OF.with(|c| c.get())
 }
 
+thread_local! {
+    /// Whether the command now running is the first of a pipe tail
+    /// that the map pipe's command seeds with its item: the `sum` of
+    /// `$| %(s = sum)`. Such a command reads the item as the map
+    /// pipe's own command does, by that pipe's rule, and a list
+    /// command there is told nothing of a lone value. A nested
+    /// pipeline sets [`ITEMS_OF`] aside ([`fresh_group`]), so the one
+    /// loop notes it here for its first command alone
+    /// ([`own_head`], [`head_of_item_is`]); a command after an inner
+    /// plain pipe, and a pipeline nested deeper, read under the
+    /// plain pipe's rule. (The review of 2026-12-17,
+    /// commands-stdlib W6.)
+    static HEAD_OF_ITEM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the command now running reads an item of the map pipe
+/// from the head of a seeded tail ([`HEAD_OF_ITEM`]).
+pub(crate) fn head_of_item() -> bool {
+    HEAD_OF_ITEM.with(|c| c.get())
+}
+
+/// A run of commands' own mark of [`head_of_item`]: none until the
+/// loop says so for a command, and the enclosing run's again when
+/// the guard drops.
+pub(crate) struct OwnHead(bool);
+
+pub(crate) fn own_head() -> OwnHead {
+    OwnHead(HEAD_OF_ITEM.with(|c| c.replace(false)))
+}
+
+/// Say whether the command the loop is about to apply is such a head.
+pub(crate) fn head_of_item_is(on: bool) {
+    HEAD_OF_ITEM.with(|c| c.set(on));
+}
+
+impl Drop for OwnHead {
+    fn drop(&mut self) {
+        let before = self.0;
+        HEAD_OF_ITEM.with(|c| c.set(before));
+    }
+}
+
 /// [`items_of`] over the span of a guard.
 pub(crate) struct ItemsOf(Option<usize>);
 
@@ -839,6 +947,22 @@ impl Drop for OwnNumbers {
     }
 }
 
+/// Whether the run in progress is of a query that opens with an
+/// expression head, which has no source ([`RunState::no_source`]).
+/// Outside a run nothing navigates, and the answer is `false`.
+pub(crate) fn no_source() -> bool {
+    RUNS.with(|runs| runs.borrow().last().is_some_and(|r| r.no_source))
+}
+
+/// Say of the run just entered whether it has a source.
+pub(crate) fn set_no_source(none: bool) {
+    RUNS.with(|runs| {
+        if let Some(top) = runs.borrow_mut().last_mut() {
+            top.no_source = none;
+        }
+    })
+}
+
 /// Read or write the run in progress (the innermost), or the
 /// finished-run slot when nothing is running.
 pub(crate) fn with_run<R>(f: impl FnOnce(&mut RunState) -> R) -> R {
@@ -849,6 +973,37 @@ pub(crate) fn with_run<R>(f: impl FnOnce(&mut RunState) -> R) -> R {
             None => FINISHED.with(|fin| f(&mut fin.borrow_mut())),
         }
     })
+}
+
+/// Run `f`, which begins and ends runs of its own between two runs
+/// (an adapter answering through the engine while a host reads the
+/// results of a run that has ended), and keep the ended run's record
+/// as it was: the options a host resolves provenance under
+/// ([`run_option`]) are that run's still when `f` returns, and what
+/// the runs of `f` left is dropped. Each run that ends takes the
+/// finished slot, so without this the rest of a provenance layer was
+/// resolved under the options of a model's own query: an instant held
+/// back by `--reproducible` stood in every entry after it.
+///
+/// Inside a run nothing is set aside: the slot is no one's then, and
+/// the run in progress takes it when it ends.
+pub(crate) fn beside_the_finished_run<R>(f: impl FnOnce() -> R) -> R {
+    /// Puts the record back, on a panic too.
+    struct Kept(Option<RunState>);
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            if let Some(kept) = self.0.take() {
+                FINISHED.with(|fin| *fin.borrow_mut() = kept);
+            }
+        }
+    }
+    if RUNS.with(|runs| !runs.borrow().is_empty()) {
+        return f();
+    }
+    let _kept = Kept(Some(
+        FINISHED.with(|fin| std::mem::take(&mut *fin.borrow_mut())),
+    ));
+    f()
 }
 
 /// A run's lifetime: pushed on entry, popped into the finished

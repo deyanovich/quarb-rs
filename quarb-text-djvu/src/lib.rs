@@ -32,7 +32,7 @@
 
 use djvu_rs::text::{TextZone, TextZoneKind};
 use djvu_rs::{DjVuBookmark, DjVuDocument};
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
@@ -111,6 +111,10 @@ pub struct DjvuText {
     /// The `ANT` metadata, as (key, value): the declared identity.
     identity: Vec<(String, String)>,
     n_pages: usize,
+    /// The ordinals of the siblings whose names repeat, as the
+    /// node's path writes them, listed once a parent however many
+    /// of its children are printed ([`quarb::SiblingOrdinals`]).
+    ordinals: quarb::SiblingOrdinals,
 }
 
 /// Read a DjVu document from its bytes: a bundled `DJVM`, or a
@@ -230,6 +234,7 @@ fn assemble(doc: &DjVuDocument) -> DjvuText {
         })
         .unwrap_or_default();
     DjvuText {
+        ordinals: Default::default(),
         nodes,
         identity,
         n_pages,
@@ -394,7 +399,7 @@ impl DjvuText {
     /// against the name with nothing between, `/mpage 1`. A zone's
     /// page and place are read at `:::page`, `:::x` and `:::y`.
     pub fn locator(&self, node: NodeId) -> String {
-        quarb::locator_path(self, node)
+        quarb::locator_path_held(self, node, &self.ordinals)
     }
 }
 
@@ -452,7 +457,7 @@ fn document_property(
     None
 }
 
-impl AstAdapter for DjvuText {
+impl ArborAdapter for DjvuText {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false

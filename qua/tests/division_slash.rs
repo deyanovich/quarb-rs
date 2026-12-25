@@ -207,6 +207,30 @@ fn it_opens_a_stage_as_the_word_does() {
     assert!(!told("= 6 | / nosuchword").contains("is no step"));
 }
 
+/// The slash divides wherever the word does and a value may stand:
+/// after a push over a value, at the head of a definition's pipeline
+/// and at the head of a quarq's body. The parser's static mode says
+/// navigation in the three, by its default, and the slash asked the
+/// mode alone: each was refused as a step with no name (the review of
+/// 2026-12-17, syntax B4).
+#[test]
+fn it_divides_where_the_mode_is_only_assumed() {
+    for (slash, word) in [
+        ("= 3 | .x | / 2", "= 3 | .x | div 2"),
+        ("= 3 | .x | .y($_) | / 2", "= 3 | .x | .y($_) | div 2"),
+        ("= 3 | .x | [$_ > 1] | / 2", "= 3 | .x | [$_ > 1] | div 2"),
+        ("def &h: | / 2; = 3 | &h", "def &h: | div 2; = 3 | &h"),
+        (
+            "def &h: | .x | / 2; = 3 | &h",
+            "def &h: | .x | div 2; = 3 | &h",
+        ),
+        ("= 3 | .f(q(/ 2)) | &$.f", "= 3 | .f(q(div 2)) | &$.f"),
+    ] {
+        assert_eq!(answer(slash), "1.5", "{slash}");
+        assert_eq!(answer(slash), answer(word), "{slash}");
+    }
+}
+
 #[test]
 fn on_a_node_with_nothing_projected_the_step_was_meant() {
     // `/books | / 1` read the first book until 0.79. A division

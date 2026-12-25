@@ -12,12 +12,12 @@
 //!
 //! Every answer and line here was taken from the engine's output.
 
-use quarb::{AstAdapter, NodeId, QueryResult, Value};
+use quarb::{ArborAdapter, NodeId, QueryResult, Value};
 
 /// `/plays/*`: a title, an author and a count of lines.
 struct Plays(Vec<Vec<(&'static str, Value)>>);
 
-impl AstAdapter for Plays {
+impl ArborAdapter for Plays {
     fn root(&self) -> NodeId {
         NodeId(0)
     }

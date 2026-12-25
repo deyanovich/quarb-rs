@@ -19,6 +19,13 @@ struct Check {
 const MID_PATH: &str = "'^\\' is the metadata step, from the root to the arbor's metadata: it \
                         opens a path ('^\\name'), and no step stands before it";
 
+/// The step in a group at a path's head, `(^\*)`, `(^\note)+`: no
+/// step stands before it there, and the sentence above said one did
+/// (the review of 2026-12-17, syntax B15).
+const IN_GROUP: &str = "'^\\' is the metadata step, from the root to the arbor's metadata: it \
+                        opens a path ('^\\name'), and a group holds none: what a group \
+                        repeats or chooses among is no path's head";
+
 /// Whether the element is the metadata step, or a group that holds one
 /// anywhere.
 fn beyond(e: &PathElem) -> bool {
@@ -32,10 +39,14 @@ fn beyond(e: &PathElem) -> bool {
 impl Check {
     fn path(&mut self, steps: &[PathElem]) {
         // (a group never holds it: an alternative is no path's head)
-        let later = steps.iter().skip(1).any(beyond)
-            || matches!(steps.first(), Some(e @ PathElem::Group(_)) if beyond(e));
-        if later && self.refusal.is_none() {
-            self.refusal = Some(MID_PATH.to_string());
+        let later = steps.iter().skip(1).any(beyond);
+        let grouped = matches!(steps.first(), Some(e @ PathElem::Group(_)) if beyond(e));
+        if self.refusal.is_none() {
+            if later {
+                self.refusal = Some(MID_PATH.to_string());
+            } else if grouped {
+                self.refusal = Some(IN_GROUP.to_string());
+            }
         }
     }
 }

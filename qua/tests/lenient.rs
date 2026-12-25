@@ -126,3 +126,46 @@ fn lenient_alone_is_refused() {
         "{err}"
     );
 }
+
+/// A name the translators write into a query is bare only where a
+/// bare step spells it, which the parser is asked. `a--b` reads as an
+/// edge step and `_` alone as no name: `--jq '.["a--b"]'` answered
+/// nothing and said nothing (the review of 2026-12-17, bridges-sql
+/// B-N1).
+#[test]
+fn a_name_a_bare_step_misreads_is_quoted() {
+    let dir = std::env::temp_dir().join(format!("quarb-bridge-names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("names.json"),
+        r#"{"a--b": 101, "..": 14, "_": 7, "x-y": 3}"#,
+    )
+    .unwrap();
+    let jq = |filter: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+            .env("QUARB_LOCALE", "C")
+            .current_dir(&dir)
+            .args(["--jq", filter, "names.json"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        )
+    };
+    // (the plain read's note is all that is said)
+    const NOTE: &str = "note: value projection: scalar leaves agree with jq; a key that is \
+                        missing answers nothing here, where jq answers null; a container \
+                        projects as empty here \u{2014} pipe it through | json to serialize \
+                        the subtree";
+    for (filter, want) in [
+        (r#".["a--b"]"#, "101"),
+        (r#".[".."]"#, "14"),
+        (r#".["_"]"#, "7"),
+        (r#".["x-y"]"#, "3"),
+    ] {
+        assert_eq!(jq(filter), (want.to_string(), NOTE.to_string()), "{filter}");
+    }
+}

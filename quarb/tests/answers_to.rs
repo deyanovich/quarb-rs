@@ -1,13 +1,13 @@
 //! Ruling #30: adapter-declared name aliases answer on every axis.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 /// A tiny social feed: the root holds handle-named accounts. The
 /// canonical step name is the stripped `alice`; the source spelling
 /// `@alice` is a declared alias.
 struct Feed;
 
-impl AstAdapter for Feed {
+impl ArborAdapter for Feed {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -91,7 +91,7 @@ fn core_name_stays_canonical() {
 /// ancestry.
 struct Threads;
 
-impl AstAdapter for Threads {
+impl ArborAdapter for Threads {
     fn root(&self) -> NodeId {
         NodeId(0)
     }

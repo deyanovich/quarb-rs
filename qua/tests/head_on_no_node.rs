@@ -28,6 +28,28 @@ fn fixture(tag: &str) -> PathBuf {
     dir
 }
 
+/// The command line of a run. A query that opens with an expression
+/// head reads no source, and the tool tells of one named beside it
+/// (SOURCE_UNREAD): such a query is run with none, the sources that
+/// follow it on the line left out.
+fn command_line<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let head = |a: &&str| {
+        let a = a.trim_start();
+        a.starts_with('=')
+            || ((a.starts_with("def ") || a.starts_with("macro ")) && quarb::opens_with_head(a))
+    };
+    // (an environment is no source: `sh=shell:`, `u=exec:DIR`)
+    let environment = |a: &str| a.contains("=shell:") || a.contains("=exec:");
+    match args.iter().rposition(head) {
+        Some(query) if args[query + 1..].iter().all(|a| !a.starts_with('-')) => {
+            let mut line = args[..=query].to_vec();
+            line.extend(args[query + 1..].iter().copied().filter(|a| environment(a)));
+            line
+        }
+        _ => args.to_vec(),
+    }
+}
+
 /// Standard output without its last line end, standard error
 /// trimmed, and whether the run succeeded.
 fn qua(dir: &Path, args: &[&str]) -> (String, String, bool) {
@@ -36,7 +58,7 @@ fn qua(dir: &Path, args: &[&str]) -> (String, String, bool) {
         .env("HOME", dir)
         .env_remove("QUARB_TRACK")
         .current_dir(dir)
-        .args(args)
+        .args(command_line(args))
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -55,6 +77,24 @@ fn held(dir: &Path, args: &[&str], out: &str, err: &str, good: bool) {
         qua(dir, args),
         (out.to_string(), err.to_string(), good),
         "{args:?}"
+    );
+}
+
+/// A run refused for the path `written`: a query that opens with an
+/// expression head navigates nowhere (the user's ruling of
+/// 2026-12-22: "it sees no source - no root, no navigation,
+/// nothing").
+fn refused(dir: &Path, args: &[&str], written: &str) {
+    held(
+        dir,
+        args,
+        "",
+        &format!(
+            "error REFUSED (query): refused: '{written}': a query that opens with an expression \
+             head, '= ...', reads no source and navigates nowhere: it has no root and no node \
+             to step from. A query that navigates opens at the root, '^ | ...', or with its path"
+        ),
+        false,
     );
 }
 
@@ -139,55 +179,42 @@ fn the_cursor_after_a_head_is_null() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Until the query navigates: a path after the head goes on from the
-/// root without a word, a path operand and a body read from the root,
-/// and the root is read after the anchor.
+/// The query navigates nowhere: a path after the head, a path as an
+/// operand, a body's path and the root named are each refused where
+/// the run comes to them (the user's ruling of 2026-12-22). Until
+/// 0.80 each went on from the root of the source: `= 1 | .n |
+/// /books/*::title` answered the three titles and `= sum(/books/*::
+/// lines)` 1375.
 #[test]
-fn a_head_navigates_from_the_root() {
-    let d = fixture("a-head-navigates-from-the-root");
-    held(
+fn a_head_navigates_nowhere() {
+    let d = fixture("a-head-navigates-nowhere");
+    refused(&d, &["= 1 | .n | /books/*::title"], "/books/*");
+    refused(
         &d,
-        &["= 1 | .n | /books/*::title", "doc.json"],
-        r#"Telemachus
-Pylos
-Sparta"#,
-        "",
-        true,
+        &["= 1 | .n | /books/*[::lines > 440] | ::title"],
+        "/books/*[::lines > 440]",
     );
+    refused(&d, &["= 1 | .n | ^ | :path"], "^");
+    refused(&d, &["= 1 | .n | ^ | ::title"], "^");
+    refused(&d, &["= 1 | %(n = $_; t = /books/1::title)"], "/books/1");
+    refused(&d, &["= 1 | .n(/books/* @| count) | $.n"], "/books/*");
+    refused(&d, &["= sum(/books/*::lines)"], "/books/*");
+    // beside a source the same, the source being ignored
+    let (out, err, good) = qua(&d, &["= sum(/books/*::lines)", "doc.json"]);
+    assert_eq!((out.as_str(), good), ("", false), "{err}");
+    // the query that reads the source opens at the root or with its
+    // path
     held(
         &d,
-        &["= 1 | .n | /books/*[::lines > 440] | ::title", "doc.json"],
-        r#"Telemachus
-Sparta"#,
-        "",
-        true,
-    );
-    held(&d, &["= 1 | .n | ^ | :path", "doc.json"], "/", "", true);
-    held(
-        &d,
-        &["= 1 | .n | ^ | ::title", "doc.json"],
-        "Odyssey",
-        "",
-        true,
-    );
-    held(
-        &d,
-        &["= 1 | %(n = $_; t = /books/1::title)", "doc.json"],
-        r#"%(n = 1; t = "Telemachus")"#,
-        "",
-        true,
-    );
-    held(
-        &d,
-        &["= 1 | .n(/books/* @| count) | $.n", "doc.json"],
-        "3",
-        "",
-        true,
-    );
-    held(
-        &d,
-        &["= sum(/books/*::lines)", "doc.json"],
+        &["/books/*::lines @| sum", "doc.json"],
         "1375",
+        "",
+        true,
+    );
+    held(
+        &d,
+        &["^ | 1 | .n | /books/*::title", "doc.json"],
+        "Telemachus\nPylos\nSparta",
         "",
         true,
     );
@@ -206,7 +233,7 @@ fn the_root_is_read_by_a_query_that_opens_at_it() {
     held(&d, &["^ | %(a = ->x)", "doc.json"], "%(a = null)", "", true);
     held(
         &d,
-        &["= %(a = ->x)", "doc.json"],
+        &["= %(a = ->x)"],
         "%(a = null)",
         "warning NOT_A_NODE (->x): the arrow step '->x' was evaluated once where the thread stands on no node and matched nothing; an arrow steps from a node. Spell it another way: qua man NOT_A_NODE",
         true,
@@ -239,6 +266,13 @@ fn the_printer_tells_a_head_from_the_root() {
     held(
         &d,
         &["--expand", "= .f(0) | ::title"],
+        "= .f(0) | ::title",
+        "",
+        true,
+    );
+    held(
+        &d,
+        &["--expand", "^ | .f(0) | ::title"],
         "^ | .f(0) | ::title",
         "",
         true,
@@ -246,23 +280,114 @@ fn the_printer_tells_a_head_from_the_root() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A read of the thread's node after a reduction is null and says
-/// nothing, as before: the line is the head's.
+/// The head whose expression is left out stands on no node, as every
+/// head (the user's ruling of 2026-12-18, AS169: "agreed"; the
+/// specification's reading since draft 288). `= .f(0) | ::title`
+/// answered the root's title, the query being `^ | .f(0) | ::title`
+/// until 0.80. A path after it is refused, as after any head, and
+/// the caret's query reads the root as before.
 #[test]
-fn a_reduction_leaves_its_thread_as_before() {
-    let d = fixture("a-reduction-leaves-its-thread-as-before");
+fn the_head_left_out_stands_on_no_node() {
+    let d = fixture("the-head-left-out-stands-on-no-node");
+    let (out, err, good) = qua(&d, &["= .f(0) | ::title", "doc.json"]);
+    assert_eq!((out.as_str(), good), ("null", true), "{err}");
+    assert!(
+        err.starts_with(
+            "warning NOT_A_NODE (::title): '::title' was read once after an expression head, \
+             where the thread stands on no node, and answered null"
+        ),
+        "{err}"
+    );
+    refused(&d, &["= .f(0) | /books/* @| count"], "/books/*");
+    held(&d, &["= .f(0) | $.f + 1", "doc.json"], "1", "", true);
+    held(
+        &d,
+        &["^ | .f(0) | ::title", "doc.json"],
+        "Odyssey",
+        "",
+        true,
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The plural reads follow the single ones (spec: "`@@_` the peers'
+/// positions as a list of node references, the plural of `$$_`"): a
+/// peer that stands on no node has no position and no property, on
+/// the head's thread and after a reduction. The root was named and
+/// read in its place: `= 1 | @@_` answered `@(/)` and `= 1 |
+/// @@_::title` the root's title (the review of 2026-12-17,
+/// evaluation W3).
+#[test]
+fn the_positions_of_a_thread_on_no_node_are_null() {
+    let d = fixture("positions-on-no-node");
+    let read: Vec<(String, String, bool)> = [
+        "= 1 | @@_",
+        "= 1 | #_",
+        "= 1 | @@_::title",
+        "/books/* | ::lines @| sum | @@_",
+        "/books/* | ::lines @| sum | #_",
+        "/books/* | ::lines @| sum | @@_::title",
+        // a thread on a node is read as before
+        "/books/*[1] | @@_",
+        "/books/* | @@_::title @| first",
+    ]
+    .into_iter()
+    .map(|query| qua(&d, &[query, "doc.json"]))
+    .collect();
+    let held = |out: &str, err: &str| (out.to_string(), err.to_string(), true);
+    assert_eq!(
+        read,
+        [
+            held("@(null)", ""),
+            held("#(@(topic; position);\n  %(1; null))", ""),
+            held(
+                "@(null)",
+                "warning NOT_A_NODE (::title): '::title' was read once after an expression \
+                 head, where the thread stands on no node, and answered null; the head reads \
+                 no data, and a query that reads the root opens at it ('^ | ::title'). Spell \
+                 it another way: qua man NOT_A_NODE"
+            ),
+            held("@(null)", ""),
+            held("#(@(topic; position);\n  %(1375; null))", ""),
+            // (after a reduction the read is told as `| ::title` is
+            // there, in the reduction's words: the user's ruling of
+            // 2026-12-23, IM16. It was silent until 0.80.)
+            held(
+                "@(null)",
+                "warning NOT_A_NODE (::title): '::title' was read once after a reduction, \
+                 where the thread stands on no node, and answered null; a reduction's \
+                 result is a value and has no place, and a query that reads a node after it \
+                 names the node ('(^::title)' reads the root). Spell it another way: qua man \
+                 NOT_A_NODE"
+            ),
+            held("@(/books/1)", ""),
+            held("@(\"Telemachus\"; \"Pylos\"; \"Sparta\")", ""),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A read of the thread's node after a reduction is null as before,
+/// and told in the reduction's own words (the user's ruling of
+/// 2026-12-23, IM16: "agreed, warn"). It said nothing until 0.80,
+/// the line being the head's alone. The rest is held in
+/// not_a_node_after_a_reduction.rs. A path with no anchor after a
+/// push goes on from the root with the restart's line, as before.
+#[test]
+fn a_read_after_a_reduction_is_told_in_its_own_words() {
+    let d = fixture("a-read-after-a-reduction-is-told");
     held(
         &d,
         &["/books/* @| count | ::title", "doc.json"],
         "null",
-        "",
+        "warning NOT_A_NODE (::title): '::title' was read once after a reduction, where the thread stands on no node, and answered null; a reduction's result is a value and has no place, and a query that reads a node after it names the node ('(^::title)' reads the root). Spell it another way: qua man NOT_A_NODE",
         true,
     );
     held(
         &d,
         &["/books/* @| count | :path", "doc.json"],
         "null",
-        "",
+        "warning NOT_A_NODE (:path): ':path' was read once after a reduction, where the thread stands on no node, and answered null; a reduction's result is a value and has no place, and a query that reads a node after it names the node ('(^:path)' reads the root). Spell it another way: qua man NOT_A_NODE",
         true,
     );
     held(
@@ -288,14 +413,14 @@ fn a_property_read_on_a_value_that_names_no_node_is_told() {
         r#"null
 null
 null"#,
-        "warning NOT_A_NODE (::title): 3 values read for '::title' are no node (the first: a number 7) and answer null; a property is read on a node, and a push that is to hold one files the node ('| $$_'). Spell it another way: qua man NOT_A_NODE",
+        "warning NOT_A_NODE (::title): 3 values read for '::title' are no node (the first: a number 7) and answer null; a property is read on a node, and a push holds a node where the node itself is pushed ('| .m($$_)', or a push body that ends '| $$_'). Spell it another way: qua man NOT_A_NODE",
         true,
     );
     held(
         &d,
         &[r#"/books/1 | .n("x") | $.n::title"#, "doc.json"],
         "null",
-        r#"warning NOT_A_NODE (::title): 1 value read for '::title' is no node (text "x") and answers null; a property is read on a node, and a push that is to hold one files the node ('| $$_'). Spell it another way: qua man NOT_A_NODE"#,
+        r#"warning NOT_A_NODE (::title): 1 value read for '::title' is no node (text "x") and answers null; a property is read on a node, and a push holds a node where the node itself is pushed ('| .m($$_)', or a push body that ends '| $$_'). Spell it another way: qua man NOT_A_NODE"#,
         true,
     );
     held(
@@ -316,7 +441,7 @@ null"#,
         &d,
         &["/books/1 | .n(%(title = 1)) | $.n::title", "doc.json"],
         "null",
-        "warning NOT_A_NODE (::title): 1 value read for '::title' is no node (a record %(title = 1)) and answers null; a property is read on a node, and a push that is to hold one files the node ('| $$_'). Spell it another way: qua man NOT_A_NODE",
+        "warning NOT_A_NODE (::title): 1 value read for '::title' is no node (a record %(title = 1)) and answers null; a property is read on a node, and a push holds a node where the node itself is pushed ('| .m($$_)', or a push body that ends '| $$_'). Spell it another way: qua man NOT_A_NODE",
         true,
     );
     held(
@@ -333,8 +458,8 @@ null"#,
             "doc.json",
         ],
         "%(a = null; b = null)",
-        r#"warning NOT_A_NODE (::title): 1 value read for '::title' is no node (a number 7) and answers null; a property is read on a node, and a push that is to hold one files the node ('| $$_'). Spell it another way: qua man NOT_A_NODE
-warning NOT_A_NODE (::lines): 1 value read for '::lines' is no node (a number 7) and answers null; a property is read on a node, and a push that is to hold one files the node ('| $$_'). Spell it another way: qua man NOT_A_NODE"#,
+        r#"warning NOT_A_NODE (::title): 1 value read for '::title' is no node (a number 7) and answers null; a property is read on a node, and a push holds a node where the node itself is pushed ('| .m($$_)', or a push body that ends '| $$_'). Spell it another way: qua man NOT_A_NODE
+warning NOT_A_NODE (::lines): 1 value read for '::lines' is no node (a number 7) and answers null; a property is read on a node, and a push holds a node where the node itself is pushed ('| .m($$_)', or a push body that ends '| $$_'). Spell it another way: qua man NOT_A_NODE"#,
         true,
     );
     let _ = std::fs::remove_dir_all(&d);
@@ -401,13 +526,7 @@ fn a_head_is_a_head_however_it_is_written() {
         "warning NOT_A_NODE (::title): '::title' was read once after an expression head, where the thread stands on no node, and answered null; the head reads no data, and a query that reads the root opens at it ('^ | ::title'). Spell it another way: qua man NOT_A_NODE",
         true,
     );
-    held(
-        &d,
-        &["def &t: = 1; &t | .n | /books/1::title", "doc.json"],
-        "Telemachus",
-        "",
-        true,
-    );
+    refused(&d, &["def &t: = 1; &t | .n | /books/1::title"], "/books/1");
     held(
         &d,
         &["= .not. true | ::title", "doc.json"],

@@ -78,16 +78,58 @@ pub fn this_machine(host: &str) -> bool {
     }
 }
 
-/// The hosts a URL's authority names, userinfo and ports taken off:
-/// one for most, several where a target lists them with commas
-/// (Kafka's brokers, a replica set). A text with no `://` is read
-/// as an authority already.
+/// The host a URL names, for the switch: the host the HTTP client
+/// connects to. A page's address is asked of that client's own
+/// parser ([`page_host`]), so the two never read it differently.
+///
+/// Any other text is nothing the client fetches. Its host is read
+/// for the refusal's words, and read wide: what follows the last `@`
+/// before the first `/` or `?`, a comma list of hosts, each with or
+/// without its port. A text with no `://` is read as an authority
+/// already. (An address of another scheme, `redis://`, `kafka://`,
+/// is judged where it is mounted, by the reading its own client has:
+/// `quarb-open`'s gate.)
+///
+/// (Every address was read here by one hand-written rule, the twin
+/// of the engine's mask: a password to the last `@` of the whole
+/// address. Right for a mask, which must never print a tail, and
+/// wrong for a switch: beside a password,
+/// `redis://:pw@remote.example?scan=a@localhost` named the host
+/// `localhost` and passed, and the driver connected to
+/// `remote.example`. The cloud review of 2026-12-18.)
 pub fn url_hosts(url: &str) -> Vec<String> {
+    if let Some(host) = page_host(url) {
+        return vec![host];
+    }
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    let hosts = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    hosts.split(',').map(|h| host_of(h).to_string()).collect()
+    let authority = &rest[..rest.find(['/', '?']).unwrap_or(rest.len())];
+    hosts_in(
+        authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, hosts)| hosts),
+    )
+}
+
+/// The host of a page's address (`http://`, `https://`) as the HTTP
+/// client reads it: its own parser is asked, so the host judged is
+/// the host connected to whatever the address holds (a `\` for a
+/// `/`, a host written in escapes or as one number, white space
+/// before the scheme). `None` for any other text, and for one the
+/// client does not read, which it does not fetch either.
+fn page_host(url: &str) -> Option<String> {
+    let read = agent().get(url).request_url().ok()?;
+    matches!(read.scheme(), "http" | "https").then(|| {
+        read.host()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string()
+    })
+}
+
+/// The hosts of a comma list (`b1:9092,b2:9092`), each without its
+/// port: for a caller that has parted an address itself.
+pub fn hosts_in(list: &str) -> Vec<String> {
+    list.split(',').map(|h| host_of(h).to_string()).collect()
 }
 
 /// `host` of `host:port`, the brackets of an IPv6 literal kept off.
@@ -297,19 +339,65 @@ mod tests {
         let hosts = |u: &str| url_hosts(u);
         assert_eq!(hosts("http://127.0.0.1:8080/logs?x=1"), ["127.0.0.1"]);
         assert_eq!(hosts("https://example.org"), ["example.org"]);
-        assert_eq!(
-            hosts("postgres://ada:p%40ss@db.example.org:5432/app"),
-            ["db.example.org"]
-        );
         assert_eq!(hosts("http://[::1]:9000/x"), ["::1"]);
-        assert_eq!(hosts("kafka://b1:9092,b2:9092?topics=a"), ["b1", "b2"]);
-        // LDAP's bind name holds commas and equals signs
+        // an `@` in a path or a query is no userinfo
         assert_eq!(
-            hosts("ldap://cn=admin,dc=tesslab,dc=org:pw@localhost:3890/dc=tesslab,dc=org"),
-            ["localhost"]
+            hosts("https://example.social:8443/@ada"),
+            ["example.social"]
         );
+        assert_eq!(
+            hosts("https://u:p@remote.example/x?next=a@localhost"),
+            ["remote.example"]
+        );
+        // no page's address: read wide, for the refusal's words
         assert_eq!(hosts("localhost:5000"), ["localhost"]);
         assert_eq!(hosts("redis:///0"), [""]);
+        assert_eq!(hosts("b1:9092,b2:9092"), ["b1", "b2"]);
+        assert_eq!(
+            hosts("ftp://ada:pw@files.example/x@localhost"),
+            ["files.example"]
+        );
+        assert_eq!(hosts("ftp://localhost#x@files.example/"), ["files.example"]);
+    }
+
+    /// The host the switch judges in a page's address is the host
+    /// the HTTP client reads in it, whatever the address holds.
+    #[test]
+    fn a_pages_host_is_read_as_the_client_reads_it() {
+        for (url, host) in [
+            ("http://remote.example/x", "remote.example"),
+            (
+                "http://u:p@remote.example/x?next=a@localhost",
+                "remote.example",
+            ),
+            // a `\` ends the authority as a `/` does
+            ("http://remote.example\\@localhost/", "remote.example"),
+            ("http://localhost\\@remote.example/", "localhost"),
+            ("http:\\\\remote.example\\@localhost/", "remote.example"),
+            ("http://remote.example#@localhost", "remote.example"),
+            ("http://remote.example?@localhost", "remote.example"),
+            ("http://localhost:80@remote.example/", "remote.example"),
+            ("http://u:p%40x@remote.example:8080/", "remote.example"),
+            ("http://[::1]:9000/notes/ada@home.json", "::1"),
+            ("https://remote.example/a/b@localhost", "remote.example"),
+            ("HTTP://Remote.Example/", "remote.example"),
+            (" http://remote.example/@localhost", "remote.example"),
+            // a host in escapes, and one written as a number
+            ("http://%6cocalhost/", "localhost"),
+            ("http://2130706433/", "127.0.0.1"),
+        ] {
+            assert_eq!(url_hosts(url), [host], "{url}");
+            let read = ureq::get(url).request_url().expect(url);
+            assert_eq!(
+                read.host().trim_start_matches('[').trim_end_matches(']'),
+                host,
+                "{url}"
+            );
+        }
+        // a text the client does not read as a page's address
+        assert_eq!(page_host("redis://localhost:6379/0"), None);
+        assert_eq!(page_host("localhost:9200"), None);
+        assert_eq!(page_host("notes/ada.json"), None);
     }
 
     #[test]

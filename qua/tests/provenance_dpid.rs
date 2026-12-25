@@ -55,14 +55,18 @@ fn a_row_is_identified_by_its_tables_declared_key() {
     for (query, answer) in [
         // a key of one column: the table and the key
         ("/lib/books/2:dpid", "books/2"),
-        ("/lib/books/2:provenance", "?/lib/books/2#books/2"),
+        ("/lib/books/2:provenance", "?lib:/books/2#books/2"),
         // a key of several columns: a step for each, in the key's
         // order, where the row's place in the path is an ordinal
         ("/lib/seats/*:dpid", "seats/A/1\nseats/A/2\nseats/B/1"),
         ("/lib/seats/*:path", "/seats/1\n/seats/2\n/seats/3"),
         // no declared key: no identifier
         ("/lib/notes/*:dpid", "null\nnull"),
-        ("/lib/notes/*:provenance", "?/lib/notes/1\n?/lib/notes/2"),
+        (
+            "/lib/notes/*:provenance",
+            "?lib:/notes/1\n\
+             ?lib:/notes/2",
+        ),
         // a view declares none, though its one column names its rows
         ("/lib/titles/* @| count", "3"),
         ("/lib/titles/*:dpid @| unique", "null"),
@@ -83,17 +87,19 @@ fn a_value_read_from_a_row_names_the_row() {
     for (query, answer) in [
         (
             "/lib/books/2::title | :%provenance:text",
-            "?/lib/books/2::title#books/2",
+            "?lib:/books/2::title#books/2",
         ),
         ("/lib/books/2::title | :%provenance:dpid", "books/2"),
         // a value read across a reference is the other table's row
         (
             "/lib/books/2 | %(t = ::title; a = ::author_id-->::name) | :a:%provenance:text",
-            "?/lib/authors/2::name#authors/2",
+            "?lib:/authors/2::name#authors/2",
         ),
         (
             "/lib/books/*::title @| @ | :%provenance:text",
-            "?/lib/books/1::title#books/1;/lib/books/2::title#books/2;/lib/books/3::title#books/3",
+            "?lib:/books/1::title#books/1;\
+             lib:/books/2::title#books/2;\
+             lib:/books/3::title#books/3",
         ),
     ] {
         assert_eq!(qua(&d, query), answer, "{query}");

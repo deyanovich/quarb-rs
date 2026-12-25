@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_html::HtmlAdapter;
 use quarb_json::JsonAdapter;
 use quarb_mount::{Latent, Mount, MountAdapter, Opener};
@@ -15,7 +15,7 @@ fn counting(json: &'static str, count: &Rc<Cell<usize>>) -> Opener {
     Box::new(move || {
         count.set(count.get() + 1);
         JsonAdapter::parse(json)
-            .map(|a| Box::new(a) as Box<dyn AstAdapter>)
+            .map(|a| Box::new(a) as Box<dyn ArborAdapter>)
             .map_err(|e| e.to_string())
     })
 }
@@ -40,7 +40,7 @@ fn table() -> (MountAdapter, Rc<Cell<usize>>, Rc<Cell<usize>>) {
     (m, na, nb)
 }
 
-fn values(q: &str, a: &impl AstAdapter) -> Vec<Value> {
+fn values(q: &str, a: &impl ArborAdapter) -> Vec<Value> {
     match quarb::run(q, a).unwrap() {
         quarb::QueryResult::Values(v) => v,
         other => panic!("{other:?}"),
@@ -110,7 +110,7 @@ fn a_reference_lands_on_a_latent_mount_through_its_identity() {
                 o.set(o.get() + 1);
                 Ok(Box::new(HtmlAdapter::parse(
                     "<html><body><h1>Guide</h1></body></html>",
-                )) as Box<dyn AstAdapter>)
+                )) as Box<dyn ArborAdapter>)
             }),
             catalog: None,
         })

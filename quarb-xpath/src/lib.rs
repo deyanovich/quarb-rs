@@ -658,6 +658,28 @@ impl Parser {
                 self.pos += 1;
                 "//"
             }
+            // What opens no path, by its name: a path in parentheses,
+            // `(//book)[2]`, and a function the translator has no
+            // form for. (Each was refused as a relative path, the
+            // refusal naming `--lenient`, under which it was refused
+            // again. The review of 2026-12-17, bridges-sql B-M1.)
+            Some(Tok::LParen) => {
+                return Err(XPathError::NotTranslated(
+                    d::CONSTRUCT_NOT_TRANSLATED,
+                    "a path in parentheses".into(),
+                ));
+            }
+            Some(Tok::Name(f, true))
+                if !matches!(
+                    f.as_str(),
+                    "text" | "node" | "comment" | "processing-instruction"
+                ) =>
+            {
+                return Err(XPathError::NotTranslated(
+                    d::FUNCTION_NOT_TRANSLATED,
+                    format!("the {f} function"),
+                ));
+            }
             // A relative path under `--lenient`: read from the
             // document root, the context a query over a document
             // starts from.
@@ -818,6 +840,15 @@ impl Parser {
                         return Err(XPathError::Syntax(0, format!("bad {axis}:: node test")));
                     }
                 }
+                // (a predicate here was "unexpected trailing '['":
+                // on these axes it is not read, and a position on a
+                // reverse axis counts from the node backward)
+                if self.peek() == Some(&Tok::LBracket) {
+                    return Err(XPathError::NotTranslated(
+                        d::CONSTRUCT_NOT_TRANSLATED,
+                        format!("a predicate on a step of the {axis}:: axis"),
+                    ));
+                }
                 return Ok(StepOut::Element);
             }
             _ => {}
@@ -892,6 +923,17 @@ impl Parser {
             named = None;
             self.predicate(abbreviated_descendant.then_some(step_at), out)?;
             self.refuse_arithmetic()?;
+            // (a position is read alone in its brackets: `[position()
+            // = 2 or position() = 3]` was "expected ']' to close the
+            // predicate")
+            if let Some(Tok::Name(word, false)) = self.peek()
+                && matches!(word.as_str(), "or" | "and")
+            {
+                return Err(XPathError::NotTranslated(
+                    d::POSITION_NOT_TRANSLATED,
+                    format!("a position test joined to another condition with '{word}'"),
+                ));
+            }
             self.expect(Tok::RBracket, "']' to close the predicate")?;
         }
         self.named = named;
@@ -978,6 +1020,17 @@ impl Parser {
                             format!("position() {op} {n} (non-integer)"),
                         )
                     })?,
+                    // (it was "expected a number after position()
+                    // comparison", at offset 0)
+                    Some(Tok::Name(f, true)) if f == "last" => {
+                        return Err(XPathError::NotTranslated(
+                            d::POSITION_NOT_TRANSLATED,
+                            format!(
+                                "position() {op} last() (the last node is written [last()], \
+                                 one before it [last() - 1])"
+                            ),
+                        ));
+                    }
                     _ => {
                         return Err(XPathError::Syntax(
                             0,
@@ -1307,6 +1360,19 @@ impl Parser {
                 Some(Tok::Star) => {
                     self.pos += 1;
                     write!(out, "{sep}*").unwrap();
+                }
+                // (every axis was told as "upward navigation", the
+                // self axis and the sibling ones among them)
+                Some(Tok::Axis(axis))
+                    if !matches!(axis.as_str(), "parent" | "ancestor" | "ancestor-or-self") =>
+                {
+                    return Err(XPathError::NotTranslated(
+                        d::PATH_NOT_TRANSLATED,
+                        format!(
+                            "the {axis}:: axis inside a predicate (Quarb predicate paths \
+                             descend from the candidate node)"
+                        ),
+                    ));
                 }
                 Some(Tok::DotDot) | Some(Tok::Axis(_)) => {
                     return Err(XPathError::NotTranslated(

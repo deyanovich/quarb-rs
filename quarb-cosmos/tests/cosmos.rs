@@ -73,6 +73,7 @@ fn serve(listener: TcpListener) {
             r#"{"Documents":[
                 {"id":"o-2","customer_id":"bo","total":45,
                  "lines":[{"sku":"pot","qty":1}],
+                 "ship":{"city":"Kotor","floor":2},
                  "_rid":"r4","_ts":1753380003}]}"#
                 .to_string()
         } else if first.starts_with("POST /dbs/shop/colls/customers/docs") {
@@ -151,6 +152,51 @@ fn bottled_cosmos() {
         values(&a, r#"/customers/bo/"home town":path"#),
         [r#"/customers/bo/"home town""#]
     );
+    // An object among a document's fields carries no trait: it is a node
+    // and nothing more, so its kind reads `node`, a word that is no
+    // trait, and `<!*>` selects it (the user's ruling of 2026-12-22,
+    // AT9: "In quarb, arrays are @-prefixed, scalars are properties, and
+    // objects are nodes", which lang reads as of the container and of no
+    // format). A list keeps `list`, a scalar its type, and a document
+    // `document`. It carried `map` until 0.80: `:kind` answered "map",
+    // `<map>` selected it and `<!*>` selected nothing.
+    let run = |q: &str| match quarb::run(q, &a).unwrap() {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect::<Vec<_>>(),
+        quarb::QueryResult::Nodes(ns) => ns.iter().map(|n| a.locator(*n)).collect(),
+    };
+    // an object under a key and an object in an array
+    for map in ["/orders/o-2/ship", "/orders/o-1/lines/1"] {
+        assert_eq!(
+            run(&format!("{map} | @(:kind; :traits)")),
+            [r#"@("node"; @())"#],
+            "{map}"
+        );
+    }
+    assert_eq!(
+        run("//*<!*>"),
+        [
+            "/orders/o-1/lines/1",
+            "/orders/o-1/lines/2",
+            "/orders/o-2/lines/1",
+            "/orders/o-2/ship"
+        ]
+    );
+    // a list keeps `list`, a scalar its type, a document its word
+    assert_eq!(
+        run("/orders/o-1/lines | @(:kind; :traits)"),
+        [r#"@("list"; @("list"))"#]
+    );
+    assert_eq!(
+        run("/orders/o-2/ship/* | @(:kind; :traits)"),
+        [r#"@("string"; @("string"))"#, r#"@("number"; @("number"))"#]
+    );
+    assert_eq!(
+        run("/orders/o-2 | @(:kind; :traits)"),
+        [r#"@("document"; @("document"))"#]
+    );
+    // the old word and the kind's word are no traits
+    assert_eq!(run("//*<map> @| count"), ["0"]);
+    assert_eq!(run("//*<node> @| count"), ["0"]);
     drop(a);
     drop(handle);
 }

@@ -18,10 +18,14 @@
 //!   `:::delimiter` and `:::decimal` on the root say what was
 //!   decided.
 //!
-//! The first record must be the header. A ragged row is read, as
-//! the spec says: a short one fills its tail with null, a long one
-//! is cut at the header's width, and `:::n-fields` on the row says
-//! how many fields it wrote.
+//! The first record must be the header, or the record on the line
+//! the mount names (`?headerrow=3`: the file's line, counted from
+//! one; the lines above it are no rows of the table). A ragged row
+//! is read: a short one fills its tail with null, and the cells of a
+//! long one past the header's width are kept under positional names,
+//! `c3`, as a sheet's cell past its header is, each such column told
+//! at the mount (COLUMN_RENAMED). `:::n-fields` on the row says how
+//! many fields it wrote.
 //!
 //! The delimiter is decided, never sniffed: `?delimiter=` on the
 //! mount, else an Excel `sep=X` first line (a declaration, not a
@@ -33,7 +37,7 @@
 //! reading under that convention arrive in canonical form.
 
 use quarb::number::Decimal;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CsvError {
@@ -135,6 +139,11 @@ pub struct CsvOptions {
     /// the empty cell (ruling 2026-11-08); none by default, so a `-`
     /// in a CSV stays text.
     pub nulls: Vec<String>,
+    /// `?headerrow=3`: the line of the file that holds the header,
+    /// counted from one, empty lines counted (the user's ruling of
+    /// 2026-12-22, L107); the first record where the mount names
+    /// none.
+    pub header_row: Option<usize>,
 }
 
 impl CsvOptions {
@@ -173,6 +182,122 @@ impl CsvOptions {
             Decimal::from_label(label).ok_or_else(|| CsvError::DecimalLabel(label.into()))?;
         Ok(self)
     }
+
+    /// `?headerrow=3`: the line that holds the header, a whole number
+    /// counted from one ([`quarb::adapter::header_row`], the one
+    /// reading of the option's value).
+    pub fn with_header_row_label(mut self, label: &str) -> Result<Self, CsvError> {
+        self.header_row = Some(quarb::adapter::header_row(label).map_err(CsvError::Option)?);
+        Ok(self)
+    }
+}
+
+/// Where line `n` of `source` starts, in bytes, the lines counted
+/// from one as an editor counts them: a line ends at a line feed, at
+/// a carriage return, or at the two together, and an empty line is a
+/// line. `Err` holds the number of lines there are where they are
+/// fewer than `n`. The first line starts at 0 whatever the source
+/// holds.
+fn line_start(mut source: impl std::io::Read, n: usize) -> std::io::Result<Result<u64, usize>> {
+    if n <= 1 {
+        return Ok(Ok(0));
+    }
+    let mut buf = vec![0u8; 1 << 16];
+    // the bytes read before this chunk, the line the next byte is of,
+    // whether a carriage return ended the line before it, and whether
+    // the line at hand holds a byte
+    let (mut before, mut line, mut after_cr, mut open) = (0u64, 1usize, false, false);
+    loop {
+        let got = source.read(&mut buf)?;
+        if got == 0 {
+            // a last line with no line end is a line; what follows
+            // the last line end, holding nothing, is none
+            return Ok(Err(if open { line } else { line - 1 }));
+        }
+        for (i, &b) in buf[..got].iter().enumerate() {
+            if std::mem::take(&mut after_cr) && b == b'\n' {
+                // the second byte of one line end
+                continue;
+            }
+            if line == n {
+                return Ok(Ok(before + i as u64));
+            }
+            match b {
+                b'\n' => (line, open) = (line + 1, false),
+                b'\r' => (line, open, after_cr) = (line + 1, false, true),
+                _ => open = true,
+            }
+        }
+        before += got as u64;
+    }
+}
+
+/// The refusal of a header's line the file does not have, in words
+/// that name the option and say what it takes.
+fn no_such_line(asked: usize, lines: usize) -> CsvError {
+    let option = quarb::adapter::HEADER_ROW_OPTION;
+    let has = match lines {
+        1 => "1 line".to_string(),
+        n => format!("{n} lines"),
+    };
+    CsvError::Option(format!(
+        "{option}={asked}: the file has {has}; the option takes the number of the line that \
+         holds the header, counted from one"
+    ))
+}
+
+/// The refusal of a header's line that holds nothing: the option
+/// names the line that holds the header, and an empty line holds
+/// none (lang's reading of the ruling L107, 2026-12-23). The reader
+/// skipped it as it skips every empty line, so `?headerrow=2` over a
+/// file whose second line is empty read as `=3`, with no word.
+fn empty_header_line(asked: usize) -> CsvError {
+    let option = quarb::adapter::HEADER_ROW_OPTION;
+    CsvError::Option(format!(
+        "{option}={asked}: line {asked} of the file is empty and holds no header; the option \
+         takes the number of the line that holds the header, counted from one"
+    ))
+}
+
+/// Whether the line that starts at `first`, its first byte, holds
+/// nothing: the file ends there, or the line does.
+fn line_is_empty(first: Option<u8>) -> bool {
+    matches!(first, None | Some(b'\n' | b'\r'))
+}
+
+/// The refusal of `?headerrow=1` over a file whose first line is an
+/// Excel `sep=X` declaration: that line is no header, and the lines
+/// are the file's own, the declaration the first of them.
+fn header_on_sep_line() -> CsvError {
+    let option = quarb::adapter::HEADER_ROW_OPTION;
+    CsvError::Option(format!(
+        "{option}=1: line 1 of the file is its sep= declaration, which is no header; the \
+         option takes the number of the line that holds the header, counted from one"
+    ))
+}
+
+/// The width a record gives the table: the place of its last cell
+/// that holds a text. Empty cells at a record's end widen nothing
+/// (a line that ends in its delimiter names no column), as an empty
+/// cell of a sheet does not widen the sheet.
+fn filled_width<'r>(
+    mut cells: impl DoubleEndedIterator<Item = &'r [u8]> + ExactSizeIterator,
+) -> usize {
+    cells
+        .rposition(|c| !c.is_empty())
+        .map_or(0, |last| last + 1)
+}
+
+/// The header as the table is wide: the names as written, and an
+/// empty name for each column that a record fills past them, which
+/// [`quarb::adapter::header_names`] then names by its place and
+/// tells of (COLUMN_RENAMED), as it does for a workbook's cell past
+/// its header (the user's ruling of 2026-12-22, L107, 2(a)).
+fn widened(mut header: Vec<String>, width: usize) -> Vec<String> {
+    if width > header.len() {
+        header.resize(width, String::new());
+    }
+    header
 }
 
 /// A delimiter by its label.
@@ -248,9 +373,24 @@ impl CsvAdapter {
         by_extension: u8,
         options: CsvOptions,
     ) -> Result<Self, CsvError> {
+        let whole = text;
         let (text, declared) = match sep_line(text) {
             Some((d, rest)) => (rest, Some(d)),
             None => (text, None),
+        };
+        // `?headerrow=N`: the table starts at the file's line N, and
+        // the lines above it are no rows of it. The lines are the
+        // file's own, a `sep=` declaration the first of them.
+        let text = match options.header_row {
+            Some(1) if declared.is_some() => return Err(header_on_sep_line()),
+            Some(n) => match line_start(whole.as_bytes(), n)? {
+                Ok(at) if line_is_empty(whole.as_bytes().get(at as usize).copied()) => {
+                    return Err(empty_header_line(n));
+                }
+                Ok(at) => &whole[at as usize..],
+                Err(lines) => return Err(no_such_line(n, lines)),
+            },
+            None => text,
         };
         let delimiter = options.delimiter.or(declared).unwrap_or(by_extension);
         if let Some(candidate) = other_delimiter(text, delimiter) {
@@ -274,9 +414,10 @@ impl CsvAdapter {
         decimal: Decimal,
         nulls: Vec<String>,
     ) -> Result<Self, csv::Error> {
-        // a ragged row reads as the stream reads it (ruling
-        // 2026-11-06): a short one fills its tail with null, a long
-        // one drops the fields past the header
+        // a ragged row reads as the stream reads it: a short one
+        // fills its tail with null (ruling 2026-11-06), and a long
+        // one keeps its cells past the header under positional names
+        // (the user's ruling of 2026-12-22, L107; it dropped them)
         let mut reader = csv::ReaderBuilder::new()
             .delimiter(delimiter)
             .flexible(true)
@@ -286,17 +427,22 @@ impl CsvAdapter {
             .iter()
             .map(|h| h.trim().to_string())
             .collect();
-        // a name used twice, or left empty, reads by its place
-        let columns = quarb::adapter::header_names(&header, None);
-        let width = columns.len();
-        let mut rows = Vec::new();
+        let mut width = header.len();
+        let mut rows: Vec<Vec<String>> = Vec::new();
         let mut fields = Vec::new();
         for record in reader.records() {
             let record = record?;
             fields.push(record.len() as u32);
-            let mut row: Vec<String> = record.iter().take(width).map(|c| c.to_string()).collect();
+            if record.len() > width {
+                width = width.max(filled_width(record.as_byte_record().iter()));
+            }
+            rows.push(record.iter().map(|c| c.to_string()).collect());
+        }
+        // a name used twice, or left empty, reads by its place, and
+        // so does a column past the header
+        let columns = quarb::adapter::header_names(&widened(header, width), None);
+        for row in &mut rows {
             row.resize(width, String::new());
-            rows.push(row);
         }
         Ok(CsvAdapter {
             columns,
@@ -310,10 +456,17 @@ impl CsvAdapter {
 
     /// A locator path to `node`, like `/row[3]`, for rendering.
     pub fn locator(&self, node: NodeId) -> String {
-        if node.0 == 0 {
-            "/".to_string()
-        } else {
-            format!("/row[{}]", node.0)
+        // The node's path, as `:path` answers it (spec: Data
+        // Provenance, "A node prints as this locator on every
+        // mount"): the ordinal stands where the name repeats, so a
+        // lone row is `/row`, which printed `/row[1]`. Written
+        // here from the row's number, since the general writer
+        // ([`quarb::locator_path`]) lists a node's siblings, and a
+        // file's rows are listed for nothing.
+        match (node.0, self.rows.len()) {
+            (0, _) => "/".to_string(),
+            (_, 1) => "/row".to_string(),
+            (k, _) => format!("/row[{k}]"),
         }
     }
 
@@ -343,7 +496,7 @@ impl CsvAdapter {
     }
 }
 
-impl AstAdapter for CsvAdapter {
+impl ArborAdapter for CsvAdapter {
     /// The arena knows how many nodes a step reaches; nothing is read.
     fn estimate(&self, scope: &[&str], plan: &quarb::StepPlan<'_>) -> Option<quarb::Estimate> {
         quarb::adapter::arena_estimate(self, scope, plan, quarb::Latency::Memory, None)
@@ -384,10 +537,27 @@ impl AstAdapter for CsvAdapter {
         if node.0 == 0 { None } else { Some(NodeId(0)) }
     }
 
+    /// The table and its rows, and no id past them. (The default
+    /// guard asks `parent` and `name`, which answer every id but the
+    /// root's by arithmetic: `((!99999))` over a table of three rows
+    /// was a row.)
+    fn has_node(&self, node: NodeId) -> bool {
+        node.0 <= self.rows.len() as u64
+    }
+
     /// The kind (spec: Traits): the root is a `<table>`, every node
     /// under it a `<row>`.
     fn traits(&self, node: NodeId) -> Vec<String> {
         vec![if node.0 == 0 { "table" } else { "row" }.to_string()]
+    }
+
+    /// The rows stand in the file's order and bear no name (spec:
+    /// Digests, "The chain and the nesting"): the file orders its
+    /// records, and `row` is this reader's word for each, no name
+    /// that the file gives. A row has no children, its cells being
+    /// its properties.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        (node.0 == 0).then_some(quarb::adapter::ChildrenStand::Items)
     }
 
     /// A column cell, by header name. Empty cells are missing. Under
@@ -594,9 +764,48 @@ impl CsvStream {
             None => (bom, None),
         };
         let delimiter = options.delimiter.or(declared).unwrap_or(by_extension);
-        let body = &head[(data_start - bom) as usize..];
+        // `?headerrow=N`: the table starts at the file's line N, as
+        // [`CsvAdapter::parse_declared`] reads it, and the first lines
+        // that decide the delimiter are the table's. The line may
+        // stand past the head read above: the file is read to it.
+        let (data_start, moved) = match options.header_row {
+            Some(1) if declared.is_some() => return Err(header_on_sep_line()),
+            Some(n) => {
+                use std::io::{Seek, SeekFrom};
+                let mut f = std::fs::File::open(path)?;
+                f.seek(SeekFrom::Start(bom))?;
+                match line_start(std::io::BufReader::new(f), n)? {
+                    Ok(at) => {
+                        use std::io::Read;
+                        let mut f = std::fs::File::open(path)?;
+                        f.seek(SeekFrom::Start(bom + at))?;
+                        let mut first = [0u8; 1];
+                        let got = f.read(&mut first)?;
+                        if line_is_empty((got == 1).then_some(first[0])) {
+                            return Err(empty_header_line(n));
+                        }
+                        (bom + at, (bom + at != data_start).then_some(bom + at))
+                    }
+                    Err(lines) => return Err(no_such_line(n, lines)),
+                }
+            }
+            None => (data_start, None),
+        };
+        let table_head;
+        let (body, body_from) = match moved {
+            Some(at) => {
+                use std::io::{Seek, SeekFrom};
+                let mut f = std::fs::File::open(path)?;
+                f.seek(SeekFrom::Start(at))?;
+                let mut bytes = Vec::new();
+                f.take(64 * 1024).read_to_end(&mut bytes)?;
+                table_head = String::from_utf8_lossy(&bytes).into_owned();
+                (table_head.as_str(), at)
+            }
+            None => (&head[(data_start - bom) as usize..], data_start),
+        };
         // a line the head cut short is not one of the first lines
-        let body = if size > head.len() as u64 + bom && !body.ends_with('\n') {
+        let body = if size > body_from + body.len() as u64 && !body.ends_with('\n') {
             body.rsplit_once('\n').map_or(body, |(whole, _)| whole)
         } else {
             body
@@ -632,15 +841,23 @@ impl CsvStream {
             .iter()
             .map(|h| h.trim().to_string())
             .collect();
-        // a name used twice, or left empty, reads by its place
-        let columns = quarb::adapter::header_names(&header, None);
+        // the scan that finds the rows finds how wide the table is: a
+        // record that fills cells past the header widens it, as the
+        // whole reader reads it
+        let mut width = header.len();
         let mut offsets = Vec::new();
         let mut record = csv::ByteRecord::new();
         while reader.read_byte_record(&mut record)? {
             if let Some(pos) = record.position() {
                 offsets.push(pos.byte());
             }
+            if record.len() > width {
+                width = width.max(filled_width(record.iter()));
+            }
         }
+        // a name used twice, or left empty, reads by its place, and
+        // so does a column past the header
+        let columns = quarb::adapter::header_names(&widened(header, width), None);
         // the reader stands at the end; every read seeks first
         Ok(CsvStream {
             path: path.to_path_buf(),
@@ -657,10 +874,17 @@ impl CsvStream {
     }
 
     pub fn locator(&self, node: NodeId) -> String {
-        if node.0 == 0 {
-            "/".to_string()
-        } else {
-            format!("/row[{}]", node.0)
+        // The node's path, as `:path` answers it (spec: Data
+        // Provenance, "A node prints as this locator on every
+        // mount"): the ordinal stands where the name repeats, so a
+        // lone row is `/row`, which printed `/row[1]`. Written
+        // here from the row's number, since the general writer
+        // ([`quarb::locator_path`]) lists a node's siblings, and a
+        // file's rows are listed for nothing.
+        match (node.0, self.offsets.len()) {
+            (0, _) => "/".to_string(),
+            (_, 1) => "/row".to_string(),
+            (k, _) => format!("/row[{k}]"),
         }
     }
 
@@ -737,7 +961,7 @@ impl CsvStream {
     }
 }
 
-impl AstAdapter for CsvStream {
+impl ArborAdapter for CsvStream {
     fn estimate(&self, _scope: &[&str], plan: &quarb::StepPlan<'_>) -> Option<quarb::Estimate> {
         let n = self.offsets.len() as u64;
         let nodes = match plan.limit {
@@ -759,6 +983,12 @@ impl AstAdapter for CsvStream {
 
     fn root(&self) -> NodeId {
         NodeId(0)
+    }
+
+    /// The table and its rows, and no id past them, as the table
+    /// held in memory answers ([`CsvAdapter`]'s guard).
+    fn has_node(&self, node: NodeId) -> bool {
+        node.0 <= self.offsets.len() as u64
     }
 
     fn walks_for_references(&self) -> bool {
@@ -815,6 +1045,12 @@ impl AstAdapter for CsvStream {
 
     fn traits(&self, node: NodeId) -> Vec<String> {
         vec![if node.0 == 0 { "table" } else { "row" }.to_string()]
+    }
+
+    /// The rows in the file's order, with no name, as the whole
+    /// reader has them ([`CsvAdapter`]).
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        (node.0 == 0).then_some(quarb::adapter::ChildrenStand::Items)
     }
 
     fn property(&self, node: NodeId, name: &str) -> Option<Value> {
@@ -1038,6 +1274,130 @@ mod stream_tests {
                 "row {id}"
             );
         }
+    }
+
+    /// The stream reads a record longer than its header, and a header
+    /// on the line the mount names, as the whole reading does (the
+    /// user's ruling of 2026-12-22, L107): the same columns, the same
+    /// cells, the same refusal.
+    #[test]
+    fn the_stream_reads_a_long_record_and_a_named_header_as_the_whole_file_does() {
+        let same = |name: &str, text: &str, row: Option<usize>| {
+            let opts = CsvOptions {
+                header_row: row,
+                ..Default::default()
+            };
+            let p = file(name, text);
+            let s = CsvStream::open(&p, b',', opts.clone()).unwrap();
+            let w = CsvAdapter::parse_declared(text.trim_start_matches('\u{feff}'), b',', opts)
+                .unwrap();
+            assert_eq!(
+                s.metadata(NodeId(0), "columns"),
+                w.metadata(NodeId(0), "columns"),
+                "{name}"
+            );
+            assert_eq!(s.children(NodeId(0)), w.children(NodeId(0)), "{name}");
+            for n in w.children(NodeId(0)) {
+                assert_eq!(s.properties(n), w.properties(n), "{name} row {}", n.0);
+                assert_eq!(
+                    s.metadata(n, "n-fields"),
+                    w.metadata(n, "n-fields"),
+                    "{name} row {}",
+                    n.0
+                );
+            }
+            w.metadata(NodeId(0), "columns")
+        };
+        let names = |columns: &[&str]| {
+            Some(Value::list(
+                columns.iter().map(|c| Value::Str(c.to_string())).collect(),
+            ))
+        };
+        assert_eq!(
+            same("long.csv", "a,b\n1,2\n3,4,5\n6\n", None),
+            names(&["a", "b", "c3"])
+        );
+        assert_eq!(
+            same("tail.csv", "a,b\n1,2,\n3,4,,\n", None),
+            names(&["a", "b"])
+        );
+        let titled = "Catalogue of the library\n\nTitle,Author,Scrolls\nIliad,Homer,24\n\
+                      Theogony,Hesiod,1\n";
+        assert_eq!(
+            same("titled.csv", titled, Some(3)),
+            names(&["Title", "Author", "Scrolls"])
+        );
+        // behind a byte-order mark, and behind a `sep=` line
+        assert_eq!(
+            same("bom.csv", &format!("\u{feff}{titled}"), Some(3)),
+            names(&["Title", "Author", "Scrolls"])
+        );
+        assert_eq!(
+            same(
+                "declared.csv",
+                "sep=;\nCatalogue\nTitle;Author\nIliad;Homer\n",
+                Some(3)
+            ),
+            names(&["Title", "Author"])
+        );
+        // a header past the head of the file that decides the
+        // delimiter: the lines above it are no rows
+        let mut far = "a title; of two parts\n".repeat(4000);
+        far.push_str("Title,Author\nIliad,Homer\n");
+        assert_eq!(
+            same("far.csv", &far, Some(4001)),
+            names(&["Title", "Author"])
+        );
+        // the refusals are the whole reader's
+        for (text, row) in [
+            ("Title\nIliad\n", 3),
+            ("sep=;\nTitle;Author\nIliad;Homer\n", 1),
+        ] {
+            let opts = CsvOptions {
+                header_row: Some(row),
+                ..Default::default()
+            };
+            let p = file("refused.csv", text);
+            let stream = match CsvStream::open(&p, b',', opts.clone()) {
+                Ok(_) => panic!("row {row} was read"),
+                Err(e) => e.to_string(),
+            };
+            let whole = match CsvAdapter::parse_declared(text, b',', opts) {
+                Ok(_) => panic!("row {row} was read"),
+                Err(e) => e.to_string(),
+            };
+            assert_eq!(stream, whole);
+        }
+    }
+
+    /// Where a line starts, as an editor counts the lines: a line
+    /// feed, a carriage return and the two together each end one
+    /// line, an empty line is a line, and a last line needs no end.
+    #[test]
+    fn a_line_starts_where_an_editor_says() {
+        let at = |text: &str, n: usize| line_start(text.as_bytes(), n).unwrap();
+        assert_eq!(at("a\nb\nc\n", 1), Ok(0));
+        assert_eq!(at("a\nb\nc\n", 2), Ok(2));
+        assert_eq!(at("a\nb\nc\n", 3), Ok(4));
+        assert_eq!(at("a\nb\nc\n", 4), Err(3));
+        assert_eq!(at("a\nb\nc", 3), Ok(4));
+        assert_eq!(at("a\nb\nc", 4), Err(3));
+        // empty lines are counted
+        assert_eq!(at("a\n\n\nb", 4), Ok(4));
+        assert_eq!(at("\n\n", 2), Ok(1));
+        assert_eq!(at("\n\n", 3), Err(2));
+        // the two bytes of one line end, and a carriage return alone
+        assert_eq!(at("a\r\nb\r\nc", 3), Ok(6));
+        assert_eq!(at("a\rb\rc", 3), Ok(4));
+        assert_eq!(at("a\r\n", 2), Err(1));
+        assert_eq!(at("a\r", 2), Err(1));
+        // the first line starts at the start, whatever is there
+        assert_eq!(at("", 1), Ok(0));
+        assert_eq!(at("", 2), Err(0));
+        // a line end cut in two by the reader's buffer
+        let mut long = "x".repeat((1 << 16) - 1);
+        long.push_str("\r\nb\n");
+        assert_eq!(at(&long, 2), Ok((1 << 16) + 1));
     }
 
     /// The row count and a prefix come from the index, nothing read;

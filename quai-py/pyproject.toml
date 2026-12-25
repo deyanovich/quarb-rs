@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "quai"
-version = "0.79.0"  # LOCKSTEP: bumped by scripts/bump-version.sh with the workspace version
+version = "0.80.0"  # LOCKSTEP: bumped by scripts/bump-version.sh with the workspace version
 description = "quai, the interactive session of Quarb: a prompt over files and databases where every line takes a label, &1, &2, and a later line continues it"
 readme = "README.md"
 requires-python = ">=3.8"

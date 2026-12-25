@@ -4,13 +4,13 @@
 //! text flat while the single input grafted it).
 
 use qua::{OpenOpts, open_target};
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 /// Forward the boxed mount through the trait (the session tools'
 /// Dyn wrapper, locally).
-struct Dyn(Box<dyn AstAdapter>);
+struct Dyn(Box<dyn ArborAdapter>);
 
-impl AstAdapter for Dyn {
+impl ArborAdapter for Dyn {
     fn root(&self) -> NodeId {
         self.0.root()
     }
@@ -76,12 +76,18 @@ fn mounted_sqlite_grafts_json_columns() {
     // What the cell answers as properties it lists as its own: the
     // names of the graft's root, as one step in (`:props` was empty
     // at the graft and right at `/meta/geo`).
-    assert_eq!(run("/s/2/meta | :props"), ["device, geo"]);
+    // (`geo` is a child node, reached by the step, and no property:
+    // the user's ruling of 2026-12-22, L103. It was listed.)
+    // (the cell's own value is its default projection, which is the
+    // property with the empty name and stands first in the list: the
+    // user's ruling of 2026-12-22 on the digests, AT3. A list of
+    // names as a text writes the empty name as nothing.)
+    assert_eq!(run("/s/2/meta | :props"), [", device"]);
     assert_eq!(run("/s/2/meta/geo | :props"), ["city"]);
-    assert_eq!(run("/s/*/meta | :props | ... @| unique"), ["device", "geo"]);
-    // a cell that grafts nothing lists nothing
-    assert_eq!(run("/s/2/id | :props | ... @| count"), ["0"]);
-    assert_eq!(run("/s/2/note | :props | ... @| count"), ["0"]);
+    assert_eq!(run("/s/*/meta | :props | ... @| unique"), ["", "device"]);
+    // a cell that grafts nothing lists its value alone
+    assert_eq!(run("/s/2/id | :props | ... @| count"), ["1"]);
+    assert_eq!(run("/s/2/note | :props | ... @| count"), ["1"]);
     // A TEXT column full of JSON declares nothing: its cell is a
     // leaf, a path through it is empty; the query's `<json>` at the
     // step reads it.

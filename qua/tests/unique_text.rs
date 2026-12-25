@@ -96,7 +96,7 @@ fn the_three_commands_take_a_text_as_a_text() {
 }
 
 #[test]
-fn a_structure_is_told_by_its_output_form_and_a_table_cell_by_cell() {
+fn a_structure_is_told_item_by_item_and_a_table_cell_by_cell() {
     // a text inside a structure is a text there too
     assert_eq!(
         one(r#"= @(@(1; 2); @(1; "2"); @(1; 2)) | unique"#),

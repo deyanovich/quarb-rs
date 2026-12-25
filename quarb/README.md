@@ -53,7 +53,7 @@ the adapters it mounts and no others: `quarb-json`, `quarb-csv`,
 `quarb-fs`, `quarb-git`, `quarb-postgres`, and many more. The
 [catalog](https://quarb.org/adapters.html) names them all.
 
-An adapter is one trait, `AstAdapter`. Implement it for your own
+An adapter is one trait, `ArborAdapter`. Implement it for your own
 data model and the whole language runs over it. Three methods are
 required, `root`, `children` and `name`, and the rest have
 defaults: properties, traits, links, the bounds of a walk. The

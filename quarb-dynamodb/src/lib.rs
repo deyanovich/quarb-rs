@@ -45,7 +45,7 @@
 //! chain (see `quarb-aws`). `endpoint=URL` points at
 //! DynamoDB Local or any compatible endpoint.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -413,9 +413,10 @@ impl DynamodbAdapter {
     /// primary key, so tables with a range key resolve via a
     /// key-condition `Query` instead, taking the first item).
     fn fetch(&self, table: &str, key_value: &Value) -> Option<NodeId> {
-        let (hash, range) = quarb::fetched_opt(self.keys_of(table), || {
-            format!("dynamodb: describing table {table}")
-        })?;
+        let (hash, range) = quarb::fetched_opt(
+            || self.keys_of(table),
+            || format!("dynamodb: describing table {table}"),
+        )?;
         if hash.is_empty() {
             return None;
         }
@@ -573,7 +574,7 @@ impl Field {
     }
 }
 
-impl AstAdapter for DynamodbAdapter {
+impl ArborAdapter for DynamodbAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -588,6 +589,22 @@ impl AstAdapter for DynamodbAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// The tables are a set under their names, a table's items a set
+    /// under their keys, and an item's attributes a set under their
+    /// names (spec: Digests, "The chain and the nesting"). An item is
+    /// named by its partition key's value. Where the table has a sort
+    /// key too, the items of one partition share a name and stand in
+    /// the order of their sort keys, a table being listed in the order
+    /// of its keys whatever order a scan gave.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root | Kind::Table { .. } | Kind::Item { .. } => {
+                Some(quarb::adapter::ChildrenStand::Members)
+            }
+            _ => None,
+        }
     }
 
     /// A table's items are read whole before one of them is a node,
@@ -623,19 +640,24 @@ impl AstAdapter for DynamodbAdapter {
         quarb::Provenance::default()
     }
 
+    /// `<table>`, `<item>`, `<list>`, or the scalar's kind. A map among
+    /// an item's attributes carries no trait: the container that holds
+    /// its members under names is a node and nothing more, so its kind
+    /// reads `node` and `<!*>` selects it (the user's ruling of
+    /// 2026-12-22, AT9: "In quarb, arrays are @-prefixed, scalars are
+    /// properties, and objects are nodes", which lang reads as of the
+    /// container and of no format). It carried `map` until 0.80. An
+    /// item keeps `<item>`.
     fn traits(&self, node: NodeId) -> Vec<String> {
         match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Root => vec!["database".into()],
             Kind::Table { .. } => vec!["table".into()],
             Kind::Item { .. } => vec!["item".into()],
-            Kind::Field { value } => vec![
-                match value {
-                    Field::Map(_) => "map",
-                    Field::List(_) => "list",
-                    Field::Scalar(v) => quarb::adapter::value_kind(v),
-                }
-                .into(),
-            ],
+            Kind::Field { value } => match value {
+                Field::Map(_) => Vec::new(),
+                Field::List(_) => vec!["list".into()],
+                Field::Scalar(v) => vec![quarb::adapter::value_kind(v).into()],
+            },
         }
     }
 
@@ -663,6 +685,11 @@ impl AstAdapter for DynamodbAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a keyed container carried until 0.80, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(|| quarb::adapter::keyed_trait_renamed("map"));
+        }
         // (the trait a list node carried until 0.79, for the
         // engine's note: KIND_RENAMED)
         if key == quarb::adapter::KINDS_RENAMED {
@@ -715,5 +742,180 @@ impl AstAdapter for DynamodbAdapter {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A database whose one table and one item are read already, so
+    /// that no step of a query asks the service: a table whose items
+    /// are kept is not scanned again.
+    fn read() -> DynamodbAdapter {
+        let node =
+            |kind: Kind, name: Option<&str>, parent: Option<u64>, kids: Option<Vec<u64>>| Node {
+                kind,
+                name: name.map(str::to_string),
+                parent: parent.map(NodeId),
+                children: RefCell::new(kids.map(|k| k.into_iter().map(NodeId).collect())),
+            };
+        let attrs = decode_map(&serde_json::json!({
+            "id": {"S": "epic"},
+            "shelf": {"M": {"title": {"S": "Iliad"}, "lines": {"N": "15693"}}},
+            "authors": {"L": [{"S": "Homer"}, {"M": {"name": {"S": "Herodotus"}}}]},
+        }));
+        DynamodbAdapter {
+            creds: quarb_aws::Credentials {
+                access_key: String::new(),
+                secret_key: String::new(),
+                session_token: None,
+            },
+            region: String::new(),
+            endpoint: String::new(),
+            nodes: RefCell::new(vec![
+                node(Kind::Root, None, None, Some(vec![1])),
+                node(
+                    Kind::Table {
+                        name: "library".into(),
+                    },
+                    Some("library"),
+                    Some(0),
+                    Some(vec![2]),
+                ),
+                node(
+                    Kind::Item {
+                        table: "library".into(),
+                        key: vec!["epic".into()],
+                        attrs,
+                    },
+                    Some("epic"),
+                    Some(1),
+                    None,
+                ),
+            ]),
+            schema: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// A map among an item's attributes carries no trait: it is a node
+    /// and nothing more, so its kind reads `node`, a word that is no
+    /// trait, and `<!*>` selects it (the user's ruling of 2026-12-22,
+    /// AT9: "In quarb, arrays are @-prefixed, scalars are properties,
+    /// and objects are nodes", which lang reads as of the container and
+    /// of no format). A list keeps `list`, a scalar its type, and an
+    /// item `item`. It carried `map` until 0.80: `:kind` answered
+    /// "map", `<map>` selected it and `<!*>` selected nothing.
+    #[test]
+    fn a_map_carries_no_trait() {
+        let a = read();
+        let run = |q: &str| match quarb::run(q, &a).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect::<Vec<_>>(),
+            quarb::QueryResult::Nodes(ns) => ns.iter().map(|n| a.locator(*n)).collect(),
+        };
+        // a map under a key and a map in a list
+        for map in ["/library/epic/shelf", "/library/epic/authors/2"] {
+            assert_eq!(
+                run(&format!("{map} | @(:kind; :traits)")),
+                [r#"@("node"; @())"#],
+                "{map}"
+            );
+        }
+        assert_eq!(
+            run("//*<!*>"),
+            ["/library/epic/authors/2", "/library/epic/shelf"]
+        );
+        // a list keeps `list`, a scalar its type (the attributes stand
+        // in the order of their names), an item its word
+        assert_eq!(
+            run("/library/epic/authors | @(:kind; :traits)"),
+            [r#"@("list"; @("list"))"#]
+        );
+        assert_eq!(
+            run("/library/epic/shelf/* | @(:kind; :traits)"),
+            [r#"@("number"; @("number"))"#, r#"@("string"; @("string"))"#]
+        );
+        assert_eq!(
+            run("/library/epic | @(:kind; :traits)"),
+            [r#"@("item"; @("item"))"#]
+        );
+        // the old word and the kind's word are no traits
+        assert_eq!(run("//*<map> @| count"), ["0"]);
+        assert_eq!(run("//*<node> @| count"), ["0"]);
+    }
+
+    /// How the nodes hold their children (spec: Digests, "The chain
+    /// and the nesting"): the tables, a table's items and an item's
+    /// attributes are sets under their names. A map among the
+    /// attributes and a list say nothing: their traits decide.
+    #[test]
+    fn the_children_stand_as_the_store_holds_them() {
+        use quarb::adapter::ChildrenStand;
+        let a = read();
+        // the database, the table, the item
+        for node in [NodeId(0), NodeId(1), NodeId(2)] {
+            assert_eq!(a.children_stand(node), Some(ChildrenStand::Members));
+        }
+        let attributes = a.children(NodeId(2));
+        assert_eq!(attributes.len(), 3);
+        for attribute in attributes {
+            assert_eq!(a.children_stand(attribute), None);
+        }
+    }
+
+    /// A parsed document under an item: a map among the attributes
+    /// carries no trait, so its members stand as a set under their
+    /// names, and a list carries `list`, so its items stand in their
+    /// order with no name (spec: Digests, "The chain and the
+    /// nesting"). The same item written under two orders of its
+    /// attributes, and of the members of the map among them, gives
+    /// one digest; the list turned gives another.
+    #[test]
+    fn an_item_digests_alike_in_any_order_of_its_members() {
+        let a = read();
+        let item = |attrs: serde_json::Value| {
+            a.push(Node {
+                kind: Kind::Item {
+                    table: "library".into(),
+                    key: vec!["epic".into()],
+                    attrs: decode_map(&attrs),
+                },
+                name: Some("epic".into()),
+                parent: Some(NodeId(1)),
+                children: RefCell::new(None),
+            })
+        };
+        // the item of `read`, its attributes and the map's members
+        // the other way round
+        let turned = item(serde_json::json!({
+            "authors": {"L": [{"S": "Homer"}, {"M": {"name": {"S": "Herodotus"}}}]},
+            "shelf": {"M": {"lines": {"N": "15693"}, "title": {"S": "Iliad"}}},
+            "id": {"S": "epic"},
+        }));
+        // and with the list's items the other way round
+        let other = item(serde_json::json!({
+            "id": {"S": "epic"},
+            "shelf": {"M": {"title": {"S": "Iliad"}, "lines": {"N": "15693"}}},
+            "authors": {"L": [{"M": {"name": {"S": "Herodotus"}}}, {"S": "Homer"}]},
+        }));
+        *a.nodes.borrow()[1].children.borrow_mut() = Some(vec![NodeId(2), turned, other]);
+        let digests = |q: &str| match quarb::run(q, &a).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            quarb::QueryResult::Nodes(_) => Vec::new(),
+        };
+        // the items as the table lists them
+        let items = digests("/library/* | :subtree-digest");
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].len(), 64, "{items:?}");
+        assert_eq!(items[0], items[1]);
+        assert_ne!(items[0], items[2]);
+        // the map under each, its members in two orders
+        let shelves = digests("/library/*/shelf | :subtree-digest");
+        assert_eq!(shelves.len(), 3);
+        assert!(shelves.iter().all(|s| *s == shelves[0]), "{shelves:?}");
+        // the list under each: the third is turned
+        let authors = digests("/library/*/authors | :subtree-digest");
+        assert_eq!(authors[0], authors[1]);
+        assert_ne!(authors[0], authors[2]);
     }
 }

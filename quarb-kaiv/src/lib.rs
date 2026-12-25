@@ -42,7 +42,7 @@
 //! (`/@results/*::field`), so typed results graft beside any other
 //! substrate and join against their own source.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 /// A Quarb adapter over a compiled kaiv document.
 pub struct KaivAdapter {
@@ -53,6 +53,10 @@ pub struct KaivAdapter {
     /// via `.faiv`), kept so criterion text in queries can use the
     /// document's own units (the `unit_scale` override).
     customs: std::collections::BTreeMap<String, kaiv::faiv::UnitDef>,
+    /// The ordinals of the siblings whose names repeat, as the
+    /// node's path writes them, listed once a parent however many
+    /// of its children are printed ([`quarb::SiblingOrdinals`]).
+    ordinals: quarb::SiblingOrdinals,
 }
 
 #[derive(Default)]
@@ -461,6 +465,7 @@ impl KaivAdapter {
         let lines =
             kaiv::lex(flat.as_bytes(), kaiv::FileKind::Data).map_err(kaiv::PipelineError::Lex)?;
         let mut a = KaivAdapter {
+            ordinals: Default::default(),
             nodes: vec![Node::default()],
             sources: Vec::new(),
             customs: Default::default(),
@@ -592,7 +597,7 @@ impl KaivAdapter {
     /// file format's own spelling of a line and is written there
     /// still.
     pub fn locator(&self, node: NodeId) -> String {
-        quarb::locator_path(self, node)
+        quarb::locator_path_held(self, node, &self.ordinals)
     }
 
     fn node(&self, id: NodeId) -> Option<&Node> {
@@ -600,7 +605,7 @@ impl KaivAdapter {
     }
 }
 
-impl AstAdapter for KaivAdapter {
+impl ArborAdapter for KaivAdapter {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false

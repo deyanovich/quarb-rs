@@ -111,7 +111,13 @@ def test_the_exit_status_and_the_error_line(tmp_path):
     code, out, err = qua("= 1 +")
     assert code == 1 and out == "" and err.startswith("error SYNTAX (query)"), err
     code, out, err = qua("/a::", str(tmp_path / "nosuch.json"))
-    assert code == 1 and err.startswith("Error: reading"), err
+    # (a source that cannot be opened has its code at the mount, and
+    # the line names the mount as written; until 0.80 it was "Error:
+    # reading …" with the cause on lines under it)
+    assert code == 1 and err.startswith(
+        "error SOURCE_NOT_OPENED (mount): mount '"
+    ), err
+    assert "nosuch.json': reading " in err and err.count("\n") == 1, err
     code, out, err = qua("--nosuch")
     assert code == 2 and "unexpected argument '--nosuch'" in err, err
     # the usage names the command, not the interpreter or the module

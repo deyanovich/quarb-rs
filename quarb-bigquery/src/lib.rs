@@ -25,7 +25,7 @@
 //! **Target syntax** (what `qua` accepts where a path would go):
 //! `bigquery://PROJECT/DATASET[?account=EMAIL]`.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_relational::{RelationalModel, RowSpec, TableSpec, where_equals};
 use serde_json::json;
 
@@ -511,6 +511,7 @@ fn introspect(client: &Client, dataset: &str) -> Result<Vec<TableSpec>, Bigquery
             fks: table_fks,
             json_columns: Vec::new(),
             column_types: Vec::new(),
+            stored: None,
         });
     }
     Ok(out)
@@ -655,6 +656,7 @@ mod tests {
             fks: vec![],
             json_columns: Vec::new(),
             column_types: Vec::new(),
+            stored: None,
         };
         assert_eq!(
             estimate_sql("shop", &spec, &[]),
@@ -726,8 +728,8 @@ mod tests {
     }
 }
 
-impl AstAdapter for BigqueryAdapter {
+impl ArborAdapter for BigqueryAdapter {
     // Every trait method, through the relational model: the search
     // fast paths, the plan and its estimate included.
-    quarb::forward_ast_adapter!(model);
+    quarb::forward_arbor_adapter!(model);
 }

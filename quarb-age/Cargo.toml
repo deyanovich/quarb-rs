@@ -11,11 +11,11 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-quarb = { path = "../quarb", version = "0.79.0" }
-quarb-cypher = { path = "../quarb-cypher", version = "0.79.0" }
+quarb = { path = "../quarb", version = "0.80.0" }
+quarb-cypher = { path = "../quarb-cypher", version = "0.80.0" }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 tokio-postgres.workspace = true
 # the connection, under TLS where `sslmode` asks for it
-quarb-postgres = { path = "../quarb-postgres", version = "0.79.0" }
+quarb-postgres = { path = "../quarb-postgres", version = "0.80.0" }

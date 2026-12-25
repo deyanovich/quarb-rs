@@ -1,7 +1,7 @@
 //! JSON's own reference syntax, `$ref`, is its default reference
 //! property: the bare arrows read it, forward and reverse.
 
-use quarb::{AstAdapter as _, QueryResult, run};
+use quarb::{ArborAdapter as _, QueryResult, run};
 use quarb_json::JsonAdapter;
 
 const DOC: &str = r##"{"definitions": {"address": {"type": "object"},

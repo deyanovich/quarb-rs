@@ -26,7 +26,7 @@ const SHELF: &str = r#"{"books": [{"title": "Faust", "year": 1808},
 
 /// The record of the second book, on the node and on a value read
 /// from it.
-const BOOK_2: &str = r#"%(source = "s"; path = "/books/2"; field = null; instant = null; instant-from = null; dpid = null; claim = null; count = null; at-most = null; query = null; elided = 0; text = "?/s/books/2")"#;
+const BOOK_2: &str = r#"%(source = "s"; path = "/books/2"; field = null; instant = null; instant-from = null; dpid = null; node-digest = null; ancestry-digest = null; subtree-digest = null; claim = null; count = null; at-most = null; query = null; elided = 0; text = "?s:/books/2")"#;
 
 fn fixture(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("quarb-provnode-{}-{tag}", std::process::id()));
@@ -74,8 +74,8 @@ fn a_shaped_key_after_a_pipe_reads_the_node() {
     // locator, the source and the path: the user's ruling of
     // 2026-12-05. Until 0.78 the source was the target as written.)
     assert_eq!(qua(&d, "/s/books/2 | :%provenance:source"), "s");
-    assert_eq!(qua(&d, "/s/books/2 | :%provenance:text"), "?/s/books/2");
-    assert_eq!(qua(&d, "/s/books/2:%provenance:text"), "?/s/books/2");
+    assert_eq!(qua(&d, "/s/books/2 | :%provenance:text"), "?s:/books/2");
+    assert_eq!(qua(&d, "/s/books/2:%provenance:text"), "?s:/books/2");
     // the origin is the node itself, at command 0
     let glued = qua(&d, "/s/books/2:%origin");
     assert!(glued.ends_with("; command = 0)"), "{glued}");
@@ -83,7 +83,7 @@ fn a_shaped_key_after_a_pipe_reads_the_node() {
     assert_eq!(qua(&d, "/s/books/2 | :%origin:id = :id"), "true");
     assert_eq!(qua(&d, "/s/books/2 | :@origin"), format!("@({glued})"));
     // the list of entries: one, where it was the empty list
-    let entries = r#"@(%(source = "s"; path = "/books/2"; field = null; instant = null; instant-from = null; dpid = null; claim = null; count = null; at-most = null; query = null))"#;
+    let entries = r#"@(%(source = "s"; path = "/books/2"; field = null; instant = null; instant-from = null; dpid = null; node-digest = null; ancestry-digest = null; subtree-digest = null; claim = null; count = null; at-most = null; query = null))"#;
     assert_eq!(qua(&d, "/s/books/2:@provenance"), entries);
     assert_eq!(qua(&d, "/s/books/2 | :@provenance"), entries);
     // in a predicate: 0 of 3 until 0.77
@@ -109,13 +109,13 @@ fn a_value_reads_its_own_origins_in_the_same_shape() {
         qua(&d, "/s/books/2 | ::title | :%provenance"),
         BOOK_2
             .replace("field = null", r#"field = "title""#)
-            .replace("?/s/books/2", "?/s/books/2::title")
+            .replace("?s:/books/2", "?s:/books/2::title")
     );
     // a core field and the node's own value are reads of no property
     assert_eq!(qua(&d, "/s/books/2 | :name | :%provenance"), BOOK_2);
     assert_eq!(
         qua(&d, "/s/books/2/title:: | :%provenance:text"),
-        "?/s/books/2/title"
+        "?s:/books/2/title"
     );
     // a node answers no claim where its record makes none
     assert_eq!(qua(&d, "/s/books/2:claim"), "null");

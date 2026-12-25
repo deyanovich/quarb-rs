@@ -12,7 +12,7 @@ use crate::pipeline::operand::NullKeys;
 /// evaluated first and appended to the trace.
 pub(crate) fn eval_query(
     query: &Query,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     start: NodeId,
     base: &Trace,
 ) -> QueryResult {
@@ -23,7 +23,7 @@ pub(crate) fn eval_query(
 /// a subcontext's body — what `$.name` / `$$_` / `$THREAD` reach.
 pub(crate) fn eval_query_outer(
     query: &Query,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     start: NodeId,
     base: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
@@ -44,7 +44,7 @@ pub(crate) fn eval_query_outer(
 /// most one leading equality, no other predicates, no traits, no
 /// marks) closed by `@| count` and nothing else — `/invoices/* @|
 /// count`, `//token[::lower = "tom"] @| count`.
-fn counted(query: &Query, adapter: &impl AstAdapter, start: NodeId) -> Option<usize> {
+fn counted(query: &Query, adapter: &impl ArborAdapter, start: NodeId) -> Option<usize> {
     if !query.correlations.is_empty() || query.branches.len() != 1 {
         return None;
     }
@@ -184,7 +184,7 @@ pub(crate) fn prefix_limit(query: &Query) -> Option<usize> {
 /// as it does on the materializing path.
 fn streamed_count(
     query: &Query,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     start: NodeId,
     trace: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
@@ -266,9 +266,12 @@ impl<'p> NameAsked<'p> {
         }
     }
 
-    fn at(&mut self, adapter: &impl AstAdapter, node: NodeId) {
+    fn at(&mut self, adapter: &impl ArborAdapter, node: NodeId) {
         match self.projection {
-            Projection::Property(Some(name)) => {
+            // (the default projection is the property with the empty
+            // name, and is asked for as a name is)
+            Projection::Property(name) => {
+                let name = name.as_deref().unwrap_or("");
                 let container = adapter.parent(node).unwrap_or(node);
                 if self.container != Some(container) {
                     self.container = Some(container);
@@ -293,7 +296,7 @@ impl<'p> NameAsked<'p> {
                     crate::graph::steps::tell_of_name(adapter, node, self.projection);
                 }
             }
-            Projection::Property(None) | Projection::AdapterMeta(_) => {}
+            Projection::AdapterMeta(_) => {}
         }
     }
 }
@@ -310,7 +313,7 @@ impl<'p> NameAsked<'p> {
 /// as no record (a sample's scalars take the thread path).
 fn streamed_table(
     query: &Query,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     start: NodeId,
     trace: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
@@ -433,7 +436,7 @@ fn streamed_table(
 /// not that shape, before any node is visited.
 fn streamed_nodes(
     query: &Query,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     start: NodeId,
     trace: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
@@ -494,77 +497,27 @@ fn streamed_nodes(
     if !lead.iter().all(|s| streamable(s)) || !streamable(last) {
         return None;
     }
-    let edge_of = |n: NodeId| {
-        Some(EdgeCtx {
-            source: adapter.parent(n).unwrap_or(n),
-            label: CHILD.into(),
-            target: n,
-            row: None,
-        })
-    };
+    // The steps are the walk's own, `apply_step` for a node at a
+    // time and `Below` for the descendants of the last: this
+    // function kept a copy of both, which had no step onto a
+    // property under a notation (`/row/payload<json> @| count`
+    // answered 0 where the collected form answers the cells that
+    // parse and tells the others), listed a named child by the
+    // node's name where the adapter owns the name test, and counted
+    // a node twice where two nodes of the frontier lend the same
+    // children (the review of 2026-12-17, graph R1, B4, B14).
+    let state = GraphExt::continuing(adapter.root());
     // The lead steps: a frontier of ids, each step's matches
-    // tested and filtered as the walk would, deduplicated.
+    // tested and filtered as the walk does, deduplicated. (A
+    // descendant lead step walks its subtree for the frontier, by
+    // the adapter's name index where it has one; nested bases are
+    // deduplicated here, and the last step's tally deduplicates its
+    // own matches across them.)
     let mut frontier = vec![from];
     for step in lead {
         let mut next: Vec<NodeId> = Vec::new();
         for &at in &frontier {
-            let host = adapter.child_host(at);
-            let found: Vec<NodeId> = match step.axis {
-                Axis::Child => match &step.matcher {
-                    Matcher::Name(name) if step.traits.is_empty() => {
-                        adapter.children_named(host, name)
-                    }
-                    _ => adapter
-                        .children(host)
-                        .into_iter()
-                        .filter(|&c| matches_step(adapter, c, step))
-                        .collect(),
-                },
-                // `//paragraph//token @| count`: the lead's
-                // descendants by the adapter's name index where it
-                // keeps one, else a walk of the subtree in document
-                // order, matching as the step would — ids only, so
-                // a million-token subtree costs the walk.
-                _ => {
-                    let indexed = match &step.matcher {
-                        Matcher::Name(name) if step.traits.is_empty() => adapter
-                            .descendants_named(host, name)
-                            .map(|v| v.into_iter().map(|(n, _)| n).collect::<Vec<_>>()),
-                        _ => None,
-                    };
-                    indexed.unwrap_or_else(|| {
-                        let sought = crate::graph::steps::Sought::of(step);
-                        let mut out = Vec::new();
-                        let mut stack: Vec<NodeId> = adapter.children(host);
-                        stack.reverse();
-                        while let Some(n) = stack.pop() {
-                            if matches_step(adapter, n, step) {
-                                out.push(n);
-                            }
-                            if !sought.may_hold_below(adapter, n) {
-                                continue;
-                            }
-                            let mut kids = adapter.children(adapter.child_host(n));
-                            kids.reverse();
-                            stack.extend(kids);
-                        }
-                        out
-                    })
-                }
-            };
-            let kept = apply_predicates(
-                adapter,
-                found,
-                step,
-                trace,
-                outer,
-                &[],
-                &GraphExt::continuing(adapter.root()),
-                &[],
-                |&n| n,
-                |&n| edge_of(n),
-            );
-            next.extend(kept);
+            apply_step(adapter, at, step, trace, outer, &[], &state, &[], &mut next);
         }
         let mut seen = std::collections::HashSet::new();
         next.retain(|n| seen.insert(*n));
@@ -573,78 +526,48 @@ fn streamed_nodes(
             return Some(());
         }
     }
-    // The last step, visited one node at a time.
-    let mut seen: Option<std::collections::HashSet<NodeId>> = (frontier.len() > 1
-        && !matches!(last.axis, Axis::Child))
-    .then(std::collections::HashSet::new);
-    let mut tally = |n: NodeId, step: &Step| {
-        if let Some(seen) = seen.as_mut()
-            && !seen.insert(n)
-        {
-            return;
-        }
-        let kept = if step.predicates.is_empty() {
-            1
-        } else {
-            apply_predicates(
-                adapter,
-                vec![n],
-                step,
-                trace,
-                outer,
-                &[],
-                &GraphExt::continuing(adapter.root()),
-                &[],
-                |&n| n,
-                |&n| edge_of(n),
-            )
-            .len()
-        };
-        if kept > 0 {
-            visit(n);
-        }
-    };
-    for &at in &frontier {
-        match last.axis {
-            Axis::Child => {
-                let host = adapter.child_host(at);
-                for c in adapter.children(host) {
-                    if matches_step(adapter, c, last) {
-                        tally(c, last);
+    // The last step, visited one node at a time. A node is met once
+    // from one node of the frontier: a child has one parent. It is
+    // met again where two nodes of the frontier hold it beneath
+    // them, a descendant step from nested bases, and where two lend
+    // the same children, a link beside the directory it names
+    // (`ArborAdapter::child_host`): there the nodes visited are kept,
+    // and nowhere else, so a count over a million children keeps
+    // none.
+    let several = frontier.len() > 1;
+    match last.axis {
+        Axis::Child => {
+            let mut seen = (several && frontier.iter().any(|&at| adapter.child_host(at) != at))
+                .then(std::collections::HashSet::new);
+            let mut found: Vec<NodeId> = Vec::new();
+            for &at in &frontier {
+                found.clear();
+                apply_step(
+                    adapter,
+                    at,
+                    last,
+                    trace,
+                    outer,
+                    &[],
+                    &state,
+                    &[],
+                    &mut found,
+                );
+                for &n in &found {
+                    if seen.as_mut().is_none_or(|seen| seen.insert(n)) {
+                        visit(n);
                     }
                 }
             }
-            _ => {
-                // The adapter's index for `//name[::prop = lit]`,
-                // as the materializing step uses it; the hit list
-                // is ids alone.
-                let mut consumed_first = false;
-                let indexed = match &last.matcher {
-                    Matcher::Name(n) => {
-                        let conjuncts = match last.predicates.first() {
-                            Some(Predicate::Expr(e)) => indexable_equality(e)
-                                .map(|(prop, value)| vec![Conjunct::Equals(prop, value)])
-                                .unwrap_or_default(),
-                            _ => Vec::new(),
-                        };
-                        let plan = StepPlan {
-                            traits: Vec::new(),
-                            cap: Default::default(),
-                            axis: PlanAxis::Descendant,
-                            name: Some(n),
-                            conjuncts,
-                            limit: None,
-                            order: None,
-                        };
-                        adapter.select(at, &plan).map(|sel| {
-                            consumed_first = sel.applied.first().copied().unwrap_or(false);
-                            sel.nodes
-                        })
-                    }
-                    _ => None,
-                };
+        }
+        _ => {
+            let mut seen = several.then(std::collections::HashSet::new);
+            for &at in &frontier {
+                let below = crate::graph::steps::Below::of(adapter, at, last);
+                // (a leading equality the adapter's index answered
+                // is applied: the rest of the predicates run)
                 let rest;
-                let step = if consumed_first {
+                let step = if below.consumed_first {
                     rest = Step {
                         predicates: last.predicates[1..].to_vec(),
                         ..(*last).clone()
@@ -653,30 +576,39 @@ fn streamed_nodes(
                 } else {
                     *last
                 };
-                match indexed {
-                    Some(hits) => {
-                        for (n, _) in hits {
-                            if tests_ok(adapter, n, step) {
-                                tally(n, step);
-                            }
-                        }
+                below.each(adapter, at, last, |n, _| {
+                    if let Some(seen) = seen.as_mut()
+                        && !seen.insert(n)
+                    {
+                        return;
                     }
-                    None => {
-                        let sought = crate::graph::steps::Sought::of(step);
-                        let mut stack: Vec<NodeId> = adapter.children(at);
-                        stack.reverse();
-                        while let Some(c) = stack.pop() {
-                            if matches_step(adapter, c, step) {
-                                tally(c, step);
-                            }
-                            if !sought.may_hold_below(adapter, c) {
-                                continue;
-                            }
-                            let kids = adapter.children(c);
-                            stack.extend(kids.into_iter().rev());
-                        }
+                    let kept = step.predicates.is_empty()
+                        || !apply_predicates(
+                            adapter,
+                            vec![n],
+                            step,
+                            trace,
+                            outer,
+                            &[],
+                            &state,
+                            &[],
+                            |&n| n,
+                            // (the arrived-by edge of a descendant
+                            // match is its own incoming tree edge)
+                            |&n| {
+                                Some(EdgeCtx {
+                                    source: adapter.parent(n).unwrap_or(at),
+                                    label: CHILD.into(),
+                                    target: n,
+                                    row: None,
+                                })
+                            },
+                        )
+                        .is_empty();
+                    if kept {
+                        visit(n);
                     }
-                }
+                });
             }
         }
     }
@@ -687,7 +619,7 @@ fn streamed_nodes(
 /// static value-vs-node typing, before reduction to a result.
 pub(crate) fn eval_query_caps(
     query: &Query,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     start: NodeId,
     base: &Trace,
 ) -> (Vec<GraphThread>, bool) {
@@ -696,7 +628,7 @@ pub(crate) fn eval_query_caps(
 
 pub(crate) fn eval_query_caps_outer(
     query: &Query,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     start: NodeId,
     base: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
@@ -722,7 +654,7 @@ pub(crate) fn eval_query_caps_outer(
 /// apex mount a child that is not there is a missing node, and
 /// nothing is said. (A path inside a body is told by the step's own
 /// walk, [`crate::graph::steps::apply_step`].)
-fn unknown_sources(query: &Query, adapter: &impl AstAdapter, start: NodeId) {
+fn unknown_sources(query: &Query, adapter: &impl ArborAdapter, start: NodeId) {
     let root = adapter.root();
     for b in &query.branches {
         let from = match b.anchor {
@@ -760,7 +692,7 @@ fn unknown_sources(query: &Query, adapter: &impl AstAdapter, start: NodeId) {
 /// where such a literal stands beside an arithmetic operator. The
 /// query's own literal alone, read from the query's text: a text
 /// that reaches the command from the data is the data's matter.
-fn unknown_unit_commands(query: &Query, adapter: &impl AstAdapter) {
+fn unknown_unit_commands(query: &Query, adapter: &impl ArborAdapter) {
     let scale =
         |e: &str| crate::value::ambient::unit_scale(e).unwrap_or_else(|| adapter.unit_scale(e));
     for pair in query.pipeline.windows(2) {
@@ -774,7 +706,11 @@ fn unknown_unit_commands(query: &Query, adapter: &impl AstAdapter) {
             crate::value::ambient::record_warning_once(
                 crate::diagnostic::UNKNOWN_UNIT,
                 &format!("{text} {}", crate::syntax::unparse::command(reads)),
-                crate::pipeline::operand::unknown_unit_said(text, letters),
+                crate::pipeline::operand::unknown_unit_said(
+                    text,
+                    letters,
+                    crate::stdlib::arith::power_meant(text, &scale).as_deref(),
+                ),
             );
         }
     }
@@ -783,7 +719,7 @@ fn unknown_unit_commands(query: &Query, adapter: &impl AstAdapter) {
 /// The run behind [`eval_query_caps_outer`].
 fn run_query_caps(
     query: &Query,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     start: NodeId,
     base: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
@@ -791,6 +727,25 @@ fn run_query_caps(
     // A query's own paths are held against the mounted sources
     // before any of the ways below walks them: each way has its own
     // walk, and a count that an adapter answers walks nothing.
+    // A path of a query that opens with an expression head has no
+    // source to start from, and the run is refused before any way
+    // below answers for it (an adapter's count walks nothing). A
+    // branch at the root with no step and no read is the placeholder
+    // a head and a body over values open with, and names no node.
+    if crate::pipeline::no_source() {
+        for b in &query.branches {
+            // (the root read where the branch projects, `^::title`)
+            if crate::graph::navigate::refused_without_source(&b.anchor, &b.steps)
+                || b.projection.as_ref().is_some_and(|read| {
+                    crate::graph::navigate::refused_root(&b.anchor, &b.steps, || {
+                        crate::syntax::unparse::projection(read)
+                    })
+                })
+            {
+                return (Vec::new(), false);
+            }
+        }
+    }
     if outer.is_none() && base.contexts.is_empty() {
         unknown_sources(query, adapter, start);
         unknown_unit_commands(query, adapter);
@@ -929,6 +884,17 @@ fn run_query_caps(
     // which `^ | expr` shares, and its thread was held at the root.
     if query.head {
         for c in &mut caps {
+            c.ext.unplaced = true;
+            c.ext.head = true;
+        }
+    } else if crate::pipeline::no_source() {
+        // In a run that has no source there is no root to stand on
+        // (the user's ruling of 2026-12-22), and a step is refused,
+        // so a thread at the root was opened there by a body that
+        // names it, `= 5 | .x(^ | ::title)`: it stands on no node, as
+        // the head's own thread does, and its read is null and told.
+        let root = adapter.root();
+        for c in caps.iter_mut().filter(|c| c.ext.node == root) {
             c.ext.unplaced = true;
             c.ext.head = true;
         }
@@ -1109,7 +1075,7 @@ pub(crate) enum WitnessRead {
 /// names: what the conditions joined after it read, and what the
 /// thread carries once the join has bound.
 fn with_marks(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     register: &mut Vec<Reg>,
     witness: Option<NodeId>,
     names: &[Option<String>],
@@ -1176,7 +1142,7 @@ pub(crate) fn split_on(entry: &Query) -> (Query, Vec<PredExpr>) {
 ///
 /// [`SEVERAL_WITNESSES`]: crate::diagnostic::SEVERAL_WITNESSES
 pub(crate) fn correlate_gate(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     caps: Vec<GraphThread>,
     trace: &Trace,
     first_new: usize,
@@ -1343,7 +1309,7 @@ pub(crate) fn correlate_gate(
                 &witness,
                 format!(
                     "'<=>' bound the first of several candidates for {n} driver{}, and the \
-                     query reads the witness ({witness}): the answer depends on the joined \
+                     query reads the witness ({witness}): the result depends on the joined \
                      expression's order; '<=>*' binds every candidate",
                     if n == 1 { "" } else { "s" },
                 ),
@@ -1436,7 +1402,7 @@ fn candidate_scope<'a>(driver: &'a Scope<'a, GraphExt>) -> Scope<'a, GraphExt> {
 /// value has no key, the whole context is returned: the nested
 /// loop, as before.
 pub(crate) fn join_candidates(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     driver: &Scope<'_, GraphExt>,
     on: &[PredExpr],
     trace: &Trace,
@@ -1448,7 +1414,7 @@ pub(crate) fn join_candidates(
     fn equality<'a>(e: &'a PredExpr) -> Option<(&'a str, &'a Operand, &'a Operand)> {
         match e {
             PredExpr::And(a, b) => equality(a).or_else(|| equality(b)),
-            PredExpr::Compare(l, CmpOp::Eq, r) => {
+            PredExpr::Compare(l, CmpOp::Eq, r, _) => {
                 let own = |o: &'a Operand| match o {
                     Operand::Rel {
                         steps,
@@ -1564,7 +1530,7 @@ pub(crate) fn join_candidates(
 /// `null_keys` counts, per entry, the pairs judged here that a `!=`
 /// on a null key left out ([`NullKeyed`]).
 pub(crate) fn bind_entries<'a>(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     driver: &Scope<'_, GraphExt>,
     on_preds: &'a [Vec<PredExpr>],
     marks: &[Vec<Option<String>>],
@@ -1680,7 +1646,7 @@ fn plain_key_pair(e: &PredExpr) -> Option<(String, String, &'static str, bool)> 
             other => other,
         }
     }
-    let PredExpr::Compare(l, op, r) = inner(e) else {
+    let PredExpr::Compare(l, op, r, _) = inner(e) else {
         return None;
     };
     let op = match op {
@@ -1726,7 +1692,7 @@ fn plain_key_pair(e: &PredExpr) -> Option<(String, String, &'static str, bool)> 
 /// union the resulting threads (deduped by node).
 pub(crate) fn union_branches(
     branches: &[Branch],
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     start: NodeId,
     trace: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
@@ -1770,7 +1736,9 @@ pub(crate) fn union_branches(
                 // `$thread`, and `$THREAD` the entering thread's.
                 crate::graph::steps::StepOrdinals::Own,
             ) {
-                let walked = crate::pipeline::with_run(|s| s.walk_captures.get(&ext.node).cloned());
+                // (the groups the path's last match bound, carried
+                // on the path)
+                let walked = ext.captured.as_deref().cloned();
                 let topic = branch
                     .projection
                     .as_ref()

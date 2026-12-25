@@ -17,7 +17,7 @@
 //! (or `falkors://` for TLS) — the connection underneath is a
 //! standard Redis client.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_cypher::{bt, literal as cypher_literal};
 use redis::Value as R;
 use std::cell::RefCell;
@@ -161,10 +161,9 @@ impl FalkorAdapter {
         } else {
             return Err(FalkorError::Target(quarb::target::Quoted::of(target)));
         };
-        let (rest, query) = match rest.split_once('?') {
-            Some((r, q)) => (r, Some(q)),
-            None => (rest, None),
-        };
+        // (the options open after the userinfo: a `?` in a password
+        // is the password's)
+        let (rest, query) = quarb::target::address_and_options(rest);
         // an option the scheme does not take is refused, naming the
         // ones it takes (ruling 2026-11-29, decision 10): it was read
         // as absent, a misspelt option with it
@@ -179,7 +178,11 @@ impl FalkorAdapter {
             q.split('&')
                 .find_map(|kv| kv.strip_prefix("key=").map(str::to_string))
         });
-        let client = redis::Client::open(format!("{scheme}://{hostpart}")).map_err(api)?;
+        // (the client parses the address itself: it is handed the
+        // login as it reads one, percent-encoded)
+        let address = format!("{scheme}://{hostpart}");
+        let client =
+            redis::Client::open(quarb::target::for_client(&address).as_ref()).map_err(api)?;
         let conn = client.get_connection().map_err(api)?;
         let adapter = FalkorAdapter {
             edge_cache: Default::default(),
@@ -313,21 +316,31 @@ impl FalkorAdapter {
         if let Some(cached) = self.edge_cache.get(node, incoming) {
             return cached;
         }
-        let out = self.edges_uncached(node, incoming);
+        // (a read that failed, or one not made in a run that stands
+        // refused, is no answer to keep. It was put in the cache as
+        // a node with no relationships, and the next run of the
+        // session read that with no word said.)
+        let Some(out) = self.edges_uncached(node, incoming) else {
+            return Vec::new();
+        };
         self.edge_cache.put(node, incoming, out.clone());
         out
     }
 
-    fn edges_uncached(&self, node: NodeId, incoming: bool) -> Vec<(String, NodeId)> {
+    /// `None` where the read failed or was not made
+    /// ([`quarb::fetched_opt`]).
+    fn edges_uncached(&self, node: NodeId, incoming: bool) -> Option<Vec<(String, NodeId)>> {
         let gid = match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Entity { gid, .. } => *gid,
-            _ => return Vec::new(),
+            _ => return Some(Vec::new()),
         };
         let stmt = quarb_cypher::edges_stmt(&format!("id(n) = {gid}"), incoming);
-        let rows = quarb::fetched(self.cypher(&stmt), || {
-            format!("falkordb: reading the relationships of node {gid}")
-        });
-        rows.iter()
+        let rows = quarb::fetched_opt(
+            || self.cypher(&stmt),
+            || format!("falkordb: reading the relationships of node {gid}"),
+        )?;
+        let out = rows
+            .iter()
             .filter_map(|row| {
                 let e = parse_entity(row.first()?)?;
                 let label = e.rel_type?;
@@ -343,11 +356,12 @@ impl FalkorAdapter {
                     .or_insert(e.props);
                 Some((label, other))
             })
-            .collect()
+            .collect();
+        Some(out)
     }
 }
 
-impl AstAdapter for FalkorAdapter {
+impl ArborAdapter for FalkorAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -401,12 +415,37 @@ impl AstAdapter for FalkorAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The labels are a set under their names. A label's nodes are a
+    /// set under the value of a `?key=` property where the mount names
+    /// one, a name that belongs to the datum. With no key a node is
+    /// named by the store's own id of it, which is the store's handle
+    /// and no datum, "which another load of the same data would give
+    /// otherwise": the nodes bear no name and stand by their digests
+    /// (spec: Digests, "The chain and the nesting"). Under a key, a
+    /// node that has none of the key's properties is named by the
+    /// store's id all the same, and says so
+    /// ([`quarb::adapter::NAME_IS_HANDLE`], in `metadata`): its line
+    /// bears no name among the lines of the nodes that the key names.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        use quarb::adapter::ChildrenStand;
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root => Some(ChildrenStand::Members),
+            Kind::Label { .. } if self.key.is_empty() => Some(ChildrenStand::Unordered),
+            Kind::Label { .. } => Some(ChildrenStand::Members),
+            _ => None,
+        }
+    }
+
     /// A graph node's internal id, the store's own id (the
     /// user's ruling of 2026-12-16, IM33: a store may give a deleted
-    /// node's id to another, so it is read with the instant).
+    /// node's id to another, so it is read with the instant). It is
+    /// one step, written as a step writes a name (the user's ruling
+    /// of 2026-12-23, L123: "one that a source keeps as a single
+    /// text is one step"): an integer, which a bare step spells, so
+    /// the answer is the one it was.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         let dpid = match &self.nodes.borrow()[node.0 as usize].kind {
-            Kind::Entity { gid, .. } => Some(gid.to_string()),
+            Kind::Entity { gid, .. } => Some(quarb::step_name(&gid.to_string())),
             _ => None,
         };
         quarb::Provenance {
@@ -439,6 +478,13 @@ impl AstAdapter for FalkorAdapter {
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         let nodes = self.nodes.borrow();
         match (&nodes[node.0 as usize].kind, key) {
+            // A node that the mount's `?key=` could not name, having
+            // none of the key's properties, is named by the store's
+            // own id of it: a handle and no datum (spec: Digests),
+            // so its line among its label's nodes bears no name.
+            (Kind::Entity { props, .. }, quarb::adapter::NAME_IS_HANDLE) => (!self.key.is_empty()
+                && !self.key.iter().any(|k| props.iter().any(|(p, _)| p == k)))
+            .then_some(Value::Bool(true)),
             (Kind::Root, "labels") => Some(Value::list(
                 self.labels.iter().map(|l| Value::Str(l.clone())).collect(),
             )),
@@ -451,9 +497,10 @@ impl AstAdapter for FalkorAdapter {
             (Kind::Label { index }, "n-rows") => {
                 let stmt = format!("MATCH (m:{}) RETURN count(m)", bt(&self.labels[*index]));
                 drop(nodes);
-                let rows = quarb::fetched_opt(self.cypher(&stmt), || {
-                    "falkordb: counting a label".to_string()
-                })?;
+                let rows = quarb::fetched_opt(
+                    || self.cypher(&stmt),
+                    || "falkordb: counting a label".to_string(),
+                )?;
                 rows.first()?.first().map(cell_value)
             }
             (Kind::Entity { gid, .. }, "id") => Some(Value::Int(*gid)),
@@ -495,9 +542,10 @@ impl AstAdapter for FalkorAdapter {
             None => format!("id(m) = {}", cypher_literal(&value)),
         };
         let stmt = format!("MATCH (m:{}) WHERE {cond} RETURN m LIMIT 1", bt(&label));
-        let rows = quarb::fetched_opt(self.cypher(&stmt), || {
-            format!("falkordb: resolving into label {label}")
-        })?;
+        let rows = quarb::fetched_opt(
+            || self.cypher(&stmt),
+            || format!("falkordb: resolving into label {label}"),
+        )?;
         self.intern(rows.first()?.first()?)
     }
 

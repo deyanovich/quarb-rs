@@ -130,7 +130,7 @@ fn table_denormalizes() {
 /// it had become, and the `<tabula>` trait was lost on the way).
 #[test]
 fn markdown_round_trips() {
-    use quarb::AstAdapter as _;
+    use quarb::ArborAdapter as _;
     let m = model();
     let md = quarb_text::render_node(&m, m.root(), quarb_text::Render::Markdown);
     let m2 = quarb_text_markdown::parse(&md);
@@ -361,7 +361,7 @@ fn on(model: &TextModel, query: &str) -> Vec<String> {
         quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
         quarb::QueryResult::Nodes(ns) => ns
             .iter()
-            .map(|n| quarb::AstAdapter::name(model, *n).unwrap_or_default())
+            .map(|n| quarb::ArborAdapter::name(model, *n).unwrap_or_default())
             .collect(),
     }
 }
@@ -743,4 +743,24 @@ fn a_callout_alone_after_a_notes_body_closes_the_text_before_it() {
         ]
     );
     assert_eq!(on(&tokens, "*//footnote//*[->footnote] @| count"), ["0"]);
+}
+
+/// A line break written as markup in a pipe table's cell is a space
+/// (the Readings: "a line break and the break between two blocks of
+/// a cell a space"), in each of its spellings. It was dropped, and
+/// the words beside it read as one. Another raw element in a cell is
+/// dropped as before, and so is the break in a paragraph, whose
+/// reading is a question with the user.
+#[test]
+fn a_line_break_element_in_a_cell_is_a_space() {
+    let table = "| name | note |\n|---|---|\n\
+        | Homer | The Iliad<br>The Odyssey |\n\
+        | Virgil | The Eclogues<br/>The Georgics<BR />The Aeneid |\n\
+        | Goethe | Faust <b>I</b>and II |\n\nOne<br>two.\n";
+    let m = quarb_text_markdown::parse(table);
+    assert_eq!(
+        on(&m, "//*<tabula> | # | :note"),
+        ["The Iliad The Odyssey, The Eclogues The Georgics The Aeneid, Faust Iand II"]
+    );
+    assert_eq!(on(&m, "//paragraph::"), ["Onetwo."]);
 }

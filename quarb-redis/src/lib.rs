@@ -35,7 +35,7 @@
 //! `rediss://` for TLS) — the standard Redis URL. `?scan=GLOB`
 //! narrows the keyspace scan.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -69,6 +69,21 @@ impl Field {
             _ => None,
         }
     }
+}
+
+/// A key's identifier: the key whole as the store holds it, one
+/// step, written as a step writes a name, so in quotes where a bare
+/// name does not spell it, `"user:42"` (the user's ruling of
+/// 2026-12-23, L123: "An identifier is steps, and every step is
+/// written as a step writes a name, in quotes where a bare name does
+/// not spell it, whatever the source and whoever made the
+/// identifier: one that a source keeps as a single text is one
+/// step"). The segments a key's colons part are the arbor's, and no
+/// levels of the store: the store keeps the key as one text. Until
+/// 0.80 the key stood as it is, `user:42`, its colon a mark to a
+/// reader of the identifier.
+fn identifier(key: &str) -> String {
+    quarb::step_name(key)
 }
 
 /// Text (a string value, hash field, list item, …) as a Field:
@@ -173,20 +188,22 @@ impl RedisAdapter {
         // an option the scheme does not take is refused, naming the
         // one it takes (ruling 2026-11-29, decision 10): what stood
         // after the `?` beside `scan=` was dropped in silence
-        if let Some(why) =
-            quarb::target::unknown_option(target.split_once('?').map(|(_, q)| q), &["scan"])
-        {
+        // (the options open after the userinfo: a `?` in a password
+        // is the password's)
+        let (address, options) = quarb::target::address_and_options(target);
+        if let Some(why) = quarb::target::unknown_option(options, &["scan"]) {
             return Err(RedisError::Target(quarb::target::Quoted::of(&why)));
         }
-        let (url, scan) = match target.split_once('?') {
-            Some((u, q)) => (
-                u.to_string(),
+        let (url, scan) = (
+            address.to_string(),
+            options.and_then(|q| {
                 q.split('&')
-                    .find_map(|kv| kv.strip_prefix("scan=").map(str::to_string)),
-            ),
-            None => (target.to_string(), None),
-        };
-        let client = redis::Client::open(url.as_str()).map_err(api)?;
+                    .find_map(|kv| kv.strip_prefix("scan=").map(str::to_string))
+            }),
+        );
+        // (the client parses the address itself: it is handed the
+        // login as it reads one, percent-encoded)
+        let client = redis::Client::open(quarb::target::for_client(&url).as_ref()).map_err(api)?;
         let mut conn = client.get_connection().map_err(api)?;
         let mut keys: Vec<String> = Vec::new();
         let mut cursor: u64 = 0;
@@ -293,39 +310,51 @@ impl RedisAdapter {
         id
     }
 
-    /// TYPE, once per key.
-    fn type_of(&self, key: &str) -> String {
+    /// TYPE, once per key. `None` where the read failed or was not
+    /// made ([`quarb::fetched_opt`]), and nothing is kept then. (A
+    /// read that failed was kept as `none`, the type of a key that
+    /// does not exist, for the adapter's life and with no word said.)
+    fn type_of(&self, key: &str) -> Option<String> {
         if let Some(t) = self.types.borrow().get(key) {
-            return t.clone();
+            return Some(t.clone());
         }
-        let t: String = redis::cmd("TYPE")
-            .arg(key)
-            .query(&mut self.conn.borrow_mut())
-            .unwrap_or_else(|_| "none".into());
+        let t: String = quarb::fetched_opt(
+            || {
+                redis::cmd("TYPE")
+                    .arg(key)
+                    .query(&mut self.conn.borrow_mut())
+            },
+            || format!("redis: TYPE {key}"),
+        )?;
         self.types.borrow_mut().insert(key.to_string(), t.clone());
-        t
+        Some(t)
     }
 
-    /// Load a key's content by type.
-    fn content_of(&self, key: &str) -> Content {
-        let ty = self.type_of(key);
+    /// Load a key's content by type. `None` where a read failed or
+    /// was not made ([`quarb::fetched_opt`]): the caller keeps
+    /// nothing then. (A hash, a list or a set whose read failed was
+    /// refused and then kept as an empty one by the node that asked,
+    /// and a text or a stream whose read failed was a key of another
+    /// kind, with no word said.)
+    fn content_of(&self, key: &str) -> Option<Content> {
+        let ty = self.type_of(key)?;
         let mut conn = self.conn.borrow_mut();
-        match ty.as_str() {
+        Some(match ty.as_str() {
             "string" => {
-                let s: Option<Vec<u8>> = redis::cmd("GET").arg(key).query(&mut conn).ok();
-                match s {
-                    Some(bytes) => match std::str::from_utf8(&bytes) {
-                        Ok(text) => Content::Str(decode_text(text)),
-                        Err(_) => Content::Str(Field::Scalar(Value::Null)),
-                    },
-                    None => Content::Other,
+                let bytes: Vec<u8> = quarb::fetched_opt(
+                    || redis::cmd("GET").arg(key).query(&mut conn),
+                    || format!("redis: GET {key}"),
+                )?;
+                match std::str::from_utf8(&bytes) {
+                    Ok(text) => Content::Str(decode_text(text)),
+                    Err(_) => Content::Str(Field::Scalar(Value::Null)),
                 }
             }
             "hash" => {
-                let mut pairs: Vec<(String, String)> =
-                    quarb::fetched(redis::cmd("HGETALL").arg(key).query(&mut conn), || {
-                        format!("redis: HGETALL {key}")
-                    });
+                let mut pairs: Vec<(String, String)> = quarb::fetched_opt(
+                    || redis::cmd("HGETALL").arg(key).query(&mut conn),
+                    || format!("redis: HGETALL {key}"),
+                )?;
                 pairs.sort_by(|a, b| a.0.cmp(&b.0));
                 Content::Hash(
                     pairs
@@ -335,47 +364,55 @@ impl RedisAdapter {
                 )
             }
             "list" => {
-                let items: Vec<String> = quarb::fetched(
-                    redis::cmd("LRANGE")
-                        .arg(key)
-                        .arg(0)
-                        .arg(-1)
-                        .query(&mut conn),
+                let items: Vec<String> = quarb::fetched_opt(
+                    || {
+                        redis::cmd("LRANGE")
+                            .arg(key)
+                            .arg(0)
+                            .arg(-1)
+                            .query(&mut conn)
+                    },
                     || format!("redis: LRANGE {key}"),
-                );
+                )?;
                 Content::List(items.iter().map(|s| decode_text(s)).collect())
             }
             "set" => {
-                let mut items: Vec<String> =
-                    quarb::fetched(redis::cmd("SMEMBERS").arg(key).query(&mut conn), || {
-                        format!("redis: SMEMBERS {key}")
-                    });
+                let mut items: Vec<String> = quarb::fetched_opt(
+                    || redis::cmd("SMEMBERS").arg(key).query(&mut conn),
+                    || format!("redis: SMEMBERS {key}"),
+                )?;
                 items.sort();
                 Content::Set(items.iter().map(|s| decode_text(s)).collect())
             }
             "zset" => {
-                let pairs: Vec<(String, f64)> = quarb::fetched(
-                    redis::cmd("ZRANGE")
-                        .arg(key)
-                        .arg(0)
-                        .arg(-1)
-                        .arg("WITHSCORES")
-                        .query(&mut conn),
+                let pairs: Vec<(String, f64)> = quarb::fetched_opt(
+                    || {
+                        redis::cmd("ZRANGE")
+                            .arg(key)
+                            .arg(0)
+                            .arg(-1)
+                            .arg("WITHSCORES")
+                            .query(&mut conn)
+                    },
                     || format!("redis: ZRANGE {key}"),
-                );
+                )?;
                 Content::ZSet(pairs)
             }
             "stream" => {
-                let reply: redis::Value = redis::cmd("XRANGE")
-                    .arg(key)
-                    .arg("-")
-                    .arg("+")
-                    .query(&mut conn)
-                    .unwrap_or(redis::Value::Nil);
+                let reply: redis::Value = quarb::fetched_opt(
+                    || {
+                        redis::cmd("XRANGE")
+                            .arg(key)
+                            .arg("-")
+                            .arg("+")
+                            .query(&mut conn)
+                    },
+                    || format!("redis: XRANGE {key}"),
+                )?;
                 Content::Stream(parse_stream(&reply))
             }
             _ => Content::Other,
-        }
+        })
     }
 
     /// Children of a Field subtree (the JSON graft).
@@ -409,8 +446,9 @@ impl RedisAdapter {
 
     /// Materialize a key's content children (appended after any
     /// namespace children the segment tree already wired).
-    fn content_children(&self, key: &str, parent: NodeId) -> Vec<NodeId> {
-        match self.content_of(key) {
+    /// `None` where the content was not read ([`Self::content_of`]).
+    fn content_children(&self, key: &str, parent: NodeId) -> Option<Vec<NodeId>> {
+        let made = match self.content_of(key)? {
             Content::Str(f) => self.field_children(&f, parent),
             Content::Hash(fields) => fields
                 .into_iter()
@@ -460,7 +498,8 @@ impl RedisAdapter {
                 })
                 .collect(),
             Content::Other => Vec::new(),
-        }
+        };
+        Some(made)
     }
 }
 
@@ -499,7 +538,7 @@ fn parse_stream(v: &redis::Value) -> Vec<(String, i64, Vec<(String, Field)>)> {
         .collect()
 }
 
-impl AstAdapter for RedisAdapter {
+impl ArborAdapter for RedisAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -563,7 +602,12 @@ impl AstAdapter for RedisAdapter {
                 if let Some(key) = key
                     && !loaded
                 {
-                    let content = self.content_children(&key, node);
+                    // (content that was not read is none to keep:
+                    // the node stays unread, and the next run of the
+                    // session reads it)
+                    let Some(content) = self.content_children(&key, node) else {
+                        return existing;
+                    };
                     existing.extend(content);
                     let nodes = self.nodes.borrow();
                     *nodes[node.0 as usize].children.borrow_mut() = Some(existing.clone());
@@ -584,8 +628,84 @@ impl AstAdapter for RedisAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
-    /// The key the node is, or stands in, as the store holds it. A
-    /// segment that only keys share is no datum of the store.
+    /// The keys are a set under their names, which this reader reads
+    /// as paths of segments: the database, and a segment that is a
+    /// namespace and no key, hold their segments under their names
+    /// (spec: Digests, "The chain and the nesting"). A key that holds
+    /// nothing but its own value answers by the value's type: a hash's
+    /// fields are a set under their names, a list's items stand in the
+    /// list's order with no name, a set's members bear no name and
+    /// stand by their digests, a sorted set's members stand in the
+    /// order of their scores under their names, and a stream's entries
+    /// in the order of their ids under them.
+    ///
+    /// A document parsed out of a text hangs under this reader's own
+    /// kind words, `key`, `field` and `item`, which the traits'
+    /// default would take for a document's elements: the members of
+    /// one object under two orders would then give two digests under a
+    /// key where they give one in a file. So a node that holds a
+    /// parsed object answers that its children are members, and one
+    /// that holds a parsed array that they are items, the key's own
+    /// node and every node below it alike.
+    ///
+    /// A key that is a namespace too holds segments beside its
+    /// content, and nothing fits both: it says nothing. A stream's
+    /// entry says nothing either: its fields stand in the order the
+    /// store replied in, under their names.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        use quarb::adapter::ChildrenStand;
+        // what a parsed value holds: an object's members, an array's
+        // items
+        let parsed = |value: &Field| match value {
+            Field::Map(_) => Some(ChildrenStand::Members),
+            Field::List(_) => Some(ChildrenStand::Items),
+            Field::Scalar(_) => None,
+        };
+        let (key, document) = {
+            let nodes = self.nodes.borrow();
+            let n = &nodes[node.0 as usize];
+            match &n.kind {
+                Kind::Root | Kind::Path { key: None, .. } => return Some(ChildrenStand::Members),
+                Kind::Named { value } | Kind::Item { value } => return parsed(value),
+                Kind::Scored { .. } | Kind::Entry { .. } => return None,
+                Kind::Path { key: Some(key), .. } => {
+                    let kids = n.children.borrow();
+                    let kids = kids.as_deref().unwrap_or_default();
+                    if kids
+                        .iter()
+                        .any(|k| matches!(nodes[k.0 as usize].kind, Kind::Path { .. }))
+                    {
+                        return None;
+                    }
+                    // what a text's document is, read off the first
+                    // of the key's children: a member of a parsed
+                    // object, or an item of a parsed array
+                    let document = match kids.first().map(|k| &nodes[k.0 as usize].kind) {
+                        Some(Kind::Named { .. }) => Some(ChildrenStand::Members),
+                        Some(Kind::Item { .. }) => Some(ChildrenStand::Items),
+                        _ => None,
+                    };
+                    (key.clone(), document)
+                }
+            }
+        };
+        match self.type_of(&key)?.as_str() {
+            "hash" => Some(ChildrenStand::Members),
+            "list" => Some(ChildrenStand::Items),
+            "set" => Some(ChildrenStand::Unordered),
+            // in the order of the scores, under the members' names;
+            // in the order of the ids, under the entries' ids
+            "zset" | "stream" => Some(ChildrenStand::Elements),
+            // a text that holds a document: the key's children are
+            // the document's own
+            "string" => document,
+            _ => None,
+        }
+    }
+
+    /// The key the node is, or stands in, as the store holds it, one
+    /// step ([`identifier`]). A segment that only keys share is no
+    /// datum of the store.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         let nodes = self.nodes.borrow();
         let mut at = Some(node);
@@ -593,7 +713,7 @@ impl AstAdapter for RedisAdapter {
         while let Some(id) = at {
             let n = &nodes[id.0 as usize];
             if let Kind::Path { key, .. } = &n.kind {
-                dpid = key.clone();
+                dpid = key.as_deref().map(identifier);
                 break;
             }
             at = n.parent;
@@ -611,8 +731,10 @@ impl AstAdapter for RedisAdapter {
             Kind::Path { key: None, .. } => vec!["namespace".to_string()],
             Kind::Path { key: Some(k), .. } => {
                 let mut t = vec!["key".to_string()];
-                let ty = self.type_of(k);
-                if ty != "none" && ty != "key" {
+                if let Some(ty) = self.type_of(k)
+                    && ty != "none"
+                    && ty != "key"
+                {
                     t.push(ty);
                 }
                 t
@@ -672,7 +794,7 @@ impl AstAdapter for RedisAdapter {
         };
         if let Some(key) = key {
             return match self.content_of(&key) {
-                Content::Str(f) => f.scalar(),
+                Some(Content::Str(f)) => f.scalar(),
                 _ => None,
             };
         }
@@ -689,14 +811,14 @@ impl AstAdapter for RedisAdapter {
             (Kind::Path { key: Some(k), .. }, "type") => {
                 let k = k.clone();
                 drop(nodes);
-                Some(Value::Str(self.type_of(&k)))
+                Some(Value::Str(self.type_of(&k)?))
             }
             (Kind::Path { key: Some(k), .. }, "key") => Some(Value::Str(k.clone())),
             (Kind::Path { key: Some(k), .. }, "ttl") => {
                 let k = k.clone();
                 drop(nodes);
                 let ttl: i64 = quarb::fetched_opt(
-                    redis::cmd("TTL").arg(&k).query(&mut self.conn.borrow_mut()),
+                    || redis::cmd("TTL").arg(&k).query(&mut self.conn.borrow_mut()),
                     || format!("redis: TTL {k}"),
                 )?;
                 (ttl >= 0).then_some(Value::seconds(ttl, 0))
@@ -739,6 +861,35 @@ impl AstAdapter for RedisAdapter {
 mod tests {
     use super::*;
 
+    /// A password that holds `?`, `#` or `/` reaches the client as
+    /// the engine reads it: the client's own parser took the mark
+    /// for the end of the authority and refused the address, `Redis
+    /// URL did not parse`. (Lang's probes of 2026-12-17.)
+    #[test]
+    fn a_password_with_a_mark_reaches_the_client() {
+        for (written, user, password) in [
+            ("redis://:wr?ng@127.0.0.1:16379", None, "wr?ng"),
+            ("redis://:wr#ng@127.0.0.1:16379/0", None, "wr#ng"),
+            ("redis://ada:wr/ng@127.0.0.1:16379/0", Some("ada"), "wr/ng"),
+            ("redis://ada:wr@ng@127.0.0.1:16379", Some("ada"), "wr@ng"),
+            ("redis://ada:wr%3Fng@127.0.0.1:16379", Some("ada"), "wr?ng"),
+            ("redis://ada:plain@127.0.0.1:16379", Some("ada"), "plain"),
+        ] {
+            let client = redis::Client::open(quarb::target::for_client(written).as_ref())
+                .unwrap_or_else(|e| panic!("{written}: {e}"));
+            let info = client.get_connection_info();
+            assert_eq!(info.redis_settings().username(), user, "{written}");
+            assert_eq!(
+                info.redis_settings().password(),
+                Some(password),
+                "{written}"
+            );
+            assert_eq!(info.addr().to_string(), "127.0.0.1:16379", "{written}");
+        }
+        // (the address as written is one the client refuses)
+        assert!(redis::Client::open("redis://:wr?ng@127.0.0.1:16379").is_err());
+    }
+
     #[test]
     fn text_decoding() {
         assert!(matches!(
@@ -773,5 +924,14 @@ mod tests {
     #[test]
     fn target_scheme() {
         assert!(RedisAdapter::connect("http://x").is_err());
+    }
+
+    /// A key is one step of the identifier, whatever marks it holds:
+    /// in quotes where a bare step does not spell it.
+    #[test]
+    fn a_key_is_one_step() {
+        assert_eq!(identifier("user:42"), r#""user:42""#);
+        assert_eq!(identifier("poets/homer#iliad"), r#""poets/homer#iliad""#);
+        assert_eq!(identifier("leaderboard"), "leaderboard");
     }
 }

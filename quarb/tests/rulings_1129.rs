@@ -19,13 +19,13 @@
 //!
 //! Every answer and line here was taken from the engine's output.
 
-use quarb::{AstAdapter, NodeId, QueryResult, Value};
+use quarb::{ArborAdapter, NodeId, QueryResult, Value};
 
 /// `/racks/*` with text properties, as a CSV or a JSON of strings
 /// hands them over, and one number, `k`.
 struct Racks(Vec<Vec<(&'static str, Value)>>);
 
-impl AstAdapter for Racks {
+impl ArborAdapter for Racks {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -485,11 +485,12 @@ fn a_lone_expression_keeps_its_refusal() {
 #[test]
 fn a_calendar_offset_moves_an_instant_by_the_calendar() {
     for (q, answer) in [
-        // the literal: a whole number glued to `y` or `mo`
+        // the literal: a number glued to `y` or `mo`, a fraction
+        // too since 0.80 (L96; `1.5y` was the text)
         ("= 1y", "1y"),
         ("= 18mo", "18mo"),
         ("= 1y | type", "quantity"),
-        ("= 1.5y | type", "text"),
+        ("= 1.5y | type", "quantity"),
         // the day and the time kept
         ("= 2025-01-01 + 1y", "2026-01-01"),
         ("= 1y + 2025-01-01", "2026-01-01"),
@@ -725,11 +726,14 @@ fn a_numbers_text_scales_a_quantitys_text() {
             "/racks/* | ::draw div ::n",
             "1_kW 0.711111111111111_kW null",
         ),
-        // what was null stays null: a number over a quantity, a text
-        // that writes nothing, an instant's text
-        (r#"= "716" div "1.8 GiB""#, "null"),
+        // what was null stays null: a text that writes nothing, an
+        // instant's text
         (r#"= "3 km" * "abc""#, "null"),
         (r#"= "2026-01-01" * "2""#, "null"),
+        // a number over a quantity is a quantity of the inverse
+        // dimension (the user's ruling of 2026-12-21, L17), and so
+        // is a number's text over a quantity's: it was null
+        (r#"= "716" div "1.8 GiB""#, "397.777777777778_1/GiB"),
     ] {
         assert_eq!(quiet(q), answer, "{q}");
     }
@@ -764,13 +768,13 @@ fn a_step_predicates_captures_bind_in_a_parenthesized_subquery() {
         quiet(r#"/racks | ( /rack[::name == (/^r(\d)$/)]::k | "$_:${$1}" @| join(","))"#),
         "3:1,4:2,5:3"
     );
-    // in a record's field and at an expression's head
+    // in a record's field and in an expression at the root
     assert_eq!(
         quiet(r#"/racks | %(n = ( /rack[::name == (/^r(\d)$/)] | $1 @| join(",")))"#),
         r#"%(n = "1,2,3")"#
     );
     assert_eq!(
-        quiet(r#"= ( /racks/*[::name == (/^r(\d)$/)] | $1 @| join(","))"#),
+        quiet(r#"^ | ( /racks/*[::name == (/^r(\d)$/)] | $1 @| join(","))"#),
         "1,2,3"
     );
     // the named groups with them
@@ -805,10 +809,10 @@ fn a_reducers_call_prints_as_the_call_and_reads_back() {
     let printed =
         |q: &str| quarb::expand(q, &quarb::Defs::default()).unwrap_or_else(|e| panic!("{q}: {e}"));
     for (q, text, answer) in [
-        ("= count(/racks/*)", "= count(/racks/*)", "3"),
+        ("^ | count(/racks/*)", "^ | (count(/racks/*))", "3"),
         (
-            r"= count(/racks/*[::name == (/^r(\d)$/)])",
-            r"= count(/racks/*[::name == (/^r(\d)$/)])",
+            r"^ | count(/racks/*[::name == (/^r(\d)$/)])",
+            r"^ | (count(/racks/*[::name == (/^r(\d)$/)]))",
             "3",
         ),
         (
@@ -843,7 +847,7 @@ fn a_reducers_call_prints_as_the_call_and_reads_back() {
     }
     // the pipe form over a path is another query: a count on each
     // node, which the run tells
-    let (answer, lines) = told("= (/racks/* | count)");
+    let (answer, lines) = told("^ | (/racks/* | count)");
     assert_eq!(answer, "1 1 1");
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].starts_with("warning NOT_A_LIST"), "{lines:?}");

@@ -323,6 +323,33 @@ In his own ground.
     assert_eq!(values(&m, "//line[::taxis = 4]::"), ["In his own ground."]);
 }
 
+/// A stanza ends at a line that holds white space alone, whatever
+/// the file's line ends. (The break was a doubled line feed: a file
+/// with CRLF line ends, or a blank line that held a space, had one
+/// stanza, and the lines beside the break read as one.)
+#[test]
+fn a_stanza_break_under_crlf_and_under_a_blank_line_with_a_space() {
+    let verse = "\\section{Ode on Solitude}\n\\begin{verse}\n\
+        Happy the man, whose wish and care \\\\\nA few paternal acres bound,\n\n\
+        Content to breathe his native air, \\\\\nIn his own ground.\n\\end{verse}";
+    let shape = |source: &str| {
+        let m = parse(source);
+        (
+            values(&m, "//stanza @| count"),
+            values(&m, "//line @| count"),
+            values(&m, "//line[::taxis = 2]::"),
+            values(&m, "//line[::taxis = 3]::"),
+        )
+    };
+    let lf = shape(verse);
+    assert_eq!(lf.0, ["2"]);
+    assert_eq!(lf.1, ["4"]);
+    assert_eq!(lf.2, ["A few paternal acres bound,"]);
+    assert_eq!(lf.3, ["Content to breathe his native air,"]);
+    assert_eq!(shape(&verse.replace('\n', "\r\n")), lf);
+    assert_eq!(shape(&verse.replace("\n\n", "\n \t\n")), lf);
+}
+
 /// A callout keeps its place: the number of characters of its
 /// block's prose before it, as a token's offsets and `substr` count
 /// (the user's words of 2026-11-27: "The offset is necessary to show
@@ -710,4 +737,468 @@ Emus advanced on the wheat.
         0
     );
     assert!(bare.head_meta().title.is_none());
+}
+
+/// A verse nested in verse without measure is read too: its lines
+/// are lowered a level below the verse, to the same depth as any
+/// argument, and the document before it is there. (Each line's
+/// scanner began at the top, whatever stood around it: 30,000
+/// nested `\begin{verse}` descended without a bound. The cloud
+/// review of 2026-12-18.)
+#[test]
+fn verse_nested_without_measure_is_read() {
+    let one = parse(
+        "\\begin{document}\nSo sang Homer.\n\n\\begin{verse}\nSing, goddess, the wrath\n\\end{verse}\n\\end{document}\n",
+    );
+    assert_eq!(values(&one, "//line::"), ["Sing, goddess, the wrath"]);
+    assert_eq!(values(&one, "//paragraph::"), ["So sang Homer."]);
+    // (left open, as a file cut short is: a verse that is not
+    // closed runs to the end of the file)
+    for depth in [3, 200, 30_000] {
+        let doc = format!(
+            "\\begin{{document}}\nSo sang Homer.\n\n{}Sing, goddess, the wrath\n",
+            "\\begin{verse}\n".repeat(depth)
+        );
+        let m = parse(&doc);
+        assert_eq!(values(&m, "//paragraph::"), ["So sang Homer."], "{depth}");
+    }
+}
+
+/// Stray ends without measure are read at the file's own pace, and
+/// the paragraph after them says where it starts. (The scanner
+/// asked at every step whether its open paragraph was white space
+/// alone by reading the whole of it, and a line's end writes a space
+/// there: 30,000 `\end{verse}` with no verse open took 15.7 s on a
+/// debug build, the square of their number. The review of
+/// 2026-12-17, fix F37.)
+#[test]
+fn stray_ends_without_measure_are_read() {
+    let source = format!(
+        "\\begin{{document}}\nSo sang Homer.\n\n{}Sing, goddess.\n\\end{{document}}\n",
+        "\\end{verse}\n".repeat(30_000)
+    );
+    let m = parse(&source);
+    assert_eq!(
+        values(&m, "//paragraph::"),
+        ["So sang Homer.", "Sing, goddess."]
+    );
+    assert_eq!(
+        values(&m, "//paragraph[2] | %(o = :::offset)"),
+        [format!("%(o = {})", source.find("Sing, goddess").unwrap())]
+    );
+    // labels after a heading, each a block of its own, ask the same
+    // question of the same paragraph
+    let labels = format!(
+        "\\begin{{document}}\n\\section{{Catalogue}}\n{}Sing, goddess.\n\\end{{document}}\n",
+        (0..30_000)
+            .map(|n| format!("\\label{{l{n}}}\n"))
+            .collect::<String>()
+    );
+    assert_eq!(values(&parse(&labels), "//paragraph::"), ["Sing, goddess."]);
+}
+
+/// Arguments nested without measure are read, to the text model's
+/// own depth: past it an argument is flattened prose. (30,000
+/// nested `\footnote{`, or `\emph{`, ended the process on a stack
+/// overflow: the review of 2026-12-17, text B13. A test's thread
+/// has a quarter of the main thread's stack.)
+#[test]
+fn arguments_nested_without_measure_are_read() {
+    // what a person writes is lowered as before: notes in notes,
+    // each a note, and a command in a command unwrapped
+    let ten = format!(
+        "\\begin{{document}}\nA{}.\n\\end{{document}}\n",
+        (1..=10).fold(String::new(), |inner, n| format!(
+            "\\footnote{{note {n}{inner}}}"
+        ))
+    );
+    let m = parse(&ten);
+    assert_eq!(values(&m, "*//footnote @| count"), ["10"]);
+    let wrapped = "\\begin{document}\nA \\emph{\\textbf{\\textit{deep}}} word.\n\\end{document}\n";
+    assert_eq!(values(&parse(wrapped), "//paragraph::"), ["A deep word."]);
+    // without measure: the file is read, and its text is there
+    for command in ["footnote", "emph"] {
+        let depth = 30_000;
+        let doc = format!(
+            "\\begin{{document}}\nHomer{}sang{}.\n\\end{{document}}\n",
+            format!("\\{command}{{").repeat(depth),
+            "}".repeat(depth)
+        );
+        let m = parse(&doc);
+        assert_eq!(values(&m, "//paragraph @| count"), ["1"], "{command}");
+        let notes = values(&m, "*//footnote @| count");
+        if command == "footnote" {
+            // a note for each level that is lowered, the outermost
+            // and the 128 nested in it, and the rest the innermost
+            // note's prose
+            assert_eq!(notes, ["129"]);
+        } else {
+            assert_eq!(notes, ["0"]);
+            assert_eq!(values(&m, "//paragraph::"), ["Homersang."]);
+        }
+    }
+}
+
+/// One line for a printed value, its white space folded.
+fn folded(model: &quarb_text::TextModel, q: &str) -> Vec<String> {
+    values(model, q)
+        .iter()
+        .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// A `tabular` is a table of the text model (the Readings, Tables
+/// Denormalize into Lists: "a LaTeX tabular" among the substrates
+/// that mark one), and a `table` float is read through: its caption
+/// is the table's lemma and its label the table's name. Both were
+/// skipped whole, the float with whatever prose stood in it. (The
+/// review of 2026-12-17, text B16.)
+#[test]
+fn a_tabular_is_a_table() {
+    let m = parse(
+        r"\documentclass{article}
+\begin{document}
+See \ref{tab:plays}.
+
+\begin{table}[htbp]
+\centering
+\caption[Plays]{Four plays}\label{tab:plays}
+\begin{tabular}{@{}llr@{}}
+\toprule
+Title & Genre & Year \\
+\midrule
+Hamlet & tragedy & 1600 \\ % a comment & its marks
+Twelfth Night & comedy & 1601 \\
+Macbeth \& Banquo & \emph{tragedy} & 1606 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+After.
+\end{document}
+",
+    );
+    assert_eq!(
+        folded(&m, "//*<tabula> | #"),
+        [
+            r#"#(@(Title; Genre; Year); %("Hamlet"; "tragedy"; 1600); %("Twelfth Night"; "comedy"; 1601); %("Macbeth & Banquo"; "tragedy"; 1606))"#
+        ]
+    );
+    assert_eq!(values(&m, "//*<tabula>::lemma"), ["Four plays"]);
+    assert_eq!(values(&m, "//*<tabula>::onym"), ["tab:plays"]);
+    // the float's caption and label are the table's and no prose
+    assert_eq!(values(&m, "//paragraph::"), ["See tab:plays.", "After."]);
+    // and a reference to the label lands on the table
+    assert_eq!(
+        values(&m, "*//*<ref> | ->* | :path"),
+        values(&m, "//*<tabula> | :path")
+    );
+}
+
+/// The header is what the source declares (the Readings: "a
+/// header-row mark, a top rule, and headerless otherwise"): the
+/// rows above the first full rule that stands between two rows.
+/// The rule at the very top and the one after the last row are the
+/// frame, a partial rule sets no row apart, and where a rule stands
+/// between every two rows none is set apart unless the top rows
+/// stand above a doubled one. A mark is read before any rule.
+#[test]
+fn a_tables_header_is_what_a_rule_or_a_mark_sets_apart() {
+    let table = |rows: &str| {
+        let m = parse(&format!(
+            "\\begin{{document}}\n\\begin{{tabular}}{{ll}}\n{rows}\n\\end{{tabular}}\n\\end{{document}}\n"
+        ));
+        folded(&m, "//*<tabula> | #").join(" ")
+    };
+    let headed = r#"#(@(Title; Year); %("Hamlet"; 1600); %("Macbeth"; 1606))"#;
+    let headless = r#"#(@("Title"; "Year"); @("Hamlet"; "1600"); @("Macbeth"; "1606"))"#;
+    // a rule above and below the first row, and the frame's last
+    assert_eq!(
+        table(r"\hline Title & Year \\ \hline Hamlet & 1600 \\ Macbeth & 1606 \\ \hline"),
+        headed
+    );
+    // the rule under the first row alone declares it
+    assert_eq!(
+        table(r"Title & Year \\ \hline Hamlet & 1600 \\ Macbeth & 1606"),
+        headed
+    );
+    // no rule: no header, however the first row is set
+    assert_eq!(
+        table(r"\textbf{Title} & \textbf{Year} \\ Hamlet & 1600 \\ Macbeth & 1606 \\"),
+        headless
+    );
+    // the frame alone sets no row apart
+    assert_eq!(
+        table(r"\hline Title & Year \\ Hamlet & 1600 \\ Macbeth & 1606 \\ \hline"),
+        headless
+    );
+    // a rule between every two rows: a grid, and no header
+    assert_eq!(
+        table(r"\hline Title & Year \\ \hline Hamlet & 1600 \\ \hline Macbeth & 1606 \\ \hline"),
+        headless
+    );
+    // ... unless the top row stands above a doubled rule
+    assert_eq!(
+        table(
+            r"\hline Title & Year \\ \hline\hline Hamlet & 1600 \\ \hline Macbeth & 1606 \\ \hline"
+        ),
+        headed
+    );
+    // a partial rule sets no row apart: the head of two rows ends at
+    // the full rule, and its last row names the columns
+    assert_eq!(
+        table(
+            r"\toprule \multicolumn{2}{c}{Play} \\ \cmidrule(lr){1-2} Title & Year \\ \midrule Hamlet & 1600 \\ Macbeth & 1606 \\ \bottomrule"
+        ),
+        headed
+    );
+    // two rows in all and one rule between them
+    assert_eq!(
+        table(r"Title & Year \\ \hline Hamlet & 1600 \\"),
+        r#"#(@(Title; Year); %("Hamlet"; 1600))"#
+    );
+    // the mark, read before the rules: the rows it names
+    let m = parse(
+        "\\tagpdfsetup{table/header-rows={1}}\n\\begin{document}\n\\begin{tabular}{ll}\n\
+         Title & Year \\\\\nHamlet & 1600 \\\\\nMacbeth & 1606 \\\\\n\\end{tabular}\n\\end{document}\n",
+    );
+    assert_eq!(folded(&m, "//*<tabula> | #").join(" "), headed);
+    assert_eq!(values(&m, "//paragraph::"), [] as [&str; 0]);
+    // the key under its other name, with a list of two rows: the
+    // last of them names the columns
+    let m = parse(
+        "\\tagpdfsetup{table-header-rows={1,2}}\n\\begin{document}\n\\begin{tabular}{ll}\n\
+         Play & Play \\\\\nTitle & Year \\\\\nHamlet & 1600 \\\\\nMacbeth & 1606 \\\\\n\\end{tabular}\n\\end{document}\n",
+    );
+    assert_eq!(folded(&m, "//*<tabula> | #").join(" "), headed);
+}
+
+/// A cell that spans columns or rows is repeated across its span,
+/// and the places under a row span, written as empty cells, are the
+/// span's and no nulls. (The last column holds a text beside its
+/// numbers and reads as texts.)
+#[test]
+fn a_spanning_cell_is_repeated_across_its_span() {
+    let m = parse(
+        r"\begin{document}
+\begin{tabular}{llr}
+Poet & Play & Acts \\ \hline
+\multirow{2}{*}{Shakespeare} & Hamlet & 5 \\
+ & Macbeth & 5 \\
+Goethe & \multicolumn{2}{c}{Faust} \\
+\end{tabular}
+\end{document}
+",
+    );
+    assert_eq!(
+        folded(&m, "//*<tabula> | #"),
+        [
+            r#"#(@(Poet; Play; Acts); %("Shakespeare"; "Hamlet"; "5"); %("Shakespeare"; "Macbeth"; "5"); %("Goethe"; "Faust"; "Faust"))"#
+        ]
+    );
+}
+
+/// A `longtable` declares its head by its marks: the rows closed by
+/// `\endfirsthead`, or by `\endhead` where it has no first head. The
+/// head a page repeats and the foot that says a page goes on are no
+/// rows. The last foot's rows are the table's foot rows, the body's
+/// last, and the caption written among the rows is the lemma.
+#[test]
+fn a_longtable_declares_its_head_and_foot() {
+    let m = parse(
+        r"\begin{document}
+\begin{longtable}{lr}
+\caption{A long table}\label{tab:long} \\
+\hline Title & Year \\ \hline
+\endfirsthead
+\hline Title (continued) & Year \\ \hline
+\endhead
+\hline \multicolumn{2}{r}{continued} \\
+\endfoot
+\hline Total & 2 \\
+\endlastfoot
+Hamlet & 1600 \\
+Macbeth & 1606 \\
+\end{longtable}
+\end{document}
+",
+    );
+    assert_eq!(
+        folded(&m, "//*<tabula> | #"),
+        [r#"#(@(Title; Year); %("Hamlet"; 1600); %("Macbeth"; 1606); %("Total"; 2))"#]
+    );
+    assert_eq!(values(&m, "//*<tabula>::lemma"), ["A long table"]);
+    assert_eq!(values(&m, "//*<tabula>::onym"), ["tab:long"]);
+    // with no first head, the head `\endhead` closes
+    let m = parse(
+        "\\begin{document}\n\\begin{longtable}{lr}\nTitle & Year \\\\\n\\endhead\n\
+         Hamlet & 1600 \\\\\n\\end{longtable}\n\\end{document}\n",
+    );
+    assert_eq!(
+        folded(&m, "//*<tabula> | #"),
+        [r#"#(@(Title; Year); %("Hamlet"; 1600))"#]
+    );
+}
+
+/// A note marked in a cell is the cell's, with its place in the
+/// cell's text, as in an HTML table; one marked in a header cell,
+/// which is no node, is the table's and has no place.
+#[test]
+fn a_note_in_a_cell_is_the_cells() {
+    let m = parse(
+        r"\begin{document}
+A paragraph before.\footnote{The first note.}
+
+\begin{tabular}{ll}
+Title\footnote{As printed.} & Year \\ \hline
+Hamlet & 1600\footnote{Or 1601.} \\
+Macbeth\footnote{The Scottish play.} & 1606 \\
+\end{tabular}
+\end{document}
+",
+    );
+    assert_eq!(
+        values(
+            &m,
+            "*//*<noteref> | %(:name; p = :path; to = (-><note>::); at = (-><note> | $-::at))"
+        ),
+        [
+            r#"%(name = "paragraph"; p = "/paragraph"; to = "The first note."; at = 19)"#,
+            r#"%(name = "ordered-list"; p = "/ordered-list"; to = "As printed."; at = null)"#,
+            r#"%(name = "unordered-item"; p = "/ordered-list/ordered-item[1]/unordered-list/unordered-item[2]"; to = "Or 1601."; at = 10)"#,
+            r#"%(name = "unordered-item"; p = "/ordered-list/ordered-item[2]/unordered-list/unordered-item[1]"; to = "The Scottish play."; at = 14)"#,
+        ]
+    );
+    // the callouts are no part of the cells' words
+    assert_eq!(
+        folded(&m, "//*<tabula> | #"),
+        [r#"#(@(Title; Year); %("Hamlet"; 1600); %("Macbeth"; 1606))"#]
+    );
+}
+
+/// A table written in a cell: the text model has no table there
+/// (lang's L62 is open on it), and its words are the cell's, one
+/// cell after another. The rows and the cells of the outer table are
+/// split outside it.
+#[test]
+fn a_table_in_a_cell_is_the_cells_words() {
+    let m = parse(
+        r"\begin{document}
+\begin{tabular}{ll}
+Outer & Inner \\ \hline
+a & \begin{tabular}{l} x & y \\ z & w \end{tabular} \\
+b & c \\
+\end{tabular}
+\end{document}
+",
+    );
+    assert_eq!(
+        folded(&m, "//*<tabula> | #"),
+        [r#"#(@(Outer; Inner); %("a"; "x y z w"); %("b"; "c"))"#]
+    );
+}
+
+/// A float that holds two tables and one caption: each takes the
+/// caption as its lemma (the Readings: "the caption of the float
+/// that holds the tabular is its lemma"), and the label names the
+/// first alone, a name being one node's. A float with no table in it
+/// is read through with nothing dropped, its caption a paragraph.
+#[test]
+fn a_floats_caption_is_the_lemma_of_each_table_in_it() {
+    let m = parse(
+        r"\begin{document}
+\begin{table}
+\caption{Two tables}\label{tab:two}
+\begin{tabular}{ll}
+A & B \\ \hline
+1 & 2 \\
+\end{tabular}
+\begin{tabular}{ll}
+C & D \\ \hline
+3 & 4 \\
+\end{tabular}
+\end{table}
+
+\begin{table}
+\caption[Short]{No table here}
+Prose in a float.
+\end{table}
+
+\begin{tabular}{l}
+alone \\
+\end{tabular}
+\end{document}
+",
+    );
+    assert_eq!(
+        values(&m, r#"//*<tabula> | ::lemma ?? "none""#),
+        ["Two tables", "Two tables", "none"]
+    );
+    assert_eq!(
+        values(&m, r#"//*<tabula> | ::onym ?? "none""#),
+        ["tab:two", "none", "none"]
+    );
+    assert_eq!(
+        values(&m, "//paragraph::"),
+        ["No table here", "Prose in a float."]
+    );
+}
+
+/// A caption written outside a float, the caption package's
+/// `\captionof{table}{…}`, is the lemma of the table it stands
+/// with: the one just read, or the one that opens next with no
+/// block between them. A label after a table names the table. An
+/// `xltabular` is read as a `longtable` is, its width passed over.
+#[test]
+fn a_caption_outside_a_float_is_its_tables() {
+    let m = parse(
+        r"\begin{document}
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+\textbf{Kind} & \textbf{Written} \\
+\midrule
+Step & slash \\
+\bottomrule
+\end{tabularx}
+\captionof{table}{The kinds}
+\label{tab:kinds}
+\end{center}
+
+\captionof{table}{Before its table}
+\begin{xltabular}{\linewidth}{lX}
+\toprule
+Poet & Play \\
+\midrule
+\endhead
+Goethe & Faust \\
+\end{xltabular}
+
+\captionof{table}{Lost}
+A paragraph between.
+
+\begin{tabular}{l}
+alone \\
+\end{tabular}
+\end{document}
+",
+    );
+    assert_eq!(
+        folded(&m, "//*<tabula> | #"),
+        [
+            r#"#(@(Kind; Written); %("Step"; "slash"))"#,
+            r#"#(@(Poet; Play); %("Goethe"; "Faust"))"#,
+            r#"#(@("alone"))"#,
+        ]
+    );
+    assert_eq!(
+        values(&m, r#"//*<tabula> | ::lemma ?? "none""#),
+        ["The kinds", "Before its table", "none"]
+    );
+    assert_eq!(
+        values(&m, r#"//*<tabula> | ::onym ?? "none""#),
+        ["tab:kinds", "none", "none"]
+    );
+    assert_eq!(values(&m, "//paragraph::"), ["A paragraph between."]);
 }

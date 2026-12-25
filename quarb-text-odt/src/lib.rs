@@ -339,6 +339,12 @@ impl<'a> Members<'a> {
 /// `Quotations`. Grows only by citation.
 const QUOTE_STYLES: &[&str] = &["Quotations"];
 
+/// The paragraph styles that declare a caption, by name: the
+/// `Caption` that LibreOffice's caption styles derive from (`Table`,
+/// `Illustration`, `Drawing`, `Text`), and the one pandoc writes for
+/// a table. A style derived from either is one too.
+const CAPTION_STYLES: &[&str] = &["Caption", "TableCaption"];
+
 #[derive(Default, Clone)]
 struct Style {
     parent: Option<String>,
@@ -346,6 +352,8 @@ struct Style {
     /// heading depth.
     outline: Option<u8>,
     quote: bool,
+    /// A caption style, by its name ([`CAPTION_STYLES`]).
+    caption: bool,
     /// A character style's declared italic or bold.
     emphasis: bool,
     /// A character style's declared fixed pitch.
@@ -396,6 +404,13 @@ impl Styles {
             || Self::chain(&self.paragraph, para_style, |s| s.quote.then_some(())).is_some()
     }
 
+    /// Whether a paragraph style declares a caption: by its name, or
+    /// along its parent chain.
+    fn caption(&self, para_style: &str) -> bool {
+        CAPTION_STYLES.contains(&para_style)
+            || Self::chain(&self.paragraph, para_style, |s| s.caption.then_some(())).is_some()
+    }
+
     fn emphasis(&self, text_style: &str) -> bool {
         Self::chain(&self.text, text_style, |s| s.emphasis.then_some(())).is_some()
     }
@@ -444,6 +459,10 @@ fn parse_styles(xml: &str, part: &'static str, styles: &mut Styles) -> Result<()
                                 || display
                                     .as_deref()
                                     .is_some_and(|d| QUOTE_STYLES.contains(&d));
+                            st.caption = CAPTION_STYLES.contains(&name.as_str())
+                                || display
+                                    .as_deref()
+                                    .is_some_and(|d| CAPTION_STYLES.contains(&d));
                             styles.paragraph.insert(name.clone(), st);
                         } else if family == "text" {
                             styles.text.insert(name.clone(), st);
@@ -579,6 +598,17 @@ impl<'a> Lower<'a> {
         // continues its parent's), and whether an item is open at
         // each depth.
         let mut lists: Vec<(String, bool)> = Vec::new();
+        // Where a caption paragraph goes (ruled 2026-12-21, lang's
+        // L54 and L87, for Word and for OpenDocument alike): it is
+        // the lemma of the table directly before it where that table
+        // has no caption paragraph yet, and of the table directly
+        // after it otherwise. One that no table takes stays a
+        // paragraph, so no words are lost. `caption` is one held for
+        // a table that may follow it, `open` the table that is the
+        // last block made while it has no caption. (The table had no
+        // lemma, and every caption was a paragraph.)
+        let mut caption: Option<Para> = None;
+        let mut open: Option<usize> = None;
         loop {
             let ev = reader
                 .read_event_into(&mut buf)
@@ -604,12 +634,35 @@ impl<'a> Lower<'a> {
                     }
                     match name {
                         b"text:p" | b"text:h" => {
+                            let heading = name == b"text:h";
                             let para = self.read_para(&mut reader, e, "content.xml")?;
-                            self.emit_para(para, !lists.is_empty());
+                            // (a caption held before another
+                            // paragraph is a paragraph)
+                            let below = open.take();
+                            if let Some(held) = caption.take() {
+                                self.emit_para(held, !lists.is_empty());
+                            }
+                            let names_a_table = !heading
+                                && lists.is_empty()
+                                && para.outline.is_none()
+                                && !para.text.trim().is_empty()
+                                && para
+                                    .style
+                                    .as_deref()
+                                    .is_some_and(|s| self.styles.caption(s));
+                            match (names_a_table, below) {
+                                (true, Some(at)) => self.caption_below(at, &para),
+                                (true, None) => caption = Some(para),
+                                (false, _) => self.emit_para(para, !lists.is_empty()),
+                            }
                         }
                         // `text:list`, its kind from the style;
                         // in OpenOffice.org 1.0 the element says it
                         b"text:list" | b"text:unordered-list" | b"text:ordered-list" => {
+                            open = None;
+                            if let Some(held) = caption.take() {
+                                self.emit_para(held, !lists.is_empty());
+                            }
                             self.close_quote();
                             let style = attr(e, b"text:style-name")
                                 .or_else(|| lists.last().map(|(s, _)| s.clone()))
@@ -640,12 +693,28 @@ impl<'a> Lower<'a> {
                         b"table:table" => {
                             self.close_quote();
                             let (headers, rows) = read_table(&mut reader, "content.xml")?;
+                            let held = caption.take();
+                            open = None;
                             if !rows.is_empty() || headers.is_some() {
+                                let lemma = held
+                                    .as_ref()
+                                    .map(|para| para.text.trim().to_string())
+                                    .filter(|l| !l.is_empty());
+                                let at = self.out.len();
                                 self.out.push(Block::Table {
-                                    lemma: None,
+                                    lemma,
                                     headers,
                                     rows,
                                 });
+                                match &held {
+                                    Some(para) => self.emit_caption_marks(para, None),
+                                    // (it stands open to a caption
+                                    // below it)
+                                    None => open = Some(at),
+                                }
+                            } else if let Some(para) = held {
+                                // (a table of nothing names nothing)
+                                self.emit_para(para, !lists.is_empty());
                             }
                         }
                         _ => {}
@@ -693,8 +762,64 @@ impl<'a> Lower<'a> {
             }
             buf.clear();
         }
+        if let Some(held) = caption.take() {
+            self.emit_para(held, !lists.is_empty());
+        }
         self.close_quote();
         Ok(())
+    }
+
+    /// A caption paragraph that stands directly below the table at
+    /// `at` among the blocks, which has no caption paragraph: its
+    /// words are the table's lemma.
+    fn caption_below(&mut self, at: usize, para: &Para) {
+        if let Some(Block::Table { lemma, .. }) = self.out.get_mut(at) {
+            *lemma = Some(para.text.trim().to_string());
+        }
+        self.emit_caption_marks(para, Some(at + 1));
+    }
+
+    /// What a caption paragraph held beside its words, once the
+    /// words are a table's lemma: a bookmark names the table, and a
+    /// callout, a mark or a mention is filed on the table with no
+    /// place, as one met in a header cell is. The name is written at
+    /// `label_at` among the blocks, right after its table, or last
+    /// where the table is the block just made. (An emphasis in the
+    /// caption is not carried: what a span in a lemma is waits for
+    /// lang's BI1.)
+    fn emit_caption_marks(&mut self, para: &Para, label_at: Option<usize>) {
+        if let Some(onym) = &para.label {
+            let label = Block::Label { onym: onym.clone() };
+            match label_at {
+                Some(at) => self.out.insert(at, label),
+                None => self.out.push(label),
+            }
+        }
+        let mut filed = false;
+        for a in &para.apparatus {
+            let block = match a {
+                Apparatus::Note(onym, family, _) => Block::NoteRef {
+                    onym: onym.clone(),
+                    family: Some(*family),
+                    margin: false,
+                    at: None,
+                },
+                Apparatus::Mark(term) => Block::IndexMark { term: term.clone() },
+                Apparatus::Ref(target, text, internal) => Block::Ref {
+                    target: target.clone(),
+                    text: Some(text.clone()).filter(|t| !t.is_empty()),
+                    internal: *internal,
+                    at: None,
+                },
+                Apparatus::Point(onym) => Block::Anchor { onym: onym.clone() },
+                Apparatus::Span(..) => continue,
+            };
+            if !filed {
+                self.out.push(Block::AtCell { row: 0, cell: 0 });
+                filed = true;
+            }
+            self.out.push(block);
+        }
     }
 
     fn close_quote(&mut self) {
@@ -900,10 +1025,20 @@ impl<'a> Lower<'a> {
                 Event::Empty(e) if skip == 0 => {
                     let name = e.name();
                     match name.as_ref() {
+                        // (The spaces its count says, `text:c`, are
+                        // one where the paragraph folds its white
+                        // space, and none for a count of zero. They
+                        // were written out first, as many as the
+                        // count: a count the document sets was the
+                        // size of an allocation, and one past what a
+                        // text may hold ended the process. The
+                        // review of 2026-12-17, text B3's shape.)
                         b"text:s" => {
-                            let n: usize =
-                                attr(e, b"text:c").and_then(|v| v.parse().ok()).unwrap_or(1);
-                            para.push(&" ".repeat(n));
+                            let none =
+                                attr(e, b"text:c").and_then(|v| v.parse::<usize>().ok()) == Some(0);
+                            if !none {
+                                para.push(" ");
+                            }
                         }
                         b"text:tab" | b"text:line-break" | b"text:soft-page-break" => {
                             para.push(" ")
@@ -1079,6 +1214,18 @@ fn split_href(href: &str) -> (String, bool) {
 /// Read one `table:table` to its end tag. The declared header rows
 /// yield the header vector (the first of them); nested tables
 /// flatten into their cell's text.
+///
+/// A cell that spans says so as the reading's cells do
+/// (`Cell::colspan`, `Cell::rowspan`), and the table is laid out by
+/// them: "a cell spanning rows or columns repeated across its span"
+/// (Readings, Tables Denormalize into Lists). OpenDocument declares
+/// both spans on the cell (`table:number-columns-spanned`,
+/// `table:number-rows-spanned`) and writes a
+/// `table:covered-table-cell` at every place the cell covers: one
+/// that a span covers is no cell of its row here. (The spans were
+/// not read, and a covered place was an empty cell.) A header cell
+/// that spans columns names each of them; a row span of a header
+/// row is not carried into the rows below, which leave it.
 #[allow(clippy::type_complexity)]
 fn read_table(
     reader: &mut Reader<&[u8]>,
@@ -1091,6 +1238,14 @@ fn read_table(
     let mut rows: Vec<(bool, Vec<Cell>)> = Vec::new();
     let mut row: Option<(bool, Vec<Cell>)> = None;
     let mut cell: Option<String> = None;
+    // The spans of the table so far ([`Spans`]), those of the cell
+    // being read, and whether the covered place being read is one a
+    // span covers. A table inside a cell has spans of its own, which
+    // are not read.
+    let mut spans = Spans::default();
+    let mut declared = (0u16, 0u16);
+    let mut covered = false;
+    let mut nested = 0usize;
     loop {
         let ev = reader
             .read_event_into(&mut buf)
@@ -1115,20 +1270,52 @@ fn read_table(
                 }
                 match name {
                     b"table:table-header-rows" => in_header = true,
-                    b"table:table-row" => row = Some((in_header, Vec::new())),
-                    b"table:table-cell" => cell = Some(String::new()),
-                    b"table:covered-table-cell" => cell = Some(String::new()),
+                    b"table:table-row" => {
+                        row = Some((in_header, Vec::new()));
+                        if nested == 0 {
+                            spans.row_begins();
+                        }
+                    }
+                    b"table:table-cell" => {
+                        cell = Some(String::new());
+                        if nested == 0 {
+                            declared = declared_spans(e);
+                        }
+                    }
+                    b"table:covered-table-cell" => {
+                        cell = Some(String::new());
+                        if nested == 0 {
+                            covered = spans.covers_next();
+                        }
+                    }
+                    b"table:table" => nested += 1,
                     _ => {}
                 }
             }
             Event::Empty(e) if skip == 0 => match e.name().as_ref() {
-                b"table:table-cell" | b"table:covered-table-cell" => {
-                    if let Some((_, cells)) = row.as_mut() {
-                        cells.push(Cell {
-                            text: String::new(),
-                            label: None,
-                            ..Default::default()
-                        });
+                name @ (b"table:table-cell" | b"table:covered-table-cell") => {
+                    if let Some((header, cells)) = row.as_mut() {
+                        let (across, down) = match (nested, name) {
+                            (0, b"table:table-cell") => declared_spans(e),
+                            _ => (0, 0),
+                        };
+                        let dropped =
+                            nested == 0 && name != b"table:table-cell" && spans.covers_next();
+                        if !dropped {
+                            // (a header row's cells leave the table
+                            // with it: no row below is under them)
+                            let down = if *header { 0 } else { down };
+                            if nested == 0 && name == b"table:table-cell" {
+                                spans.cell(across, down);
+                            }
+                            cells.push(Cell {
+                                text: String::new(),
+                                label: None,
+                                colspan: across,
+                                rowspan: down,
+                                ..Default::default()
+                            });
+                        }
                     }
                 }
                 b"text:s" | b"text:tab" | b"text:line-break" => {
@@ -1157,18 +1344,40 @@ fn read_table(
                 } else {
                     match name {
                         b"table:table-header-rows" => in_header = false,
+                        b"table:table" => nested = nested.saturating_sub(1),
                         b"table:table-cell" | b"table:covered-table-cell" => {
-                            if let (Some((_, cells)), Some(text)) = (row.as_mut(), cell.take()) {
-                                cells.push(Cell {
-                                    text: quarb_text::normalize_ws(&text),
-                                    label: None,
-                                    ..Default::default()
-                                });
+                            if let (Some((header, cells)), Some(text)) = (row.as_mut(), cell.take())
+                            {
+                                let own = nested == 0 && name == b"table:table-cell";
+                                let dropped = nested == 0 && !own && covered;
+                                if nested == 0 && !own {
+                                    covered = false;
+                                }
+                                if !dropped {
+                                    let (across, down) = match own {
+                                        true if *header => (declared.0, 0),
+                                        true => declared,
+                                        false => (0, 0),
+                                    };
+                                    if own {
+                                        spans.cell(across, down);
+                                    }
+                                    cells.push(Cell {
+                                        text: quarb_text::normalize_ws(&text),
+                                        label: None,
+                                        colspan: across,
+                                        rowspan: down,
+                                        ..Default::default()
+                                    });
+                                }
                             }
                         }
                         b"table:table-row" => {
                             if let Some(r) = row.take() {
                                 rows.push(r);
+                            }
+                            if nested == 0 {
+                                spans.row_ends();
                             }
                         }
                         // A paragraph boundary inside a cell is a
@@ -1182,8 +1391,14 @@ fn read_table(
                     }
                 }
                 if depth == 0 {
+                    // (a header cell that spans columns names each
+                    // of them)
                     let headers = if rows.first().is_some_and(|(h, _)| *h) {
-                        Some(rows.remove(0).1.into_iter().map(|c| c.text).collect())
+                        let named = rows.remove(0).1.into_iter().flat_map(|c| {
+                            let across = usize::from(c.colspan.max(1));
+                            std::iter::repeat_n(c.text, across)
+                        });
+                        Some(named.collect())
                     } else {
                         None
                     };
@@ -1201,6 +1416,82 @@ fn read_table(
             _ => {}
         }
         buf.clear();
+    }
+}
+
+/// The spans a `table:table-cell` declares: the columns it covers
+/// and the rows.
+fn declared_spans(e: &quick_xml::events::BytesStart) -> (u16, u16) {
+    let read = |name: &[u8]| {
+        attr(e, name)
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    (
+        read(b"table:number-columns-spanned"),
+        read(b"table:number-rows-spanned"),
+    )
+}
+
+/// The places of a table that a spanning cell covers, as its rows
+/// are read: OpenDocument writes an element at every place of the
+/// grid, a cell or a covered place, so the column of each is its
+/// ordinal in its row.
+#[derive(Default)]
+struct Spans {
+    /// The column the next element of the row stands in.
+    column: usize,
+    /// The covered places that still follow the row's last spanning
+    /// cell.
+    across: u16,
+    /// For each column, the rows below the one being read that a
+    /// cell above still covers.
+    down: Vec<u16>,
+    /// The row spans begun in the row being read, as (column, rows
+    /// below): they cover from the next row on.
+    begun: Vec<(usize, u16)>,
+}
+
+impl Spans {
+    fn row_begins(&mut self) {
+        self.column = 0;
+        self.across = 0;
+    }
+
+    /// A cell of its own, with the spans it declares.
+    fn cell(&mut self, across: u16, down: u16) {
+        let width = across.max(1);
+        self.across = width - 1;
+        if down > 1 {
+            for column in self.column..self.column + usize::from(width) {
+                self.begun.push((column, down - 1));
+            }
+        }
+        self.column += 1;
+    }
+
+    /// Whether the covered place that comes next is one a span
+    /// covers: the cell before it in the row, or a cell above.
+    fn covers_next(&mut self) -> bool {
+        let under = self.down.get(self.column).is_some_and(|rows| *rows > 0);
+        let beside = self.across > 0;
+        if beside {
+            self.across -= 1;
+        }
+        self.column += 1;
+        under || beside
+    }
+
+    fn row_ends(&mut self) {
+        for rows in &mut self.down {
+            *rows = rows.saturating_sub(1);
+        }
+        for (column, rows) in self.begun.drain(..) {
+            if self.down.len() <= column {
+                self.down.resize(column + 1, 0);
+            }
+            self.down[column] = rows;
+        }
     }
 }
 

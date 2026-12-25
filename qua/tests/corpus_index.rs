@@ -4,7 +4,7 @@
 //! `(>token){n}<word>` filters a group's matches like a step's
 //! trait does.
 
-use quarb::{AstAdapter, QueryResult, Value};
+use quarb::{ArborAdapter, QueryResult, Value};
 
 const PROSE: &str = "One two. Three four.\n\nFive six one.\n\nSeven One eight.\n";
 

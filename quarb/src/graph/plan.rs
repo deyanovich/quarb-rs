@@ -3,13 +3,13 @@
 //! executor would hand the adapter ([`StepPlan`]), the literal
 //! path from the root to the step's base where one is known, and
 //! what the adapter says it would apply from its catalog
-//! ([`AstAdapter::select_plan`]). A host projects the touch set
+//! ([`ArborAdapter::select_plan`]). A host projects the touch set
 //! from it: a root-anchored branch names its first child, which
 //! under a mount table is the mount; a step with no known scope
 //! (an unanchored search, a step past a predicate or a group)
 //! lands anywhere.
 
-use crate::graph::adapter::{AstAdapter, Conjunct, Estimate, PlanAxis, StepPlan};
+use crate::graph::adapter::{ArborAdapter, Conjunct, Estimate, PlanAxis, StepPlan};
 use crate::graph::adapter::{Cap, Cmp};
 use crate::syntax::ast::{Anchor, Axis, Matcher, PathElem, Predicate, Query, Reach};
 use crate::value::Value;
@@ -206,9 +206,9 @@ pub struct PlannedStep {
     /// when the base is not known statically.
     pub scope: Option<Vec<String>>,
     /// Which conjuncts the adapter would apply from its catalog
-    /// ([`AstAdapter::select_plan`]); `None` when it cannot say.
+    /// ([`ArborAdapter::select_plan`]); `None` when it cannot say.
     pub pushed: Option<Vec<bool>>,
-    /// What reaching the step would cost ([`AstAdapter::estimate`]);
+    /// What reaching the step would cost ([`ArborAdapter::estimate`]);
     /// `None` where no estimator answers.
     pub estimate: Option<Estimate>,
 }
@@ -476,15 +476,15 @@ impl Plan {
 }
 
 /// The plan of `query` over `adapter`, which answers
-/// [`AstAdapter::select_plan`] from its catalog and is never asked
+/// [`ArborAdapter::select_plan`] from its catalog and is never asked
 /// for a node.
-pub fn of(query: &Query, adapter: &dyn AstAdapter) -> Plan {
+pub fn of(query: &Query, adapter: &dyn ArborAdapter) -> Plan {
     of_within(query, adapter, Cap::NONE)
 }
 
 /// [`of`] with every estimator told where it may stop counting
 /// ([`Budget::cap`]).
-pub fn of_within(query: &Query, adapter: &dyn AstAdapter, cap: Cap) -> Plan {
+pub fn of_within(query: &Query, adapter: &dyn ArborAdapter, cap: Cap) -> Plan {
     Plan {
         correlations: query
             .correlations
@@ -509,7 +509,7 @@ pub fn of_within(query: &Query, adapter: &dyn AstAdapter, cap: Cap) -> Plan {
 fn plan_steps(
     elems: &[PathElem],
     anchored: bool,
-    adapter: &dyn AstAdapter,
+    adapter: &dyn ArborAdapter,
     cap: Cap,
 ) -> Vec<PlannedStep> {
     let mut scope: Option<Vec<String>> = anchored.then(Vec::new);

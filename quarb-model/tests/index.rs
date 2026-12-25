@@ -2,7 +2,7 @@
 //! value whose scope is the declared one, and changes nothing else:
 //! every query answers the same with and without the declaration.
 
-use quarb::AstAdapter as _;
+use quarb::ArborAdapter as _;
 use quarb_json::JsonAdapter;
 use quarb_model::{ModelAdapter, parse_model};
 

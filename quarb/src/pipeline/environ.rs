@@ -124,7 +124,10 @@ fn node_record<H: Host>(host: &H, ext: &H::Ext) -> Value {
     // A property named `text` fills the text field where the node
     // has no text of its own (a JSON object with a "text" member);
     // a node's own text always wins.
-    let mut text = host.project(ext, &Projection::Property(None));
+    // (the library's own read of the node's default projection,
+    // the property with the empty name: no read of the query's, so
+    // a node with no text is no slip to tell of)
+    let mut text = host.property_of(ext, "").unwrap_or(Value::Null);
     let mut rest = Vec::new();
     for (k, v) in host.properties_of(ext) {
         if k == "text" {
@@ -362,7 +365,9 @@ fn lib_agg_command<H: Host>(
 /// should agree").
 fn text_topic<H: Host>(c: &Thread<H::Ext>, host: &H) -> Value {
     if c.topic.is_none() && host.node_form(&c.ext).is_none() && host.placed(&c.ext) {
-        return host.project(&c.ext, &crate::syntax::ast::Projection::Property(None));
+        // (the command's own read of its topic's default
+        // projection, told of nothing)
+        return host.property_of(&c.ext, "").unwrap_or(Value::Null);
     }
     effective_topic(c, host)
 }

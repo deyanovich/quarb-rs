@@ -210,6 +210,11 @@ null"#,
         "",
         true,
     );
+    // (a row of a delimited file has no default projection, and the
+    // bare `::` read on it is told as a name it lacks is, the default
+    // projection being the property with the empty name: the user's
+    // ruling of 2026-12-22 on the digests, AT3. It read null with no
+    // word.)
     held(
         &d,
         &[
@@ -218,7 +223,9 @@ null"#,
         ],
         r#"null
 null"#,
-        "",
+        "warning UNKNOWN_PROPERTY (/books/row): no default projection ('::') on /books/row; its \
+         properties: id, title, author, year, shelf. Spell it another way: qua man \
+         UNKNOWN_PROPERTY",
         true,
     );
     held(

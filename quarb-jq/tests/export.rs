@@ -27,7 +27,11 @@ fn translations() {
         x("/books/*[/price:: < 12]/title::"),
         ".books[] | select(.price < 12).title"
     );
-    assert_eq!(x("/books/*/price:: @| sum"), "[.books[].price] | add");
+    // (a sum is refused naming `--lenient`: jq's `add` joins texts)
+    assert_eq!(
+        export_lenient("/books/*/price:: @| sum").unwrap().query,
+        "[.books[].price] | add"
+    );
     assert_eq!(x("/books/*[2..3]/title::"), ".books[1:3][].title");
     assert_eq!(
         x(r#"/books/* | %(t = /title::; p = /price::)"#),
@@ -56,10 +60,17 @@ fn a_numeric_step_is_a_list_item() {
     assert_eq!(x("/books/0/title::"), ".books.\"0\".title");
     assert_eq!(x("/books/01"), ".books.\"01\"");
     let t = export("/books/1/title::").unwrap();
-    assert_eq!(t.notes.len(), 1, "{:?}", t.notes);
+    // (beside the note every read of a key has)
+    assert_eq!(t.notes.len(), 2, "{:?}", t.notes);
     assert!(t.notes[0].contains("numeric step: '/1'"), "{:?}", t.notes);
     assert!(t.notes[0].contains(".\"1\""), "{:?}", t.notes);
-    assert!(export("/books/*/title::").unwrap().notes.is_empty());
+    assert_eq!(t.notes[1], quarb_jq::KEY_READ_NOTE);
+    let plain = export("/books/*/title::").unwrap();
+    assert!(
+        !plain.notes.iter().any(|n| n.contains("numeric step")),
+        "{:?}",
+        plain.notes
+    );
 }
 
 #[test]
@@ -71,6 +82,20 @@ fn refusals() {
     assert!(err("/books/* | .t(/title::) | $.t").contains("command"));
     assert!(err("/books/*.rs/x::").contains("glob"));
     assert!(err("/a::head:year || /b::title").contains("a field read after a projection"));
+    // an ordinal after a condition counts among what the condition
+    // kept; it was written as the ordinal before the condition
+    assert!(
+        err("/books/*[/author:: = \"Thoreau\"][1]/title::")
+            .contains("an ordinal after a condition on one step")
+    );
+    assert!(
+        err("/books/*[/price:: > 8][..2]/title::")
+            .contains("an ordinal after a condition on one step")
+    );
+    assert_eq!(
+        x("/books/*[1][/price:: > 8]/title::"),
+        ".books[0] | select(.price > 8).title"
+    );
     // a negation takes what stands right after it: as a comparison's
     // side it is a truth value, and the refusal says how the
     // comparison is negated
@@ -95,7 +120,6 @@ fn differential_against_jq() {
     let cases = [
         "/books/*/title::",
         "/books/*[/price:: < 12]/title::",
-        "/books/*/price:: @| sum",
         "/books/*[/genre:: = \"history\"]/title::",
         "/books/*[2..3]/title::",
         "/books/*/author:: @| join(\", \")",
@@ -206,9 +230,26 @@ fn the_exporter_refuses_what_answers_otherwise() {
             t.warnings
         );
     }
-    // a sum and a count are exact: nothing is said
-    let t = export("/books/*/price:: @| sum").unwrap();
-    assert!(t.warnings.is_empty() && t.notes.is_empty(), "{t:?}");
+    // a count is jq's `length`, with no warning; the read before it
+    // is told as every read of a key is, and it is the count that
+    // shows the difference: jq counts a book with no price, the
+    // query does not
+    let t = export("/books/*/price:: @| count").unwrap();
+    assert!(t.warnings.is_empty(), "{t:?}");
+    assert_eq!(t.notes, [quarb_jq::KEY_READ_NOTE], "{t:?}");
+    // a sum is not: jq's `add` joins texts, where `@| sum` adds a
+    // text that writes a number and passes over one that writes none
+    // (lang's finding J4 of 2026-12-18)
+    match export("/books/*/price:: @| sum") {
+        Err(e) => assert_eq!(
+            e.not_translated().map(|(code, _, lenient)| (code, lenient)),
+            Some(("SUM_NOT_TRANSLATED", true))
+        ),
+        other => panic!("expected the refusal, got {other:?}"),
+    }
+    let t = export_lenient("/books/*/price:: @| sum").unwrap();
+    assert_eq!(t.query, "[.books[].price] | add");
+    assert_eq!(t.warnings.len(), 1, "{:?}", t.warnings);
 }
 
 /// One of the bridge's programs run on a query: whether it answered,
@@ -245,11 +286,15 @@ fn the_programs_tell_by_the_coded_lines() {
     let (ok, out, err) = program(env!("CARGO_BIN_EXE_quarb2jq"), &["--lenient", q]);
     assert!(ok, "{err}");
     assert_eq!(out, "[.books[].genre] | unique[]\n");
+    // (the warning, and after it the note every read of a key has)
     assert_eq!(
         err.trim_end(),
-        "warning LENIENT_TRANSLATION (jq): unique: jq's unique sorts the values, where Quarb \
-         keeps them in the order of their first appearance. The strict form: qua man \
-         LENIENT_TRANSLATION"
+        format!(
+            "warning LENIENT_TRANSLATION (jq): unique: jq's unique sorts the values, where \
+             Quarb keeps them in the order of their first appearance. The strict form: qua \
+             man LENIENT_TRANSLATION\nnote: {}",
+            quarb_jq::KEY_READ_NOTE
+        )
     );
     // the program that reads jq, the same way
     let (ok, out, err) = program(
@@ -285,10 +330,17 @@ fn a_comparison_is_told_and_a_not_null_test_is_exact() {
         r#"/books/*[/price:: < 12 && /genre:: != "essay"]/title::"#,
     ] {
         let t = export(q).unwrap();
-        assert_eq!(t.notes, [quarb_jq::KINDS_NOTE], "{q}");
+        assert_eq!(
+            t.notes,
+            [quarb_jq::KINDS_NOTE, quarb_jq::KEY_READ_NOTE],
+            "{q}"
+        );
     }
-    // nothing compared, nothing said
-    assert!(export("/books/*/title::").unwrap().notes.is_empty());
+    // nothing compared, nothing said of a comparison
+    assert_eq!(
+        export("/books/*/title::").unwrap().notes,
+        [quarb_jq::KEY_READ_NOTE]
+    );
     // not null, by the kind: an array and an object are no value here
     for q in [
         "/books/*[/price:: != null]/title::",
@@ -300,7 +352,7 @@ fn a_comparison_is_told_and_a_not_null_test_is_exact() {
             ".books[] | select((.price | type | . != \"null\" and . != \"array\" and . != \"object\")).title",
             "{q}"
         );
-        assert!(t.notes.is_empty(), "{q}: {:?}", t.notes);
+        assert_eq!(t.notes, [quarb_jq::KEY_READ_NOTE], "{q}");
     }
 }
 
@@ -376,7 +428,8 @@ fn the_translators_forms_are_written_back() {
         let quarb = quarb_jq::translate(jq).unwrap().query;
         let t = export(&quarb).unwrap();
         assert_eq!(t.query, back, "{jq} -> {quarb}");
-        assert!(t.notes.is_empty() && t.warnings.is_empty(), "{jq}: {t:?}");
+        assert!(t.warnings.is_empty(), "{jq}: {t:?}");
+        assert_eq!(t.notes, [quarb_jq::KEY_READ_NOTE], "{jq}: {t:?}");
     }
 }
 
@@ -426,7 +479,8 @@ fn presence_and_the_null_test_are_exact_or_refused() {
     ] {
         let t = export(q).unwrap();
         assert_eq!(t.query, filter, "{q}");
-        assert!(t.notes.is_empty() && t.warnings.is_empty(), "{q}: {t:?}");
+        assert!(t.warnings.is_empty(), "{q}: {t:?}");
+        assert_eq!(t.notes, [quarb_jq::KEY_READ_NOTE], "{q}: {t:?}");
     }
     // no short exact filter: refused by the code, `--lenient` named
     let code = |q: &str| {
@@ -606,7 +660,11 @@ fn a_comparison_over_every_member_is_any() {
     ] {
         let t = export(q).unwrap();
         assert_eq!(t.query, filter, "{q}");
-        assert_eq!(!t.notes.is_empty(), told, "{q}: {t:?}");
+        assert_eq!(
+            t.notes.iter().any(|n| n == quarb_jq::KINDS_NOTE),
+            told,
+            "{q}: {t:?}"
+        );
         assert!(t.warnings.is_empty(), "{q}: {t:?}");
     }
     // what is still refused of the null test: an ordinal or a
@@ -711,7 +769,11 @@ fn a_negated_ordering_is_its_ordering_negated() {
     ] {
         let t = export(q).unwrap();
         assert_eq!(t.query, filter, "{q}");
-        assert_eq!(t.notes, [quarb_jq::KINDS_NOTE], "{q}");
+        assert_eq!(
+            t.notes,
+            [quarb_jq::KINDS_NOTE, quarb_jq::KEY_READ_NOTE],
+            "{q}"
+        );
         assert!(t.warnings.is_empty(), "{q}: {t:?}");
     }
     if Command::new("jq").arg("--version").output().is_err() {
@@ -760,5 +822,106 @@ fn a_negated_ordering_is_its_ordering_negated() {
         };
         assert_eq!(quarb_lines, jq_lines, "{quarb} as {filter}");
         assert_eq!(quarb_lines.join(" "), titles, "{quarb}");
+    }
+}
+
+/// A read of a key is told (spec: Bridges, the first tolerated
+/// difference, in the export direction): the filter is jq's own
+/// read, which answers null for a key that is missing and the
+/// container for a key that holds one, where the query answers
+/// nothing and null. It was written with nothing said: over a shelf
+/// with one book that lacks the key, `[.books[].pages] | length`
+/// answers 5 where `/books/*/pages:: @| count` answers 4. Once a
+/// query, and none where no key is read. (The review of 2026-12-17,
+/// bridges-sql W-2.)
+#[test]
+fn a_read_of_a_key_is_told() {
+    for q in [
+        "/books/*/pages:: @| count",
+        "/books/*/pages:: @| last",
+        "/books/*/read::",
+        "/books/*/tags/*[1]::",
+        "/books/*/title",
+    ] {
+        let t = export(q).unwrap();
+        assert_eq!(t.notes, [quarb_jq::KEY_READ_NOTE], "{q}");
+        assert!(t.warnings.is_empty(), "{q}: {t:?}");
+    }
+    // no key, no note: a list's items alone
+    for q in ["/*", "/*/*::", "/* @| count"] {
+        let t = export(q).unwrap();
+        assert!(t.notes.is_empty(), "{q}: {:?}", t.notes);
+    }
+}
+
+/// The translators take their text alike (the review of 2026-12-17,
+/// bridges-sql W-6): the operand, or standard input where none is
+/// given, and a second operand is refused with the usage line.
+/// `jq2quarb` and `xpath2quarb` read no standard input and answered
+/// the usage line for it; `sql2quarb` passed over a second operand
+/// in silence.
+#[test]
+fn the_programs_take_an_operand_or_standard_input() {
+    use std::io::Write;
+    let piped = |exe: &str, text: &str| -> (Option<i32>, String) {
+        let mut child = std::process::Command::new(exe)
+            .env("QUARB_LOCALE", "C")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let two = |exe: &str, a: &str, b: &str| -> (Option<i32>, String, String) {
+        let out = std::process::Command::new(exe)
+            .args([a, b])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    for (exe, text, written, usage, second) in [
+        (
+            env!("CARGO_BIN_EXE_jq2quarb"),
+            ".a",
+            "/a::\n",
+            "usage: jq2quarb [--nodes] [--lenient] [FILTER]",
+            ".b",
+        ),
+        (
+            env!("CARGO_BIN_EXE_quarb2jq"),
+            "/a::",
+            ".a\n",
+            "usage: quarb2jq [--lenient] [QUERY]",
+            "/b::",
+        ),
+    ] {
+        // the operand, and the same text on standard input with the
+        // line break a shell closes it with
+        let (ok, out, _) = program(exe, &[text]);
+        assert!(ok, "{exe}");
+        assert_eq!(out, written, "{exe}");
+        assert_eq!(
+            piped(exe, &format!("{text}\n")),
+            (Some(0), written.to_string()),
+            "{exe}"
+        );
+        // a second operand
+        let (code, out, err) = two(exe, text, second);
+        assert_eq!(code, Some(2), "{exe}");
+        assert_eq!(out, "", "{exe}");
+        assert_eq!(err, format!("{usage}\n"), "{exe}");
     }
 }

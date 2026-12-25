@@ -164,7 +164,7 @@ fn a_navigating_quarq_is_the_inline_fragment() {
         "Iliad"
     );
     assert_eq!(
-        one("= q(//rows/*[::pages > 500] | ::name) | .p | &$.p"),
+        one("^ | q(//rows/*[::pages > 500] | ::name) | .p | &$.p"),
         "Iliad"
     );
 }

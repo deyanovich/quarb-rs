@@ -24,6 +24,10 @@ const STYLES: &str = r#"<?xml version="1.0"?>
   <w:style w:type="paragraph" w:styleId="FancyQuote">
     <w:basedOn w:val="Quote"/>
   </w:style>
+  <w:style w:type="paragraph" w:styleId="Caption"/>
+  <w:style w:type="paragraph" w:styleId="PlateCaption">
+    <w:basedOn w:val="Caption"/>
+  </w:style>
 </w:styles>"#;
 
 const NUMBERING: &str = r#"<?xml version="1.0"?>
@@ -875,4 +879,240 @@ fn the_bibliography_field_keeps_the_text_around_it() {
         <w:r><w:t>above.</w:t></w:r></w:p>";
     let m = parse(&docx(one)).unwrap();
     assert_eq!(values(&m, "//paragraph::"), ["See above."]);
+}
+
+/// One cell of a Word table.
+fn tc(props: &str, text: &str) -> String {
+    format!("<w:tc><w:tcPr>{props}</w:tcPr><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>")
+}
+
+/// A cell that spans is repeated across its span (Readings, Tables
+/// Denormalize into Lists; the specification's The Table: "spans
+/// repeated across their cells"). Word writes a column span on its
+/// cell (`w:gridSpan`) and a row span as a cell in each row it
+/// covers, the first marked `restart`: the ones below are no cells
+/// of their rows. The spans were not read: the cell under a row
+/// span was an empty cell, null in the table, and the cells after a
+/// column span stood a column to the left.
+#[test]
+fn a_spanning_cell_is_repeated_across_its_span() {
+    let header = "<w:tr><w:trPr><w:tblHeader/></w:trPr>".to_string()
+        + &tc("", "Title")
+        + &tc("", "Year")
+        + &tc("", "Genre")
+        + "</w:tr>";
+    let body = format!(
+        "<w:tbl>{header}<w:tr>{}{}{}</w:tr><w:tr>{}{}{}</w:tr><w:tr>{}{}</w:tr><w:tr>{}{}{}</w:tr></w:tbl>",
+        tc("", "Hamlet"),
+        tc("", "1600"),
+        tc("<w:vMerge w:val=\"restart\"/>", "tragedy"),
+        tc("", "Macbeth"),
+        tc("", "1606"),
+        tc("<w:vMerge/>", ""),
+        tc("", "Twelfth Night"),
+        tc("<w:gridSpan w:val=\"2\"/>", "not dated"),
+        tc("", "The Tempest"),
+        tc("", "1611"),
+        tc("", "romance"),
+    );
+    let m = parse(&docx(&body)).unwrap();
+    let cell = |row: u32, column: &str| {
+        values(&m, &format!("//*<tabula> | # | cell({row}; \"{column}\")"))
+    };
+    assert_eq!(cell(1, "Genre"), ["tragedy"]);
+    assert_eq!(cell(2, "Genre"), ["tragedy"]);
+    assert_eq!(cell(3, "Year"), ["not dated"]);
+    assert_eq!(cell(3, "Genre"), ["not dated"]);
+    // the row span ends where a cell of its own stands again
+    assert_eq!(cell(4, "Genre"), ["romance"]);
+    // The rows hold the cells that are written: none under the row
+    // span, one for the column span, named by its first column.
+    assert_eq!(
+        values(&m, "//*<row> | (//*<cell> @| count)"),
+        ["3", "2", "2", "3"]
+    );
+    assert_eq!(
+        values(&m, "//*<row>[2]//*<cell> | ::"),
+        ["Title: Macbeth", "Year: 1606"]
+    );
+    assert_eq!(
+        values(&m, "//*<row>[3]//*<cell> | ::lemma"),
+        ["Title", "Year"]
+    );
+}
+
+/// A header cell that spans columns names each of them, so a cell
+/// below stands under its own column's name. And a merge that has
+/// no cell above to go on with is a cell of its row.
+#[test]
+fn a_spanning_header_names_each_of_its_columns() {
+    let body = format!(
+        "<w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr>{}{}</w:tr><w:tr>{}{}{}</w:tr></w:tbl>",
+        tc("<w:gridSpan w:val=\"2\"/>", "Play"),
+        tc("", "Year"),
+        tc("", "Hamlet"),
+        tc("<w:vMerge/>", "tragedy"),
+        tc("", "1600"),
+    );
+    let m = parse(&docx(&body)).unwrap();
+    assert_eq!(values(&m, "//*<cell> @| count"), ["3"]);
+    assert_eq!(
+        values(&m, r#"//*<cell>[::lemma = "Year"]::"#),
+        ["Year: 1600"]
+    );
+}
+
+/// Where a caption paragraph goes (ruled 2026-12-21, lang's L54 and
+/// L87): it is the lemma of the table directly before it where that
+/// table has no caption paragraph yet, and of the table directly
+/// after it otherwise. One that no table takes stays a paragraph, so
+/// no words are lost. The caption a table's own properties declare is
+/// its lemma until a paragraph is. The text reading gave every
+/// caption as a paragraph and passed over the property, so a table
+/// captioned in Word had no lemma, and one file answered two ways on
+/// two routes.
+#[test]
+fn a_caption_paragraph_is_the_lemma_of_its_table() {
+    let table = |property: &str, cell: &str| {
+        let declared = match property {
+            "" => String::new(),
+            said => format!("<w:tblPr><w:tblCaption w:val=\"{said}\"/></w:tblPr>"),
+        };
+        format!(
+            "<w:tbl>{declared}<w:tr><w:trPr><w:tblHeader/></w:trPr>\
+             <w:tc><w:p><w:r><w:t>Title</w:t></w:r></w:p></w:tc></w:tr>\
+             <w:tr><w:tc><w:p><w:r><w:t>{cell}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        )
+    };
+    let named = "<w:p><w:pPr><w:pStyle w:val=\"Caption\"/></w:pPr>\
+                 <w:bookmarkStart w:id=\"7\" w:name=\"tab_poems\"/>\
+                 <w:r><w:t>Table 2: Poems</w:t></w:r><w:bookmarkEnd w:id=\"7\"/></w:p>";
+    let body = [
+        p("Before."),
+        // above its table, as pandoc writes it: the paragraph and
+        // the property
+        p_styled("TableCaption", "Plays and their acts"),
+        table("Plays and their acts, declared", "Hamlet"),
+        // after a table that has its caption: the next table's, as
+        // Word's Insert Caption writes it, with a bookmark
+        named.to_string(),
+        table("", "Venus and Adonis"),
+        // a style based on a caption style
+        p_styled("PlateCaption", "Plates"),
+        table("", "The Droeshout portrait"),
+        // the property alone, and a caption that no table takes
+        table("Declared alone", "Macbeth"),
+        p("After the fourth."),
+        p_styled("Caption", "A caption no table takes"),
+        p("Between."),
+        // below its table
+        table("", "Faust"),
+        p_styled("Caption", "Below its table"),
+        // between two tables: the one above has none, and takes it
+        table("", "King Lear"),
+        p_styled("Caption", "Between two tables"),
+        table("", "Othello"),
+        // a caption paragraph below a table that declares one
+        table("Declared, then captioned", "Timon of Athens"),
+        p_styled("Caption", "The paragraph below"),
+    ]
+    .concat();
+    let m = parse(&docx(&body)).unwrap();
+    assert_eq!(
+        values(&m, r#"//*<tabula> | ::lemma ?? "none""#),
+        [
+            "Plays and their acts",
+            "Table 2: Poems",
+            "Plates",
+            "Declared alone",
+            "Below its table",
+            "Between two tables",
+            "none",
+            "The paragraph below"
+        ]
+    );
+    // a caption that names a table is no paragraph of the text
+    assert_eq!(
+        values(&m, "//paragraph::"),
+        [
+            "Before.",
+            "After the fourth.",
+            "A caption no table takes",
+            "Between."
+        ]
+    );
+    // and a bookmark on it names the table
+    assert_eq!(
+        values(&m, r#"//*<tabula> | ::onym ?? "none""#),
+        [
+            "none",
+            "tab_poems",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none"
+        ]
+    );
+}
+
+/// What declares the header of a Word table (ruled 2026-12-21, lang's
+/// L57: "(b) agreed"): the rows that carry the mark `w:tblHeader`,
+/// several where several lead the table, and where no row carries it
+/// the first row of a table whose `w:tblLook` has the option Header
+/// Row. The mark alone was read, and it is set only where an author
+/// asked for rows to repeat on every page, so a table written in
+/// Word read without a header.
+#[test]
+fn the_header_row_is_the_mark_or_the_tables_option() {
+    let row = |mark: bool, cells: [&str; 2]| {
+        let mark = if mark {
+            "<w:trPr><w:tblHeader/></w:trPr>"
+        } else {
+            ""
+        };
+        format!(
+            "<w:tr>{mark}<w:tc><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:tc>\
+             <w:tc><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:tc></w:tr>",
+            cells[0], cells[1]
+        )
+    };
+    let table = |look: &str, marks: usize| {
+        let look = match look {
+            "" => String::new(),
+            said => format!("<w:tblPr><w:tblLook {said}/></w:tblPr>"),
+        };
+        format!(
+            "<w:tbl>{look}{}{}{}</w:tbl>",
+            row(marks >= 1, ["Title", "Year"]),
+            row(marks >= 2, ["Play", "Printed"]),
+            row(false, ["Hamlet", "1603"])
+        )
+    };
+    let header = |look: &str, marks: usize| {
+        let m = parse(&docx(&table(look, marks))).unwrap();
+        values(&m, "//*<tabula> | # | header")
+    };
+    // the mark, with the option or without it
+    assert_eq!(header(r#"w:firstRow="1""#, 1), ["Title, Year"]);
+    assert_eq!(header("", 1), ["Title, Year"]);
+    // two rows that carry the mark: the last names the columns
+    assert_eq!(header("", 2), ["Play, Printed"]);
+    // the option alone, as Word writes it and in its older form
+    assert_eq!(header(r#"w:firstRow="1""#, 0), ["Title, Year"]);
+    assert_eq!(header(r#"w:val="04A0""#, 0), ["Title, Year"]);
+    // neither, and the option said off: no header
+    let none = header("", 0);
+    assert_ne!(none, ["Title, Year"]);
+    assert_eq!(header(r#"w:firstRow="0""#, 0), none);
+    assert_eq!(header(r#"w:val="0480""#, 0), none);
+    // (and its first row is a row of data)
+    let rows = |look: &str, marks: usize| {
+        let m = parse(&docx(&table(look, marks))).unwrap();
+        values(&m, "//*<tabula>/* @| count")
+    };
+    assert_eq!(rows("", 0), ["3"]);
+    assert_eq!(rows(r#"w:firstRow="1""#, 0), ["2"]);
+    assert_eq!(rows("", 2), ["1"]);
 }

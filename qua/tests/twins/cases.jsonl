@@ -1,8 +1,6 @@
-{"page": "reference/adapter-metadata.tex", "fixtures": "reference_fixtures", "argv": ["/teams/1:::type", "org.json"], "mounts": {"1": "org.json"}, "formats": ["yaml", "toml"]}
 {"page": "reference/adapter-metadata.tex", "fixtures": "reference_fixtures", "argv": ["/teams/1:::length", "org.json"], "mounts": {"1": "org.json"}, "formats": ["yaml", "toml", "cbor"]}
 {"page": "reference/adapter-metadata.tex", "fixtures": "reference_fixtures", "argv": ["/teams/1/members/1/name:::type", "org.json"], "mounts": {"1": "org.json"}, "formats": ["yaml", "toml", "cbor"]}
 {"page": "reference/adapter-metadata.tex", "fixtures": "reference_fixtures", "argv": ["/teams/1/members/1:meta", "org.json"], "mounts": {"1": "org.json"}, "formats": ["yaml", "toml", "cbor"]}
-{"page": "reference/adapter-metadata.tex", "fixtures": "reference_fixtures", "argv": ["/teams/*/members/*[:::type = \"object\"] @| count", "org.json"], "mounts": {"1": "org.json"}, "formats": ["yaml", "toml"]}
 {"page": "reference/aggregation-pipe.tex", "fixtures": "reference_fixtures", "argv": ["/teams/*/members/*::name @| count", "org.json"], "mounts": {"1": "org.json"}, "formats": ["yaml", "toml", "cbor"]}
 {"page": "reference/aggregation-pipe.tex", "fixtures": "reference_fixtures", "argv": ["/teams/*/members/*::level @| unique", "org.json"], "mounts": {"1": "org.json"}, "formats": ["yaml", "toml", "cbor"]}
 {"page": "reference/aggregation-pipe.tex", "fixtures": "reference_fixtures", "argv": ["/teams/*/members/*::name *__ count", "org.json"], "mounts": {"1": "org.json"}, "formats": ["yaml", "toml", "cbor"]}

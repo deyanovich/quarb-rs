@@ -37,7 +37,7 @@ use quarb_trace as qt;
 
 use super::*;
 use crate::error::{QuarbError, Result};
-use crate::graph::adapter::{AstAdapter, NodeId};
+use crate::graph::adapter::{ArborAdapter, NodeId};
 use crate::syntax::ast::{
     Anchor, Axis, Command, Group, Matcher, PathElem, Predicate, Projection, Query, Step,
 };
@@ -93,7 +93,7 @@ struct PStep {
     expr: String,
 }
 
-fn parse<A: AstAdapter>(text: &str, adapter: &A) -> Result<Query> {
+fn parse<A: ArborAdapter>(text: &str, adapter: &A) -> Result<Query> {
     let tokens = lexer::lex(text)?;
     parser::parse_with_data(
         &tokens,
@@ -316,7 +316,7 @@ struct Agg {
     members: Vec<String>,
 }
 
-struct Tracer<'a, A: AstAdapter> {
+struct Tracer<'a, A: ArborAdapter> {
     adapter: &'a A,
     threads: Vec<ThreadRec>,
     snaps: Vec<Snap>,
@@ -324,7 +324,7 @@ struct Tracer<'a, A: AstAdapter> {
     groups: Vec<Agg>,
 }
 
-impl<'a, A: AstAdapter> Tracer<'a, A> {
+impl<'a, A: ArborAdapter> Tracer<'a, A> {
     fn new_thread(&mut self, id: &str, parent: Option<&str>, born: i64) {
         self.threads.push(ThreadRec {
             id: id.to_string(),
@@ -860,7 +860,7 @@ fn scalar(v: &Value) -> qt::Scalar {
 /// The node's kind. The adapter trait has no kind surface yet, so
 /// this reads the adapter family off its name; the contract leaves
 /// `kind` adapter-defined.
-fn node_kind<A: AstAdapter>(adapter: &A, family: &str, node: NodeId, depth: usize) -> String {
+fn node_kind<A: ArborAdapter>(adapter: &A, family: &str, node: NodeId, depth: usize) -> String {
     let kids = adapter.children(node);
     match family {
         "html" | "xml" => {
@@ -880,14 +880,17 @@ fn node_kind<A: AstAdapter>(adapter: &A, family: &str, node: NodeId, depth: usiz
         "json" | "yaml" | "toml" | "kaiv" => {
             if kids.is_empty() {
                 "value".into()
-            } else if !crate::graph::serialize::says_record(adapter, node)
-                && kids.iter().enumerate().all(|(i, &c)| {
-                    // a list's items are named by their ordinal: from
-                    // one, and from zero in a kaiv file, whose namepaths
-                    // write the names themselves
-                    let from = usize::from(family != "kaiv");
-                    adapter.name(c).as_deref() == Some((i + from).to_string().as_str())
-                })
+            } else if adapter.traits(node).iter().any(|t| t == "list")
+                // A list is the node that carries `list`, as the
+                // writers have it (the user's ruling of 2026-12-22,
+                // L95): nothing is inferred from the names, so an
+                // object keyed "1", "2" is an object. A kaiv file's
+                // list is still told by its items' names, which its
+                // namepaths write themselves, from zero.
+                || (family == "kaiv"
+                    && kids.iter().enumerate().all(|(i, &c)| {
+                        adapter.name(c).as_deref() == Some(i.to_string().as_str())
+                    }))
             {
                 "array".into()
             } else {
@@ -901,7 +904,11 @@ fn node_kind<A: AstAdapter>(adapter: &A, family: &str, node: NodeId, depth: usiz
 /// Adapter-open properties for the arbor snapshot: an html element's
 /// tag and attributes (its text when it has no element children); a
 /// record-shaped node's leaf fields; a leaf's own value.
-fn node_props<A: AstAdapter>(adapter: &A, family: &str, node: NodeId) -> Vec<(String, qt::Scalar)> {
+fn node_props<A: ArborAdapter>(
+    adapter: &A,
+    family: &str,
+    node: NodeId,
+) -> Vec<(String, qt::Scalar)> {
     let mut props = Vec::new();
     let kids = adapter.children(node);
     // A property named like a declared field cannot ride the record.
@@ -946,7 +953,7 @@ fn node_props<A: AstAdapter>(adapter: &A, family: &str, node: NodeId) -> Vec<(St
     props
 }
 
-fn subtree_count<A: AstAdapter>(adapter: &A, node: NodeId) -> i64 {
+fn subtree_count<A: ArborAdapter>(adapter: &A, node: NodeId) -> i64 {
     1 + adapter
         .children(node)
         .into_iter()
@@ -956,7 +963,7 @@ fn subtree_count<A: AstAdapter>(adapter: &A, node: NodeId) -> i64 {
 
 /// `size`: Unicode characters of a text-level node's text; absent
 /// where the adapter defines no size.
-fn size_of<A: AstAdapter>(adapter: &A, node: NodeId) -> Option<i64> {
+fn size_of<A: ArborAdapter>(adapter: &A, node: NodeId) -> Option<i64> {
     match adapter.default_value(node) {
         Some(Value::Str(s)) => Some(s.chars().count() as i64),
         _ => None,
@@ -969,7 +976,7 @@ fn size_of<A: AstAdapter>(adapter: &A, node: NodeId) -> Option<i64> {
 /// Trace `committed` (plus `staged`, an uncommitted suffix such as
 /// `| [pred]`) over `adapter`; `locator` renders a node's canonical
 /// path (the session's `render`).
-pub fn trace<A: AstAdapter>(
+pub fn trace<A: ArborAdapter>(
     committed: &str,
     staged: Option<&str>,
     adapter: &A,

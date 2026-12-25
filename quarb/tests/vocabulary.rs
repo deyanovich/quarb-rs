@@ -10,7 +10,7 @@
 //! accidental compatibility break.
 
 use quarb::reflect::QueryArbor;
-use quarb::{AstAdapter, Value};
+use quarb::{ArborAdapter, Value};
 use std::collections::BTreeSet;
 
 /// Every construct the reflector can emit, at least once.
@@ -236,7 +236,10 @@ const CORPUS: &[&str] = &[
     // `-:c`: the kind `minus-item`.
     "/row | .g(::a) @|{.g} count",
     "/row | .g(::a) @|{.g} %($.g; n = count)",
-    "/row | .g(::a) @|{.g} (count) @|{.g} $.g",
+    // (an expression under a fold: a command alone in the parenthesis
+    // is the command since 0.80, `agg`, so the witness of `agg-expr`
+    // there begins with its operand)
+    "/row | .g(::a) @|{.g} ($_ | count) @|{.g} $.g",
     "/row @| # |{:a; :b} count | #(:*; -:count; p = :count@{:a}[-1]; w = (:count@[..0] | sum))",
     "/row @| # |{:a} %(n = count) | $_[:n > :n@[-1]] | map(:n - :n@{:a}[-1]; --to=:d)",
     "/row @| # |{:a} $_[:b > 1] |{:a} #(:b; :c)",

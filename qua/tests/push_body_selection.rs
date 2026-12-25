@@ -184,6 +184,84 @@ fn a_body_that_ends_on_selected_nodes_is_refused() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A draw keeps nodes as the other thread commands do (the user's
+/// ruling of 2026-12-19, AS172: "(a) as recommended"): a body that
+/// ends in `@| sample` or `@| shuffle` is refused with the same text,
+/// with a count, with none, and under a fold. Such a body filed one
+/// null for each node the draw kept, with no word. A draw over values
+/// files them as before.
+#[test]
+fn a_body_that_ends_in_a_draw_is_refused() {
+    let d = fixture("a-body-that-ends-in-a-draw-is-refused");
+    held(
+        &d,
+        &[
+            "/books/row[1] | .x(^/books/row @| sample(2)) | $.x",
+            "books=books.csv",
+        ],
+        "",
+        "error SYNTAX (query): parse error: a push body ends in a value, and this one ends on the nodes that '@| sample(2)' keeps: read a value on them after it ('@| sample(2) | ::name'), or keep the nodes themselves ('@| sample(2) | $$_') (at character 46)",
+        false,
+    );
+    held(
+        &d,
+        &[
+            "/books/row[1] | .x(^/books/row @| sample) | $.x",
+            "books=books.csv",
+        ],
+        "",
+        "error SYNTAX (query): parse error: a push body ends in a value, and this one ends on the nodes that '@| sample' keeps: read a value on them after it ('@| sample | ::name'), or keep the nodes themselves ('@| sample | $$_') (at character 43)",
+        false,
+    );
+    held(
+        &d,
+        &[
+            "/books/row[1] | .x(^/books/row @| shuffle) | $.x",
+            "books=books.csv",
+        ],
+        "",
+        "error SYNTAX (query): parse error: a push body ends in a value, and this one ends on the nodes that '@| shuffle' keeps: read a value on them after it ('@| shuffle | ::name'), or keep the nodes themselves ('@| shuffle | $$_') (at character 44)",
+        false,
+    );
+    held(
+        &d,
+        &[
+            "/books/row[1] | .x(^/books/row | .a(::author) @|{.a} sample) | $.x",
+            "books=books.csv",
+        ],
+        "",
+        "error SYNTAX (query): parse error: a push body ends in a value, and this one ends on the nodes that '@|{.a} sample' keeps: read a value on them after it ('@|{.a} sample | ::name'), or keep the nodes themselves ('@|{.a} sample | $$_') (at character 62)",
+        false,
+    );
+    // over values the draw files what it drew, and a value read on
+    // the nodes it kept is a value
+    held(
+        &d,
+        &[
+            "/books/row[1] | .x(^/books/row::shelf @| sample(4) @| sort @| unique) | $.x",
+            "books=books.csv",
+        ],
+        WANT_DRAWN,
+        "",
+        true,
+    );
+    held(
+        &d,
+        &[
+            "/books/row[1] | .x(^/books/row @| sample(2) | ::title) | $.x | count",
+            "books=books.csv",
+        ],
+        "2",
+        "",
+        true,
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What `$.x` prints for the shelves drawn whole, sorted and told
+/// apart: taken from the tool.
+const WANT_DRAWN: &str = r#"@("C1"; "C2")"#;
+
 /// The two ways out the refusal names: a projection after the command
 /// files a value, and the node's reference the node itself, which a
 /// property is then read through.

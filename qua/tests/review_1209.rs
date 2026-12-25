@@ -138,7 +138,7 @@ fn a_body_that_begins_with_a_range_is_read_as_before() {
     assert_eq!(
         answer(r#"= %(a = 1..5 | count)"#),
         r#"%(a = @(1; 1; 1; 1; 1))
-warning NOT_A_LIST (pipeline): 'count' takes a list: after the plain pipe it met 5 lone values (the first: 1) and read each as a list of one; the threads together are read after the aggregation pipe, '@| count', and a list is handed to it as the topic, '::tags | count'. Spell it another way: qua man NOT_A_LIST"#
+warning NOT_A_LIST (pipeline): 'count' takes a list: after the plain pipe it was handed a lone value 5 times (the first: 1) and read each as a list of one; the threads together are read after the aggregation pipe, '@| count', and a list is handed to it as the topic, '::tags | count'. Spell it another way: qua man NOT_A_LIST"#
     );
 }
 
@@ -168,15 +168,15 @@ fn a_slicing_range_stays_a_commands_operand() {
 fn a_range_open_on_one_side_is_no_fields_value() {
     assert_eq!(
         refusal(r#"= %(a = ..5)"#),
-        r#"error SYNTAX (query): parse error: a range open on one side stands in brackets, where it names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds"#
+        r#"error SYNTAX (query): parse error: a range open on one side stands in brackets, where it names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds (at character 9)"#
     );
     assert_eq!(
         refusal(r#"= %(a = 2..)"#),
-        r#"error SYNTAX (query): parse error: a range open on one side stands in brackets, where it names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds"#
+        r#"error SYNTAX (query): parse error: a range open on one side stands in brackets, where it names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds (at character 9)"#
     );
     assert_eq!(
         refusal(r#"= %(a = 1; b = ..5)"#),
-        r#"error SYNTAX (query): parse error: a range open on one side stands in brackets, where it names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds"#
+        r#"error SYNTAX (query): parse error: a range open on one side stands in brackets, where it names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds (at character 16)"#
     );
 }
 
@@ -185,20 +185,20 @@ fn a_range_open_on_one_side_is_no_fields_value() {
 fn a_comparison_as_a_lists_item_names_its_parentheses() {
     assert_eq!(
         refusal(r#"= @(1 < 2; 3 > 4)"#),
-        r#"error SYNTAX (query): parse error: a comparison as a list's item stands in its own parentheses: @((a < b); c)"#
+        r#"error SYNTAX (query): parse error: a comparison as a list's item stands in its own parentheses: @((a < b); c) (at character 7)"#
     );
     assert_eq!(
         refusal(r#"= @(1; 2 < 3)"#),
-        r#"error SYNTAX (query): parse error: a comparison as a list's item stands in its own parentheses: @((a < b); c)"#
+        r#"error SYNTAX (query): parse error: a comparison as a list's item stands in its own parentheses: @((a < b); c) (at character 10)"#
     );
     assert_eq!(
         refusal(r#"= 3 | @($_ < 2; 1)"#),
-        r#"error SYNTAX (query): parse error: a comparison as a list's item stands in its own parentheses: @((a < b); c)"#
+        r#"error SYNTAX (query): parse error: a comparison as a list's item stands in its own parentheses: @((a < b); c) (at character 12)"#
     );
     assert_eq!(answer(r#"= @((1 < 2); (3 > 4))"#), r#"@(true; false)"#);
     assert_eq!(
         refusal(r#"= @(1 2)"#),
-        r#"error SYNTAX (query): parse error: a list literal separates its items with ';': @(a; b)"#
+        r#"error SYNTAX (query): parse error: a list literal separates its items with ';': @(a; b) (at character 7)"#
     );
 }
 
@@ -207,11 +207,11 @@ fn a_comparison_as_a_lists_item_names_its_parentheses() {
 fn a_slash_before_the_end_of_an_operand() {
     assert_eq!(
         refusal(r#"= "a,b" | split(/b/)"#),
-        r#"error SYNTAX (query): parse error: a path does not end in a slash, and a regular expression is written with its own parentheses, '(/b/)', where a pattern is taken"#
+        r#"error SYNTAX (query): parse error: a path does not end in a slash, and a regular expression is written with its own parentheses, '(/b/)', where a pattern is taken (at character 20)"#
     );
     assert_eq!(
         refusal(r#"= "a,b" | replace(/b/; "c")"#),
-        r#"error SYNTAX (query): parse error: a path does not end in a slash, and a regular expression is written with its own parentheses, '(/b/)', where a pattern is taken"#
+        r#"error SYNTAX (query): parse error: a path does not end in a slash, and a regular expression is written with its own parentheses, '(/b/)', where a pattern is taken (at character 24)"#
     );
     assert_eq!(
         answer(r#"= "a,b" | split(",")"#),
@@ -225,19 +225,19 @@ b"#
 fn an_open_range_is_no_value_in_a_list_or_at_a_head() {
     assert_eq!(
         refusal(r#"= @(..5)"#),
-        r#"error SYNTAX (query): parse error: a range open on one side stands in brackets, where it names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds"#
+        r#"error SYNTAX (query): parse error: a range open on one side stands in brackets, where it names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds (at character 5)"#
     );
     assert_eq!(
         refusal(r#"= @(1; ..5)"#),
-        r#"error SYNTAX (query): parse error: a range open on one side stands in brackets, where it names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds"#
+        r#"error SYNTAX (query): parse error: a range open on one side stands in brackets, where it names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds (at character 8)"#
     );
     assert_eq!(
         refusal(r#"= ..5"#),
-        r#"error SYNTAX (query): parse error: a range open on one side stands in brackets, where it names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds"#
+        r#"error SYNTAX (query): parse error: a range open on one side stands in brackets, where it names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds (at character 3)"#
     );
     assert_eq!(
         refusal(r#"= 1 | ..5"#),
-        r#"error SYNTAX (query): parse error: a range open on one side stands in brackets, where it names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds"#
+        r#"error SYNTAX (query): parse error: a range open on one side stands in brackets, where it names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds (at character 7)"#
     );
     assert_eq!(answer(r#"= "abcdef" | substr(..3)"#), r#"abc"#);
     assert_eq!(answer(r#"= @(1; 2; 3; 4) | $_[..2]"#), r#"@(1; 2)"#);
@@ -421,7 +421,7 @@ fn a_null_topic_is_no_lone_value() {
         r#"#(@(t; n);
   %("a"; 1);
   %("b"; null))
-warning NOT_A_LIST (pipeline): 'count' takes a list: after the plain pipe it met one lone value (1851) and read each as a list of one; the threads together are read after the aggregation pipe, '@| count', and a list is handed to it as the topic, '::tags | count'. Spell it another way: qua man NOT_A_LIST"#
+warning NOT_A_LIST (pipeline): 'count' takes a list: after the plain pipe it was handed a lone value (1851) and read it as a list of one; the threads together are read after the aggregation pipe, '@| count', and a list is handed to it as the topic, '::tags | count'. Spell it another way: qua man NOT_A_LIST"#
     );
     assert_eq!(
         answer_on(
@@ -475,7 +475,7 @@ fn a_lone_value_and_the_aggregation_pipe_are_as_they_were() {
     assert_eq!(
         answer(r#"= 5 | count"#),
         r#"1
-warning NOT_A_LIST (pipeline): 'count' takes a list: after the plain pipe it met one lone value (5) and read each as a list of one; the threads together are read after the aggregation pipe, '@| count', and a list is handed to it as the topic, '::tags | count'. Spell it another way: qua man NOT_A_LIST"#
+warning NOT_A_LIST (pipeline): 'count' takes a list: after the plain pipe it was handed a lone value (5) and read it as a list of one; the threads together are read after the aggregation pipe, '@| count', and a list is handed to it as the topic, '::tags | count'. Spell it another way: qua man NOT_A_LIST"#
     );
     assert_eq!(answer(r#"= null @| count"#), r#"1"#);
     assert_eq!(answer(r#"= @(null) | count"#), r#"1"#);
@@ -488,35 +488,35 @@ warning NOT_A_LIST (pipeline): 'count' takes a list: after the plain pipe it met
 fn a_regex_literal_is_a_pattern_and_no_value() {
     assert_eq!(
         refusal(r#"= (/x/i)"#),
-        r#"error SYNTAX (query): parse error: '(/x/i)': a regex literal is a pattern and no value: it stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures; a test is named as a quarq, '.t(q(== (/x/i)))' applied as '[&$.t]', and a pattern kept as data is a text, compared with '==' where it is read back"#
+        r#"error SYNTAX (query): parse error: '(/x/i)': a regex literal is a pattern and no value: it stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures; a test is named as a quarq, '.t(q(== (/x/i)))' applied as '[&$.t]', and a pattern kept as data is a text, compared with '==' where it is read back (at character 3)"#
     );
     assert_eq!(
         refusal(r#"= %(p = (/x/i))"#),
-        r#"error SYNTAX (query): parse error: '(/x/i)': a regex literal is a pattern and no value: it stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures; a test is named as a quarq, '.t(q(== (/x/i)))' applied as '[&$.t]', and a pattern kept as data is a text, compared with '==' where it is read back"#
+        r#"error SYNTAX (query): parse error: '(/x/i)': a regex literal is a pattern and no value: it stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures; a test is named as a quarq, '.t(q(== (/x/i)))' applied as '[&$.t]', and a pattern kept as data is a text, compared with '==' where it is read back (at character 9)"#
     );
     assert_eq!(
         refusal(r#"= @((/a/); (/b/m))"#),
-        r#"error SYNTAX (query): parse error: '(/a/)': a regex literal is a pattern and no value: it stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures; a test is named as a quarq, '.t(q(== (/a/)))' applied as '[&$.t]', and a pattern kept as data is a text, compared with '==' where it is read back"#
+        r#"error SYNTAX (query): parse error: '(/a/)': a regex literal is a pattern and no value: it stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures; a test is named as a quarq, '.t(q(== (/a/)))' applied as '[&$.t]', and a pattern kept as data is a text, compared with '==' where it is read back (at character 5)"#
     );
     assert_eq!(
         refusal(r#"= "see ${(/x/i)}""#),
-        r#"error SYNTAX (query): parse error: in '${(/x/i)}': parse error: '(/x/i)': a regex literal is a pattern and no value: it stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures; a test is named as a quarq, '.t(q(== (/x/i)))' applied as '[&$.t]', and a pattern kept as data is a text, compared with '==' where it is read back"#
+        r#"error SYNTAX (query): parse error: in '${(/x/i)}': parse error: '(/x/i)': a regex literal is a pattern and no value: it stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures; a test is named as a quarq, '.t(q(== (/x/i)))' applied as '[&$.t]', and a pattern kept as data is a text, compared with '==' where it is read back (at character 3)"#
     );
     assert_eq!(
         refusal(r#"= (/x/) ++ "y""#),
-        r#"error SYNTAX (query): parse error: '(/x/)': a regex literal is a pattern and no value: it stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures; a test is named as a quarq, '.t(q(== (/x/)))' applied as '[&$.t]', and a pattern kept as data is a text, compared with '==' where it is read back"#
+        r#"error SYNTAX (query): parse error: '(/x/)': a regex literal is a pattern and no value: it stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures; a test is named as a quarq, '.t(q(== (/x/)))' applied as '[&$.t]', and a pattern kept as data is a text, compared with '==' where it is read back (at character 3)"#
     );
     assert_eq!(
         refusal(r#"= "aXb" | .p((/x/i)) | $.p"#),
-        r#"error SYNTAX (query): parse error: '(/x/i)': a regex literal is a pattern and no value: it stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures; a test is named as a quarq, '.t(q(== (/x/i)))' applied as '[&$.t]', and a pattern kept as data is a text, compared with '==' where it is read back"#
+        r#"error SYNTAX (query): parse error: '(/x/i)': a regex literal is a pattern and no value: it stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures; a test is named as a quarq, '.t(q(== (/x/i)))' applied as '[&$.t]', and a pattern kept as data is a text, compared with '==' where it is read back (at character 14)"#
     );
     assert_eq!(
         refusal(r#"= @("Abc"; "bcd") | [(/^a/i)]"#),
-        r#"error SYNTAX (query): parse error: '[(/^a/i)]': a regex literal is a pattern and no value: it stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures; the comparison that was meant is '[== (/^a/i)]'"#
+        r#"error SYNTAX (query): parse error: '[(/^a/i)]': a regex literal is a pattern and no value: it stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures; the comparison that was meant is '[== (/^a/i)]' (at character 22)"#
     );
     assert_eq!(
         refusal(r#"= "Abc" | q((/x/i))"#),
-        r#"error SYNTAX (query): parse error: expected a command name after '|'"#
+        r#"error SYNTAX (query): parse error: expected a command name after '|' (at character 19)"#
     );
 }
 
@@ -525,19 +525,19 @@ fn a_regex_literal_is_a_pattern_and_no_value() {
 fn a_regex_literal_is_no_operand_but_of_captures() {
     assert_eq!(
         refusal(r#"= "aXbxc" | split((/x/i))"#),
-        r#"error SYNTAX (query): parse error: 'split((/x/i))': a regex literal is a pattern and no value, and split takes 'sep' there, a value: write the text it is to take, in quotes; the literal stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures"#
+        r#"error SYNTAX (query): parse error: 'split((/x/i))': a regex literal is a pattern and no value, and split takes 'sep' there, a value: write the text it is to take, in quotes; the literal stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures (at character 19)"#
     );
     assert_eq!(
         refusal(r#"= "ab" | pad(6; (/x/))"#),
-        r#"error SYNTAX (query): parse error: 'pad(…; (/x/))': a regex literal is a pattern and no value, and pad takes 'fill' there, a value: write the text it is to take, in quotes; the literal stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures"#
+        r#"error SYNTAX (query): parse error: 'pad(…; (/x/))': a regex literal is a pattern and no value, and pad takes 'fill' there, a value: write the text it is to take, in quotes; the literal stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures (at character 17)"#
     );
     assert_eq!(
         refusal(r#"= "a" | default((/x/))"#),
-        r#"error SYNTAX (query): parse error: 'default((/x/))': a regex literal is a pattern and no value, and default takes 'v' there, a value: write the text it is to take, in quotes; the literal stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures"#
+        r#"error SYNTAX (query): parse error: 'default((/x/))': a regex literal is a pattern and no value, and default takes 'v' there, a value: write the text it is to take, in quotes; the literal stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures (at character 17)"#
     );
     assert_eq!(
         refusal(r#"= "kitten" | levenshtein((/sitting/))"#),
-        r#"error SYNTAX (query): parse error: 'levenshtein((/sitting/))': a regex literal is a pattern and no value, and levenshtein takes 'other' there, a value: write the text it is to take, in quotes; the literal stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures"#
+        r#"error SYNTAX (query): parse error: 'levenshtein((/sitting/))': a regex literal is a pattern and no value, and levenshtein takes 'other' there, a value: write the text it is to take, in quotes; the literal stands after '==' and '!==', as a step's name, as an arm of the switch and as the operand of captures (at character 26)"#
     );
     assert_eq!(
         answer(r#"= "ab12" | captures((/(?<w>[a-z]+)/))"#),

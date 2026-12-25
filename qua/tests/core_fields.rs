@@ -37,9 +37,27 @@ fn refuse(q: &str) -> String {
 fn the_inspection_fields_list_the_three_ladders_as_projections() {
     assert_eq!(rows("/a:props"), ["@(::title; ::year)"]);
     assert_eq!(rows("/a:properties"), ["@(::title; ::year)"]);
-    // a JSON array names its items by ordinal, from one, as `::`
-    // reads them
-    assert_eq!(rows("/b:props"), ["@(::1; ::2)"]);
+    // A list's items are nodes in this reading, where every member
+    // is one, and `::1` reads none of them: the list has no
+    // property (the user's ruling of 2026-12-22, L103: "no nodes in
+    // | %, only properties"). It listed `::1; ::2`, each of which
+    // read null. In the property reading a list that holds a
+    // container is a node whose scalar items are its properties
+    // under their ordinals: they are listed, and the container is
+    // not.
+    assert_eq!(rows("/b:props"), ["@()"]);
+    let property_reading =
+        quarb_json::JsonAdapter::parse_as(r#"{"m":[1,{"x":2}]}"#, quarb_json::Reading::Property)
+            .unwrap();
+    let listed = match quarb::run("/m:props", &property_reading).unwrap() {
+        QueryResult::Values(vs) => vs.iter().map(Value::display_form).collect::<Vec<_>>(),
+        QueryResult::Nodes(_) => Vec::new(),
+    };
+    // (a mixed list's default projection is the list of its scalar
+    // items, and the default projection is the property with the
+    // empty name: listed first, the user's ruling of the same day
+    // on the digests, AT3)
+    assert_eq!(listed, ["@(::''; ::1)"]);
     // the adapter's `:::` keys the node answers
     let meta = rows("/a:meta");
     assert!(meta[0].contains(":::type"), "{meta:?}");
@@ -53,8 +71,12 @@ fn the_inspection_fields_list_the_three_ladders_as_projections() {
     }
     assert_eq!(rows("/b:fields"), fields);
     // the kind: the first trait, the word that says what the node
-    // is in its adapter's model (spec: Traits); never null
-    assert_eq!(rows("/a:kind"), ["object"]);
+    // is in its adapter's model (spec: Traits); never null. A JSON
+    // object carries no trait (the user's ruling of 2026-12-22; it
+    // carried `object`), and the kind of a node with no trait is
+    // the word `node`, which is no trait
+    assert_eq!(rows("/a:kind"), ["node"]);
+    assert_eq!(rows("/a:traits"), ["@()"]);
     assert_eq!(rows("/b:kind"), ["list"]);
     assert_eq!(rows("/a/*:kind"), rows("/a/* | :traits | first"));
     assert_eq!(

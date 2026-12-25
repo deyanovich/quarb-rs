@@ -46,7 +46,7 @@
 //! container's is null.
 
 mod export;
-pub use export::{export, export_lenient};
+pub use export::{KEY_READ_NOTE, export, export_lenient};
 
 use quarb::diagnostic as d;
 use std::fmt::Write as _;
@@ -150,6 +150,14 @@ fn translate_inner(jq: &str, project: bool, lenient: bool) -> Result<Translation
             Tok::Minus => JqError::NotTranslated(
                 d::CONSTRUCT_NOT_TRANSLATED,
                 "arithmetic (the '-' operator)".into(),
+            ),
+            // (`.books | length > 3` was "unexpected trailing '>'")
+            Tok::Cmp(op) => JqError::NotTranslated(
+                d::CONSTRUCT_NOT_TRANSLATED,
+                format!(
+                    "a comparison outside select (the '{op}' operator: it answers true or \
+                     false for each input)"
+                ),
             ),
             _ => JqError::Syntax(*at, format!("unexpected trailing '{token}'")),
         });
@@ -473,6 +481,13 @@ fn lex(input: &str) -> Result<Vec<(Tok, usize)>, JqError> {
                     format!("arithmetic (the '{c}' operator)"),
                 ));
             }
+            // (`any(.tags[]; . == "verse")` was "unexpected ';'")
+            ';' => {
+                return Err(JqError::NotTranslated(
+                    d::FUNCTION_NOT_TRANSLATED,
+                    "a function of more than one argument (the ';' between them)".into(),
+                ));
+            }
             other => {
                 return Err(JqError::Syntax(at, format!("unexpected '{other}'")));
             }
@@ -533,6 +548,10 @@ fn array_fn(name: &str) -> Option<&'static str> {
     })
 }
 
+/// jq's `add` over the list the reducer has gathered: the texts
+/// joined where one of the items is a text, else their sum.
+const ADD: &str = "(\"text\" <<= ($_ $| type) ? ($_ | join(\"\")) : ($_ | sum))";
+
 /// Whether an array function answers an array (the others answer
 /// one value of it).
 fn answers_an_array(f: &str) -> bool {
@@ -580,7 +599,7 @@ fn by_key_refusal(f: &str, array: Option<&str>, key: Option<&str>, flag: bool) -
         ),
         "group_by" => format!(
             "Quarb pushes the key and folds by it: {a}/* | .k({k}) @|{{.k}} count, or \
-             another fold in the place of count; one answer a group, the groups in the \
+             another fold in the place of count; one result a group, the groups in the \
              order of first appearance, where jq sorts them by the key"
         ),
         _ => format!(
@@ -603,7 +622,7 @@ fn by_key_refusal(f: &str, array: Option<&str>, key: Option<&str>, flag: bool) -
         (false, _) => "",
         (true, "group_by") => {
             "; --lenient translates group_by(KEY) | map(length), the size of each group, \
-             with a warning where the answer differs from jq's"
+             with a warning where the result differs from jq's"
         }
         // the refusal's tail names the flag
         (true, _) => "",
@@ -640,6 +659,16 @@ fn apart(cond: String) -> String {
     cond.replace("((!", "( (!")
 }
 
+/// The note of the first tolerated difference (spec: Bridges, "a
+/// plain read of a key, where jq answers null for a key that is
+/// missing and the container for a key that holds one, and the
+/// translation reads a scalar"), with both of its halves: the
+/// missing key is the one that changes a count.
+const PLAIN_READ: &str = "value projection: scalar leaves agree with jq; a key that is missing \
+                          answers nothing here, where jq answers null; a container projects \
+                          as empty here \u{2014} pipe it through | json to serialize the \
+                          subtree";
+
 impl Parser {
     fn peek(&self) -> Option<&Tok> {
         self.tokens.get(self.pos).map(|(t, _)| t)
@@ -675,9 +704,23 @@ impl Parser {
             let mut state = self.pipeline(&mut out)?;
             self.expect(Tok::RBracket, "']' to close the array collect")?;
             // The collected values are the projected stream.
+            // (the read in the brackets is the plain read, and its
+            // tolerated difference is told wherever it is written:
+            // "Neither case is told of" speaks of the brackets. A
+            // book with no `pages` is a null in jq's array and no
+            // item here, so `[.books[].pages] | length` was 4 for
+            // jq's 5 with no word. The review of 2026-12-17,
+            // bridges-sql B-J1, read by lang on 2026-12-18.)
             match state {
-                State::Nodes | State::Elements | State::PendingValues => out.push_str("::"),
-                State::Ordered | State::Picked => out.push_str(" | ::"),
+                State::Nodes | State::Elements => {
+                    out.push_str("::");
+                    self.notes.push(PLAIN_READ.into());
+                }
+                State::PendingValues => out.push_str("::"),
+                State::Ordered | State::Picked => {
+                    out.push_str(" | ::");
+                    self.notes.push(PLAIN_READ.into());
+                }
                 State::Values => {}
             }
             state = State::Values;
@@ -700,12 +743,7 @@ impl Parser {
             State::Nodes | State::Elements => {
                 if project {
                     out.push_str("::");
-                    self.notes.push(
-                        "value projection: scalar leaves agree with jq; a container \
-                         projects as empty here \u{2014} pipe it through | json to \
-                         serialize the subtree"
-                            .into(),
-                    );
+                    self.notes.push(PLAIN_READ.into());
                 }
             }
             State::PendingValues => out.push_str("::"),
@@ -715,12 +753,7 @@ impl Parser {
             State::Ordered | State::Picked => {
                 if project {
                     out.push_str(" | ::");
-                    self.notes.push(
-                        "value projection: scalar leaves agree with jq; a container \
-                         projects as empty here \u{2014} pipe it through | json to \
-                         serialize the subtree"
-                            .into(),
-                    );
+                    self.notes.push(PLAIN_READ.into());
                 }
             }
         }
@@ -864,13 +897,37 @@ impl Parser {
                 }
                 self.expect(Tok::RParen, "')' to close map")?;
                 self.boxed = true;
+                // (`map(.k)` reads the key of each item: the plain
+                // read, told as it is anywhere)
+                self.notes.push(PLAIN_READ.into());
                 Ok(State::PendingValues)
             }
             Some(Tok::Ident(f, false)) if f == "length" => {
                 self.pos += 1;
                 match state {
+                    // jq's `length` by the kind of the value: the
+                    // items of an array and the keys of an object,
+                    // the characters of a text, the absolute value
+                    // of a number, 0 for null. `:::length` answers
+                    // the first three and null for a number and for
+                    // null, so the longer form is the exact one:
+                    // `.n | length` over 3 answered null, and
+                    // `.tags | length` over a null `tags` null for
+                    // jq's 0. (The review of 2026-12-17, bridges-sql
+                    // B-J2; the form is lang's, run on 0.79.0 beside
+                    // jq 1.8.2.)
                     State::Nodes => {
-                        out.push_str(":::length");
+                        out.push_str(" | (:::length ?? (:: | abs) ?? 0)");
+                        // (the read before it is the plain read: a
+                        // key that is missing answers nothing here,
+                        // where jq's `length` of its null is 0. The
+                        // note stood only where a read ends the
+                        // query, so `.nosuch | length` answered
+                        // nothing and told nothing. Lang's finding
+                        // of 2026-12-18, fix F49.)
+                        if !self.notes.iter().any(|n| n == PLAIN_READ) {
+                            self.notes.push(PLAIN_READ.into());
+                        }
                         Ok(State::Values)
                     }
                     // A slice's length is its element count.
@@ -942,6 +999,29 @@ impl Parser {
                     Some(s) => format!("{fname}({})", quarb_literal(&s)?),
                     None => fname.to_string(),
                 };
+                // jq's `add` joins texts and adds numbers, by what
+                // the array holds, where `@| sum` adds what reads as
+                // a number and answers null for texts that write
+                // none: `.w | add` over ["a","b"] is "ab" in jq and
+                // was null here, and over ["3","4"] "34" against 7.
+                // The exact form gathers the items and asks their
+                // kinds: a text among them joins, else the sum.
+                // (Lang's finding J4 of 2026-12-18, the form run on
+                // 0.79.0 beside jq 1.8.2.)
+                let call = if f == "add" {
+                    format!("@ | {ADD}")
+                } else {
+                    call
+                };
+                // The items of an array are read by the plain read,
+                // whose tolerated difference is told wherever it is
+                // written: over an array that holds containers `.v |
+                // max` is an object in jq and a scalar here, with no
+                // word. (Lang's finding J5 of 2026-12-18; the note of
+                // bridges-sql B-J1.)
+                if matches!(state, State::Nodes | State::Elements) {
+                    self.notes.push(PLAIN_READ.into());
+                }
                 match state {
                     // jq array functions consume an array node:
                     // iterate it and aggregate the values. A slice
@@ -1022,10 +1102,29 @@ impl Parser {
                 d::CONSTRUCT_NOT_TRANSLATED,
                 "array construction inside a pipeline (only supported at the start)".into(),
             )),
+            // Valid jq the translator has no form for, where a
+            // command is read, by its name. (Each was "jq syntax
+            // error at offset 0: expected a command, found …": a
+            // filter in parentheses, a literal as a filter. The
+            // review of 2026-12-17, bridges-sql B-M1.)
+            Some(Tok::LParen) => Err(JqError::NotTranslated(
+                d::CONSTRUCT_NOT_TRANSLATED,
+                "a filter in parentheses where a step or a function is read".into(),
+            )),
+            Some(Tok::Str(_) | Tok::Number(_)) => Err(JqError::NotTranslated(
+                d::CONSTRUCT_NOT_TRANSLATED,
+                "a literal as a filter (it answers the literal once for each input)".into(),
+            )),
             other => {
                 let what = other.map(|t| t.to_string()).unwrap_or_else(|| "end".into());
+                // (at the place it stands: the offset was written 0)
+                let at = self
+                    .tokens
+                    .get(self.pos)
+                    .or(self.tokens.last())
+                    .map_or(0, |(_, at)| *at);
                 Err(JqError::Syntax(
-                    0,
+                    at,
                     format!("expected a command, found {what}"),
                 ))
             }
@@ -1670,6 +1769,10 @@ impl Parser {
                     };
                     self.expect(Tok::RParen, "')'")?;
                     write!(out, " @| {fname}({})", quarb_literal(&s)?).unwrap();
+                } else if f == "add" {
+                    // (jq's `add` by what the array holds, as after
+                    // a path: the texts joined, else the sum)
+                    write!(out, " @| @ | {ADD}").unwrap();
                 } else {
                     write!(out, " @| {fname}").unwrap();
                 }
@@ -2089,7 +2192,10 @@ mod tests {
 
     #[test]
     fn functions() {
-        assert_eq!(t(".users | length"), "/users:::length");
+        assert_eq!(
+            t(".users | length"),
+            "/users | (:::length ?? (:: | abs) ?? 0)"
+        );
         // `keys` of an array answers its indices from zero in jq:
         // refused unless `--lenient`, which tells the difference
         assert!(matches!(
@@ -2105,7 +2211,10 @@ mod tests {
             "{:?}",
             keys.warnings
         );
-        assert_eq!(t(".nums | add"), "/nums/*:: @| sum");
+        assert_eq!(
+            t(".nums | add"),
+            "/nums/*:: @| @ | (\"text\" <<= ($_ $| type) ? ($_ | join(\"\")) : ($_ | sum))"
+        );
         // jq's extremes by its order of all values, which `sort` keeps
         assert_eq!(t(".nums | min"), "/nums/*:: @| sort @| first");
         assert_eq!(t(".nums | max"), "/nums/*:: @| sort @| last");
@@ -2113,13 +2222,19 @@ mod tests {
         assert_eq!(t(".nums | sort | first"), "/nums/*:: @| sort @| first");
         assert_eq!(t(r#".tags | join(", ")"#), "/tags/*:: @| join(\", \")");
         assert_eq!(t(".users | map(.age)"), "/users/*/age:: @| @");
-        assert_eq!(t(".users | map(.age) | add"), "/users/*/age:: @| sum");
+        assert_eq!(
+            t(".users | map(.age) | add"),
+            "/users/*/age:: @| @ | (\"text\" <<= ($_ $| type) ? ($_ | join(\"\")) : ($_ | sum))"
+        );
     }
 
     #[test]
     fn array_collect() {
         assert_eq!(t("[.users[].age] | length"), "/users/*/age:: @| count");
-        assert_eq!(t("[.users[].age] | add"), "/users/*/age:: @| sum");
+        assert_eq!(
+            t("[.users[].age] | add"),
+            "/users/*/age:: @| @ | (\"text\" <<= ($_ $| type) ? ($_ | join(\"\")) : ($_ | sum))"
+        );
         assert_eq!(
             t("[.users[] | select(.age > 30)] | length"),
             "/users/*[/age:: > 30]:: @| count"
@@ -2223,7 +2338,7 @@ mod tests {
             m.ends_with(
                 "ARRAY is the path to the array, KEY a value read from the element, as \
                  ::price); --lenient translates group_by(KEY) | map(length), the size of each \
-                 group, with a warning where the answer differs from jq's"
+                 group, with a warning where the result differs from jq's"
             ),
             "{m}"
         );
@@ -2391,20 +2506,31 @@ mod tests {
                 .any(|n| n.contains("missing key"))
         );
         // an array that is the whole answer is one list, and nothing
-        // is said of it (ruling 2026-11-24: "Agreed with the boxed jq
-        // array by default")
+        // is said of the list (ruling 2026-11-24: "Agreed with the
+        // boxed jq array by default"). The read inside it is the
+        // plain read, and its tolerated difference is told wherever
+        // it is written (bridges-sql B-J1, lang's reading of
+        // 2026-12-18): an item with no `b` is a null in jq's array
+        // and no item here.
         let boxed = translate(".a | map(.b)").unwrap();
         assert_eq!(boxed.query, "/a/*/b:: @| @");
-        assert!(boxed.notes.is_empty(), "{:?}", boxed.notes);
+        assert_eq!(boxed.notes, [PLAIN_READ], "{:?}", boxed.notes);
         // a slice is one array, and `[]` after it opens the array
         // again: the path's own stream, no list
         assert_eq!(translate(".a[1:3]").unwrap().query, "/a/*[2..3]:: @| @");
         assert_eq!(translate(".a[1:3][].b").unwrap().query, "/a/*[2..3]/b::");
         assert_eq!(translate(".a[1:3][]").unwrap().query, "/a/*[2..3]::");
-        // on the way to a reducer no list is made
+        // on the way to a reducer no list is made, and nothing is
+        // said of the brackets; the read in them is the plain read,
+        // told as anywhere (an item with no `b` counts in jq)
         let reduced = translate("[.a[].b] | length").unwrap();
         assert_eq!(reduced.query, "/a/*/b:: @| count");
-        assert!(reduced.notes.is_empty(), "{:?}", reduced.notes);
+        assert_eq!(reduced.notes, [PLAIN_READ], "{:?}", reduced.notes);
+        // `length` after a path: the path is the plain read, and a
+        // key that is missing is jq's 0 and nothing here
+        let length = translate(".nosuch | length").unwrap();
+        assert_eq!(length.query, "/nosuch | (:::length ?? (:: | abs) ?? 0)");
+        assert_eq!(length.notes, [PLAIN_READ], "{:?}", length.notes);
         // truthiness is written out, and says nothing
         assert!(
             translate_nodes(".users[] | select(.active)")

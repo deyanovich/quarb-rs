@@ -111,3 +111,68 @@ fn an_object_lists_the_properties_it_answers() {
     // a child that holds a container is no field of the record
     assert_eq!(values(&a, "/objects/page[1]/MediaBox @| count"), ["1"]);
 }
+
+/// A dictionary that declares no type the reader knows carries no
+/// trait, an object's own and one written in place alike: it is a
+/// node and nothing more, its kind reads `node`, a word that is no
+/// trait, and `<!*>` selects it (the user's ruling of 2026-12-22:
+/// "No trait for this container in the four formats (JSON, YAML,
+/// TOML, CBOR, both readings), and in the Firebase, Kubernetes and
+/// PDF readers alike"). It carried `dictionary` until 0.80: `:kind`
+/// answered "dictionary", `<dictionary>` selected it and `<!*>`
+/// selected nothing. An object of a declared type keeps its kind, as
+/// the trailer, a stream, a list and a scalar do.
+#[test]
+fn a_dictionary_carries_no_trait() {
+    let a = PdfAdapter::load(&pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /ProcSet [/PDF /Text] >> \
+         /Annots [<< /Subtype /Link >>] >>",
+        // a dictionary of no type, and one of a type the reader does
+        // not know
+        "<< /Producer (Herodotus) >>",
+        "<< /Type /Histories /Book 1 >>",
+        "<< /Length 3 >>\nstream\nabc\nendstream",
+        "[1 (Iliad)]",
+        "42",
+    ]))
+    .unwrap();
+    assert_eq!(
+        values(&a, "/objects/* | %(::id; :name; :kind; :traits)"),
+        [
+            r#"%(id = "1 0"; name = "catalog"; kind = "catalog"; traits = @("catalog"))"#,
+            r#"%(id = "2 0"; name = "pages"; kind = "pages"; traits = @("pages"))"#,
+            r#"%(id = "3 0"; name = "page"; kind = "page"; traits = @("page"))"#,
+            r#"%(id = "4 0"; name = "object"; kind = "node"; traits = @())"#,
+            r#"%(id = "5 0"; name = "histories"; kind = "node"; traits = @())"#,
+            r#"%(id = "6 0"; name = "object"; kind = "stream"; traits = @("stream"))"#,
+            r#"%(id = "7 0"; name = "object"; kind = "list"; traits = @("list"))"#,
+            r#"%(id = "8 0"; name = "object"; kind = "number"; traits = @("number"))"#,
+        ]
+    );
+    // the two objects, and a dictionary written in place under a key
+    // and in an array
+    assert_eq!(
+        values(&a, "//*<!*>"),
+        [
+            "/objects/page/Resources",
+            "/objects/page/Annots/item",
+            "/objects/object[1]",
+            "/objects/histories"
+        ]
+    );
+    assert_eq!(values(&a, "//*<!*> | :kind @| unique"), ["node"]);
+    assert_eq!(values(&a, "/* | :kind"), ["trailer", "section"]);
+    assert_eq!(values(&a, "^ | :kind"), ["document"]);
+    assert_eq!(
+        values(&a, "/objects/page/* | %(:name; :kind)"),
+        [
+            r#"%(name = "Resources"; kind = "node")"#,
+            r#"%(name = "Annots"; kind = "list")"#
+        ]
+    );
+    // the old word and the kind's word are no traits
+    assert_eq!(values(&a, "//*<dictionary> @| count"), ["0"]);
+    assert_eq!(values(&a, "//*<node> @| count"), ["0"]);
+}

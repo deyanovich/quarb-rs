@@ -36,8 +36,17 @@ from its paragraph. `\cite` is a `cit` mark with its key as
 environments `quote`, `itemize`, `enumerate` and `verbatim` are a
 quotation, the two kinds of list and a verbatim block, and `verse`
 is poetry in stanzas and lines. `\title` and `\author` are the
-document's `::title` and `::author`. A `tabular` is skipped, and
-`\input` is not followed: one file is one document.
+document's `::title` and `::author`. A `tabular` is a table, and
+so are `tabular*`, `tabularx`, `tabulary` and `longtable`. Its
+header is the rows above the first full rule that stands between
+two rows, or the rows a mark declares: a `longtable`'s
+`\endfirsthead` or `\endhead`, or tagpdf's `table/header-rows`.
+With neither the table has no header. A `table` float is read
+through: its `\caption` is the `::lemma` of each table in it and
+its `\label` the `::onym` of the first. In a float that holds no
+table the caption is a paragraph. `\multicolumn` and `\multirow`
+are cells that span. A `figure` is skipped, and `\input` is not
+followed: one file is one document.
 
 ## Where it is used
 

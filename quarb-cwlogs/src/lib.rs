@@ -39,7 +39,7 @@
 //! filter pattern, applied server-side.
 
 use quarb::temporal::parse_iso;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_logs::{Field, decode_json, duration_ms, percent_decode};
 use serde_json::Value as Json;
 use serde_json::json;
@@ -146,9 +146,9 @@ fn parse_target(target: &str) -> Result<(Target, Option<String>, Option<String>)
         } else if let Some((secs, nanos, _)) = parse_iso(&s) {
             secs * 1000 + (nanos / 1_000_000) as i64
         } else {
-            return Err(CwlError::Target(quarb::target::Quoted::of(&format!(
-                "since={s}: not a span (30min, 1h, 2d) or an ISO instant"
-            ))));
+            return Err(CwlError::Target(quarb::target::Quoted::of(
+                &quarb_logs::not_a_span(&s),
+            )));
         }),
     };
     let until_ms = match param("until") {
@@ -428,7 +428,13 @@ impl CwlAdapter {
     }
 
     /// The stream and the event id of the event the node is, or stands
-    /// in, its group before them where the mount holds several.
+    /// in, its group before them where the mount holds several: a
+    /// step each, written as a step writes a name, the event id as
+    /// the names before it (the user's ruling of 2026-12-23, L123:
+    /// "every step is written as a step writes a name, in quotes
+    /// where a bare name does not spell it, whatever the source and
+    /// whoever made the identifier"). Until 0.80 the event id stood
+    /// at the end as the service writes it.
     fn entry_id(&self, node: NodeId) -> Option<String> {
         let nodes = self.nodes.borrow();
         let mut at = Some(node);
@@ -447,8 +453,8 @@ impl CwlAdapter {
                             .then_some(full.as_str())
                             .into_iter()
                             .chain(e.stream.as_deref())
+                            .chain(std::iter::once(id.as_str()))
                             .map(quarb::step_name)
-                            .chain(std::iter::once(id.clone()))
                             .collect::<Vec<_>>()
                             .join("/")
                     })
@@ -586,7 +592,7 @@ impl CwlAdapter {
     }
 }
 
-impl AstAdapter for CwlAdapter {
+impl ArborAdapter for CwlAdapter {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false
@@ -677,19 +683,40 @@ impl AstAdapter for CwlAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// A group's events stand in the order the log gave them and bear
+    /// no name (spec: Digests, "The chain and the nesting"): `entry`
+    /// is this reader's word for each. The root holds the events of
+    /// the one group the mount names, or else the groups, a set under
+    /// their names.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        use quarb::adapter::ChildrenStand;
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root if self.t.group.is_none() => Some(ChildrenStand::Members),
+            Kind::Root | Kind::Group(_) => Some(ChildrenStand::Items),
+            // an entry's fields: a set under their names
+            Kind::Event { .. } => Some(ChildrenStand::Members),
+            Kind::Field(_) => None,
+        }
+    }
+
+    /// `<group>`, `<entry>`, `<list>`, or the scalar's kind. A map
+    /// below an entry carries no trait: the container that holds its
+    /// members under names is a node and nothing more, so its kind
+    /// reads `node` and `<!*>` selects it (the user's ruling of
+    /// 2026-12-22, AT9: "In quarb, arrays are @-prefixed, scalars are
+    /// properties, and objects are nodes", which lang reads as of the
+    /// container and of no format). It carried `map` until 0.80. An
+    /// entry keeps `<entry>`.
     fn traits(&self, node: NodeId) -> Vec<String> {
         match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Root => vec!["log".into()],
             Kind::Group(_) => vec!["group".into()],
             Kind::Event { .. } => vec!["entry".into()],
-            Kind::Field(f) => vec![
-                match f {
-                    Field::Map(_) => "map",
-                    Field::List(_) => "list",
-                    Field::Scalar(v) => quarb::adapter::value_kind(v),
-                }
-                .into(),
-            ],
+            Kind::Field(f) => match f {
+                Field::Map(_) => Vec::new(),
+                Field::List(_) => vec!["list".into()],
+                Field::Scalar(v) => vec![quarb::adapter::value_kind(v).into()],
+            },
         }
     }
 
@@ -763,6 +790,11 @@ impl AstAdapter for CwlAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a keyed container carried until 0.80, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(|| quarb::adapter::keyed_trait_renamed("map"));
+        }
         // (the trait a list node carried until 0.79, for the
         // engine's note: KIND_RENAMED)
         if key == quarb::adapter::KINDS_RENAMED {
@@ -839,5 +871,162 @@ mod tests {
         assert_eq!(short_group("/aws/lambda/checkout"), "checkout");
         assert_eq!(short_group("my-flat-group"), "my-flat-group");
         assert_eq!(short_group("/ecs/api/"), "api");
+    }
+
+    /// A mount of one group whose events are read already, so that no
+    /// step of a query asks the service: the root holds the entries,
+    /// as a mount that names its group does.
+    fn read(messages: &[&str]) -> CwlAdapter {
+        let events: Vec<Event> = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, message)| {
+                decode_event(&json!({
+                    "timestamp": 1753460402310i64 + i as i64,
+                    "message": message,
+                    "eventId": format!("e-{i}"),
+                }))
+            })
+            .collect();
+        read_events(events)
+    }
+
+    /// The same mount over events decoded already.
+    fn read_events(events: Vec<Event>) -> CwlAdapter {
+        let (t, _, _) = parse_target("cwl:library?since=1h").unwrap();
+        let entries = events.len();
+        let a = CwlAdapter {
+            t,
+            creds: quarb_aws::Credentials {
+                access_key: String::new(),
+                secret_key: String::new(),
+                session_token: None,
+            },
+            region: String::new(),
+            endpoint: String::new(),
+            groups: RefCell::new(vec![("library".to_string(), events)]),
+            nodes: RefCell::new(vec![Node {
+                kind: Kind::Root,
+                name: None,
+                parent: None,
+                children: RefCell::new(None),
+            }]),
+        };
+        let ids: Vec<NodeId> = (0..entries)
+            .map(|idx| {
+                a.push(Node {
+                    kind: Kind::Event { group: 0, idx },
+                    name: Some("entry".into()),
+                    parent: Some(NodeId(0)),
+                    children: RefCell::new(None),
+                })
+            })
+            .collect();
+        *a.nodes.borrow()[0].children.borrow_mut() = Some(ids);
+        a
+    }
+
+    /// An event answers its stream and its event id, a step each,
+    /// written as a step writes a name: a stream's name in quotes for
+    /// its slashes, and the event id in quotes too where a bare step
+    /// does not spell it, as the second's here, which holds a colon
+    /// (the user's ruling of 2026-12-23, L123: "every step is written
+    /// as a step writes a name, in quotes where a bare name does not
+    /// spell it, whatever the source and whoever made the
+    /// identifier"). Until 0.80 the event id stood at the end as the
+    /// service writes it. A node below an event answers the event's.
+    #[test]
+    fn an_event_answers_its_stream_and_its_id() {
+        let event = |ms: i64, stream: &str, id: &str| {
+            decode_event(&json!({
+                "timestamp": ms,
+                "message": r#"{"line": "Sing, goddess"}"#,
+                "logStreamName": stream,
+                "eventId": id,
+            }))
+            .unwrap()
+        };
+        let a = read_events(vec![
+            event(1753460402310, "iliad", "36812390872317981273498"),
+            event(1753460402311, "2026/07/25/[$LATEST]abc", "e:1"),
+        ]);
+        let entries = a.children(a.root());
+        let ids: Vec<Option<String>> = entries.iter().map(|n| a.provenance(*n).dpid).collect();
+        assert_eq!(
+            ids,
+            vec![
+                Some("iliad/36812390872317981273498".to_string()),
+                Some(r#""2026/07/25/[$LATEST]abc"/"e:1""#.to_string())
+            ]
+        );
+        let below = a.children(entries[1]);
+        assert!(!below.is_empty());
+        assert!(below.iter().all(|n| a.provenance(*n).dpid == ids[1]));
+    }
+
+    /// A map below an entry, an object inside a JSON message, carries
+    /// no trait: it is a node and nothing more, so its kind reads
+    /// `node`, a word that is no trait, and `<!*>` selects it (the
+    /// user's ruling of 2026-12-22, AT9: "In quarb, arrays are
+    /// @-prefixed, scalars are properties, and objects are nodes",
+    /// which lang reads as of the container and of no format). A list
+    /// keeps `list`, a scalar its type, and an entry `entry`. It
+    /// carried `map` until 0.80: `:kind` answered "map", `<map>`
+    /// selected it and `<!*>` selected nothing.
+    #[test]
+    fn a_map_carries_no_trait() {
+        let a = read(&[
+            r#"{"message": "catalogued", "shelf": {"title": "Iliad", "lines": 15693},
+                "authors": ["Homer", {"name": "Herodotus"}]}"#,
+        ]);
+        let run = |q: &str| match quarb::run(q, &a).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect::<Vec<_>>(),
+            quarb::QueryResult::Nodes(ns) => ns.iter().map(|n| a.locator(*n)).collect(),
+        };
+        // a map under a key and a map in a list
+        for map in ["/entry/shelf", "/entry/authors/2"] {
+            assert_eq!(
+                run(&format!("{map} | @(:kind; :traits)")),
+                [r#"@("node"; @())"#],
+                "{map}"
+            );
+        }
+        assert_eq!(run("//*<!*>"), ["/entry[1]/shelf", "/entry[1]/authors/2"]);
+        // a list keeps `list`, a scalar its type, an entry its word
+        assert_eq!(
+            run("/entry/authors | @(:kind; :traits)"),
+            [r#"@("list"; @("list"))"#]
+        );
+        assert_eq!(
+            run("/entry/shelf/* | @(:kind; :traits)"),
+            [r#"@("string"; @("string"))"#, r#"@("number"; @("number"))"#]
+        );
+        assert_eq!(
+            run("/entry | @(:kind; :traits)"),
+            [r#"@("entry"; @("entry"))"#]
+        );
+        // the old word and the kind's word are no traits
+        assert_eq!(run("//*<map> @| count"), ["0"]);
+        assert_eq!(run("//*<node> @| count"), ["0"]);
+    }
+
+    /// The events of the one group a mount names stand in the order the log gave them and bear no
+    /// name (spec: Digests, "The chain and the nesting"): `entry` is
+    /// this reader's word for each. An entry holds its fields as a
+    /// set under their names; a map among them and a list say
+    /// nothing, and their traits decide.
+    #[test]
+    fn the_entries_are_items() {
+        use quarb::adapter::ChildrenStand;
+        let a = read(&["Sing, goddess", "the wrath of Achilles"]);
+        assert_eq!(a.children_stand(a.root()), Some(ChildrenStand::Items));
+        let entries = a.children(a.root());
+        assert!(!entries.is_empty());
+        for entry in entries {
+            assert_eq!(a.children_stand(entry), Some(ChildrenStand::Members));
+            for field in a.children(entry) {
+                assert_eq!(a.children_stand(field), None);
+            }
+        }
     }
 }

@@ -141,3 +141,60 @@ fn the_reading_is_as_it_was() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// On a mount without a reading a table is a node of the format's
+/// own tree, a web page's `table` element or the Markdown adapter's
+/// table. It carries `tabula` and `| #` reads it, and the writers
+/// write "the table that `| #` reads of the node, its header, its
+/// spans repeated and its rows" (spec, The node serializers). They
+/// wrote a paragraph of its prose, the cells run together
+/// (`workyear`, then `Faust1808`): lang's finding of 2026-12-21.
+/// Each cell is its text as written, as the text reading's table is
+/// written, so the two mounts of a file write one table.
+#[test]
+fn a_table_of_a_plain_mount_is_written_as_a_table() {
+    let dir = fixture("plain");
+    std::fs::write(
+        dir.join("cells.html"),
+        "<html><body><table><tr><th>work</th><th>n</th></tr>\
+         <tr><td>Faust</td><td>1,234</td></tr>\
+         <tr><td>Emma</td><td>n/a</td></tr>\
+         <tr><td colspan=\"2\">both</td></tr></table></body></html>\n",
+    )
+    .unwrap();
+    assert_eq!(
+        ok(&dir, "//*<tabula> | markdown", "works.html"),
+        "Works\n\n\
+         | work | year |\n|---|---|\n| Faust | 1808 |\n| Candide & more |  |\n\
+         |  |  |\n|---|---|\n| a | b |\n| c | d |"
+    );
+    assert_eq!(
+        ok(&dir, "//*<tabula>[1] | html", "works.html"),
+        "<table>\n<caption>Works</caption>\n<thead>\n\
+         <tr><th>work</th><th>year</th></tr>\n</thead>\n<tbody>\n\
+         <tr><td>Faust</td><td>1808</td></tr>\n\
+         <tr><td>Candide &amp; more</td><td></td></tr>\n</tbody>\n</table>"
+    );
+    assert_eq!(
+        ok(&dir, "//*<tabula> | markdown", "poem.md"),
+        "| Canticle | Cantos | Realm |\n|---|---|---|\n\
+         | Inferno | 34 | Hell |\n| Purgatorio | 33 |  |\n| Paradiso | 33 | a\\|b |"
+    );
+    // a cell as written, where the table value has a null for the
+    // null word, and a spanning cell in each column it covers
+    assert_eq!(
+        ok(&dir, "//*<tabula> | markdown", "cells.html"),
+        "| work | n |\n|---|---|\n| Faust | 1,234 |\n| Emma | n/a |\n| both | both |"
+    );
+    // the two mounts of a file write one table
+    for file in ["works.html", "poem.md", "cells.html"] {
+        for writer in ["markdown", "html"] {
+            let query = format!("//*<tabula> | {writer}");
+            assert_eq!(
+                ok(&dir, &query, file),
+                ok(&dir, &query, &format!("text:{file}")),
+                "{file} {writer}"
+            );
+        }
+    }
+}

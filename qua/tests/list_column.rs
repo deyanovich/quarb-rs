@@ -446,11 +446,11 @@ fn a_header_that_writes_the_sigil_over_single_values_is_refused() {
 fn no_list_column_is_named_provenance_or_origin() {
     assert_eq!(
         refusal(r#"= #(@(t; @provenance<int>); %("a"; @(1; 2)))"#),
-        r#"error SYNTAX (query): parse error: ':@provenance' reads a value's own provenance, the list of its entries, so no list column is named 'provenance': give the column another name"#
+        r#"error SYNTAX (query): parse error: ':@provenance' reads a value's own provenance, the list of its entries, so no list column is named 'provenance': give the column another name (at character 10)"#
     );
     assert_eq!(
         refusal(r#"= @("a"; @(1; 2)) | #(--header=@(:t; :@origin<int>))"#),
-        r#"error SYNTAX (query): parse error: ':@origin' reads a value's own origin, the list of its entries, so no list column is named 'origin': give the column another name"#
+        r#"error SYNTAX (query): parse error: ':@origin' reads a value's own origin, the list of its entries, so no list column is named 'origin': give the column another name (at character 52)"#
     );
     assert_eq!(
         answer(r#"= 5 | #(@($_:@provenance | count; 1); @(2; 3))"#),
@@ -627,6 +627,127 @@ fn the_column_orders_and_keys_by_the_whole_list_and_is_no_index() {
     assert_eq!(
         refusal(r#"= #(@(t; m; y); %("a"; @(1; 2); 1851); %("b"; @(3); 1869)) | #(-i=:@m)"#),
         r#"error REFUSED (query): refused: #: --index names column 'm', a list column, and a list column is no index: a row's label is one value (explode(:@m) gives a row for each item)"#
+    );
+}
+
+/// The paragraph's sentence on names, which it gained after these
+/// were numbered: "Wherever a projector names the column the sigil
+/// goes with it, and the spelling of the other kind is refused there
+/// as the read is ... and in an option that names a column". The
+/// grouping option and `pivot` held no such rule (the review of
+/// 2026-12-17, commands B5): `count(--by=:marks)` grouped by the
+/// list column under the spelling of a column of single values,
+/// `count(--by=:@marks)` read the first row's list for the name of
+/// a column (`--by names column '3, 5'`), and `pivot` refused the
+/// sigil as no field name. A name in quotes is no projector, and
+/// names the column of either kind.
+#[test]
+fn an_option_and_an_operand_name_the_column_by_its_projector() {
+    const T: &str = r#"#(@(title; g; @marks<int>); %("Iliad"; "a"; @(3; 5)); %("Odyssey"; "a"; @()); %("Aeneid"; "b"; null))"#;
+    let groups = r#"#(@(marks; count);
+  %(@(3; 5); 1);
+  %(@(); 1);
+  %(null; 1))"#;
+    assert_eq!(answer(&format!("= {T} | count(--by=:@marks)")), groups);
+    assert_eq!(answer(&format!("= {T} | count(-b=:@marks)")), groups);
+    assert_eq!(answer(&format!(r#"= {T} | count(--by="marks")"#)), groups);
+    assert_eq!(
+        answer(&format!("= {T} | count(--by=(:g; :@marks))")),
+        r#"#(@(g; marks; count);
+  %("a"; @(3; 5); 1);
+  %("a"; @(); 1);
+  %("b"; null; 1))"#
+    );
+    for by in ["--by=:marks", "--by=(:g; :marks)"] {
+        assert_eq!(
+            refusal(&format!("= {T} | count({by})")),
+            "error REFUSED (query): refused: count: '--by=:marks' names a column of single values, and 'marks' is a list column: it is written with the list sigil, '--by=:@marks'",
+            "{by}"
+        );
+    }
+    assert_eq!(
+        refusal(&format!("= {T} | count(--by=:@g)")),
+        "error REFUSED (query): refused: count: '--by=:@g' names a list column, and 'g' holds single values: it is written '--by=:g'"
+    );
+    // the option's twin under `map` says the same sentence
+    assert_eq!(
+        refusal(&format!("= {T} | map(count; --to=:marks)")),
+        "error REFUSED (query): refused: map: '--to=:marks' names a column of single values, and 'marks' is a list column: it is written with the list sigil, '--to=:@marks'"
+    );
+    assert_eq!(
+        refusal(&format!("= {T} | map(upper; --to=:@g)")),
+        "error REFUSED (query): refused: map: '--to=:@g' names a list column, and 'g' holds single values: it is written '--to=:g'"
+    );
+
+    let wide = r#"#(@(title; a; b);
+  %("Iliad"; @(3; 5); null);
+  %("Odyssey"; @(); null);
+  %("Aeneid"; null; null))"#;
+    assert_eq!(answer(&format!("= {T} | pivot(:title; :g; :@marks)")), wide);
+    assert_eq!(
+        answer(&format!(r#"= {T} | pivot("title"; "g"; "marks")"#)),
+        wide
+    );
+    assert_eq!(
+        refusal(&format!("= {T} | pivot(:title; :g; :marks)")),
+        "error REFUSED (query): refused: pivot: ':marks' names a column of single values, and 'marks' is a list column: it is written with the list sigil, ':@marks'"
+    );
+    assert_eq!(
+        refusal(&format!("= {T} | pivot(:@title; :g; :@marks)")),
+        "error REFUSED (query): refused: pivot: ':@title' names a list column, and 'title' holds single values: it is written ':title'"
+    );
+    assert_eq!(
+        refusal(&format!("= {T} | pivot((:title; :@g); :g; :@marks)")),
+        "error REFUSED (query): refused: pivot: ':@g' names a list column, and 'g' holds single values: it is written ':g'"
+    );
+    // a record's field that holds a list is named under either
+    // spelling, as it is read
+    assert_eq!(
+        answer(
+            r#"= @(%(t = "Iliad"; g = "a"; m = @(3; 5)); %(t = "Odyssey"; g = "b"; m = @(1))) $| pivot(:t; :g; :@m)"#
+        ),
+        r#"@(#(@(t; a); %("Iliad"; @(3; 5))); #(@(t; b); %("Odyssey"; @(1))))"#
+    );
+}
+
+/// Sentence 12, its last clause: a list column "is refused by name
+/// by a consumer that needs scalars". `stack` gathers the columns
+/// into one, and `header-to-row` puts each column's name into it:
+/// both coerced a list column to text, a list to its items in a row
+/// (`"3, 5"`, and the empty text for the empty list), in silence
+/// (the review of 2026-12-17, commands B6). They refuse it by its
+/// name as `transpose` and `melt` do. Columns of lists alone are
+/// gathered into a list column.
+#[test]
+fn a_reshape_of_single_values_refuses_the_column_by_name() {
+    const T: &str = r#"#(@(title; g; @marks<int>); %("Iliad"; "a"; @(3; 5)); %("Odyssey"; "a"; @()); %("Aeneid"; "b"; null))"#;
+    assert_eq!(
+        refusal(&format!("= {T} | #(-i=:title) | stack")),
+        "error REFUSED (query): refused: stack: column 'marks' is a list column, and the columns gathered beside it hold single values: explode(:@marks) gives a row for each item, and a projector leaves the column out"
+    );
+    assert_eq!(
+        answer(&format!(
+            "= {T} | #(:title; :@marks) | #(-i=:title) | stack"
+        )),
+        r#"#(@(title; variable; value);
+  %("Iliad"; "marks"; @(3; 5));
+  %("Odyssey"; "marks"; @());
+  %("Aeneid"; "marks"; null))"#
+    );
+    assert_eq!(
+        refusal(&format!("= {T} | header-to-row")),
+        "error REFUSED (query): refused: header-to-row: column 'marks' is a list column, and its name goes into the column as a single value: explode(:@marks) gives a row for each item, and a projector leaves the column out"
+    );
+    assert_eq!(
+        answer(&format!("= {T} | #(:title; :g) | header-to-row")),
+        r#"#(@("title"; "g");
+  @("Iliad"; "a");
+  @("Odyssey"; "a");
+  @("Aeneid"; "b"))"#
+    );
+    assert_eq!(
+        refusal(&format!("= {T} | transpose")),
+        "error REFUSED (query): refused: transpose: column 'marks' is a list column, and a transpose's cells are single values: explode(:@marks) gives a row for each item, and a projector leaves the column out"
     );
 }
 
@@ -840,19 +961,19 @@ fn a_literals_header_writes_the_name_behind_the_sigil() {
     );
     assert_eq!(
         refusal(r#"= #(@(title; :@marks<int>); %("Iliad"; @(3; 5)))"#),
-        r#"error SYNTAX (query): parse error: ':@marks' is a list column's projector, and the header of a table literal is a list of names: the column is written there as its name behind the sigil, '@marks', its items declared on the name, '@marks<int>'"#
+        r#"error SYNTAX (query): parse error: ':@marks' is a list column's projector, and the header of a table literal is a list of names: the column is written there as its name behind the sigil, '@marks', its items declared on the name, '@marks<int>' (at character 14)"#
     );
     assert_eq!(
         refusal(r#"= #(@(title; :@marks); %("Iliad"; @(3; 5)))"#),
-        r#"error SYNTAX (query): parse error: ':@marks' is a list column's projector, and the header of a table literal is a list of names: the column is written there as its name behind the sigil, '@marks', its items declared on the name, '@marks<int>'"#
+        r#"error SYNTAX (query): parse error: ':@marks' is a list column's projector, and the header of a table literal is a list of names: the column is written there as its name behind the sigil, '@marks', its items declared on the name, '@marks<int>' (at character 14)"#
     );
     assert_eq!(
         refusal(r#"= #(@(title; :@"my tags"<text>); %("Iliad"; @("epic")))"#),
-        r#"error SYNTAX (query): parse error: ':@"my tags"' is a list column's projector, and the header of a table literal is a list of names: the column is written there as its name behind the sigil, '@"my tags"', its items declared on the name, '@"my tags"<int>'"#
+        r#"error SYNTAX (query): parse error: ':@"my tags"' is a list column's projector, and the header of a table literal is a list of names: the column is written there as its name behind the sigil, '@"my tags"', its items declared on the name, '@"my tags"<int>' (at character 14)"#
     );
     assert_eq!(
         refusal(r#"= #(@(title; @provenance<int>); %("Iliad"; @(3)))"#),
-        r#"error SYNTAX (query): parse error: ':@provenance' reads a value's own provenance, the list of its entries, so no list column is named 'provenance': give the column another name"#
+        r#"error SYNTAX (query): parse error: ':@provenance' reads a value's own provenance, the list of its entries, so no list column is named 'provenance': give the column another name (at character 14)"#
     );
     assert_eq!(
         answer(r#"= @("Iliad"; @(3; 5)) | #(--header=@(:title; :@marks<int>))"#),
@@ -949,7 +1070,7 @@ fn a_literals_header_takes_a_name_that_is_a_number() {
     );
     assert_eq!(
         refusal(r#"= #(@(2<3; 5); @(1; 2))"#),
-        r#"error SYNTAX (query): parse error: a list literal separates its items with ';': @(a; b)"#
+        r#"error SYNTAX (query): parse error: a list literal separates its items with ';': @(a; b) (at character 8)"#
     );
 }
 
@@ -998,7 +1119,7 @@ fn the_star_leaves_a_list_column_out_by_its_projector() {
     );
     assert_eq!(
         refusal(r#"= #(@(t; m; y); %("a"; @(1; 2); 1851); %("b"; @(3); 1869)) | #(:t; -:@m)"#),
-        r#"error SYNTAX (query): parse error: '-:@m' leaves a column out of ':*', and this table shape has no ':*': t:#(:*; -:@m)"#
+        r#"error SYNTAX (query): parse error: '-:@m' leaves a column out of ':*', and this table shape has no ':*': t:#(:*; -:@m) (at character 72)"#
     );
     assert_eq!(
         answer(r#"= %(a = 1; tags = @(1; 2)) | %(:*; -:@tags)"#),
@@ -1014,7 +1135,7 @@ fn the_star_leaves_a_list_column_out_by_its_projector() {
     );
     assert_eq!(
         refusal(r#"= %(a = 1; tags = @(1; 2)) | %(-:@a)"#),
-        r#"error SYNTAX (query): parse error: '-:@a' leaves a field out of ':*', and this record has no ':*' (r:%(:*; -:@a)); the reverse arrow as an item is written '<-a'"#
+        r#"error SYNTAX (query): parse error: '-:@a' leaves a field out of ':*', and this record has no ':*' (r:%(:*; -:@a)); the reverse arrow as an item is written '<-a' (at character 36)"#
     );
 }
 

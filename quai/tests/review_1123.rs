@@ -203,14 +203,17 @@ fn a_cell_with_a_definition_and_its_query_is_a_query() {
 /// A session with no source stands on the bare root with the
 /// composing layer, as `qua` does, so a graft on demand of a literal
 /// answers. It stood on an empty JSON document with no layer, and
-/// refused what `qua` answers ("this host has none").
+/// refused what `qua` answers ("this host has none"). The line opens
+/// at the root: a line that opens with an expression head navigates
+/// nowhere, the document it grafted included (the user's ruling of
+/// 2026-12-22).
 #[test]
 fn a_session_with_no_source_grafts_a_literal() {
     let d = scratch("bare");
     let (said, err, ok) = quai(
         &d,
         &[],
-        "= \"{\\\"a\\\":[1,2]}\" | graft(json) | /a/*::\n= 2 + 3\n",
+        "^ | \"{\\\"a\\\":[1,2]}\" | graft(json) | /a/*::\n= 2 + 3\n",
     );
     assert!(ok, "{said:?}\n{err}");
     assert_eq!(said, ["1", "2", "5"], "{err}");

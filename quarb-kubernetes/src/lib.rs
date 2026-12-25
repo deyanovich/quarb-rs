@@ -32,7 +32,7 @@
 //! `docker exec <container> kubectl`.
 
 use quarb::temporal::parse_iso;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use serde_json::Value as Json;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -477,7 +477,10 @@ impl KubernetesAdapter {
             return Some(id);
         }
         let path = format!("{}/{name}", self.resources[res].list_path(ns));
-        let json = quarb::fetched_opt(self.call(&path), || format!("kubernetes: reading {path}"))?;
+        let json = quarb::fetched_opt(
+            || self.call(&path),
+            || format!("kubernetes: reading {path}"),
+        )?;
         let info = obj_info(&json, &self.resources[res])?;
         let parent = {
             let listings = self.listing_nodes.borrow();
@@ -536,7 +539,7 @@ impl KubernetesAdapter {
     }
 }
 
-impl AstAdapter for KubernetesAdapter {
+impl ArborAdapter for KubernetesAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -626,8 +629,27 @@ impl AstAdapter for KubernetesAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The resources of a cluster and of a namespace are a set under
+    /// their kinds' names, the objects of a kind a set under their
+    /// names, and an object's fields, with a namespace's own resources
+    /// beside them, a set under their names (spec: Digests, "The chain
+    /// and the nesting"). A map among the fields is the plain node and
+    /// a list a list.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root | Kind::Listing { .. } | Kind::Object { .. } => {
+                Some(quarb::adapter::ChildrenStand::Members)
+            }
+            _ => None,
+        }
+    }
+
     /// The object the node is, or stands in: its `metadata.uid`, which
-    /// tells it from an object of its name made after it.
+    /// tells it from an object of its name made after it. It is one
+    /// step, written as a step writes a name, so in quotes where a
+    /// bare name does not spell it (the user's ruling of 2026-12-23,
+    /// L123: "one that a source keeps as a single text is one step").
+    /// Until 0.80 the uid stood as the cluster writes it.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         let nodes = self.nodes.borrow();
         let mut at = Some(node);
@@ -635,7 +657,9 @@ impl AstAdapter for KubernetesAdapter {
         while let Some(id) = at {
             let n = &nodes[id.0 as usize];
             dpid = match &n.kind {
-                Kind::Object { key } => self.object(key).and_then(|info| info.uid.clone()),
+                Kind::Object { key } => self
+                    .object(key)
+                    .and_then(|info| info.uid.as_deref().map(quarb::step_name)),
                 _ => None,
             };
             if dpid.is_some() {
@@ -651,17 +675,24 @@ impl AstAdapter for KubernetesAdapter {
 
     /// `<resource>` on listings; the lowercased kind on objects
     /// (`<pod>`, `<replicaset>`); a field's value kind
-    /// (`<instant>` for timestamps).
+    /// (`<instant>` for timestamps, `<list>` for an array). A map
+    /// carries no trait: the container that holds its members under
+    /// names is a node and nothing more (the user's ruling of
+    /// 2026-12-22: "No trait for this container in the four formats
+    /// (JSON, YAML, TOML, CBOR, both readings), and in the Firebase,
+    /// Kubernetes and PDF readers alike"). It carried `map` until
+    /// 0.80, and an object the table does not know, which has no
+    /// kind to say, carried `object`.
     fn traits(&self, node: NodeId) -> Vec<String> {
         let t = match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Root => "cluster".to_string(),
             Kind::Listing { .. } => "resource".to_string(),
             Kind::Object { key } => match self.object(key) {
                 Some(info) => info.kind.to_lowercase(),
-                None => "object".to_string(),
+                None => return Vec::new(),
             },
             Kind::Field { value } => match value {
-                Field::Map(_) => "map",
+                Field::Map(_) => return Vec::new(),
                 Field::Array(_) => "list",
                 Field::Scalar(Value::Str(_)) => "string",
                 Field::Scalar(Value::Int(_) | Value::Float(_)) => "number",
@@ -784,6 +815,11 @@ impl AstAdapter for KubernetesAdapter {
     /// count), and `:::length` (element count for an array or
     /// map, character count for a string).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a keyed container carried until 0.80, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(|| quarb::adapter::keyed_trait_renamed("map"));
+        }
         // (the trait a list node carried until 0.79, for the
         // engine's note: KIND_RENAMED)
         if key == quarb::adapter::KINDS_RENAMED {

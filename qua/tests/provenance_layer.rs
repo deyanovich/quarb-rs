@@ -56,6 +56,15 @@ fn qua(dir: &Path, args: &[&str]) -> (String, String) {
     )
 }
 
+/// The ancestry digest of the node at `path`, by the node's own key:
+/// what its entry bears after `**`, and its record holds as
+/// `ancestry-digest`, where the run asks for it (spec: Digests).
+fn ancestry(dir: &Path, path: &str, source: &str) -> String {
+    let digest = plain(dir, &[&format!("{path} | :ancestry-digest"), source]);
+    assert_eq!(digest.len(), 64, "{path}: {digest}");
+    digest
+}
+
 fn plain(dir: &Path, args: &[&str]) -> String {
     let (out, err) = qua(dir, args);
     assert_eq!(err, "", "{args:?}");
@@ -79,23 +88,26 @@ fn a_line_a_field_under_each_result() {
             ]
         ),
         "%(t = \"Candide\"; a = \"Voltaire\"; n = 1)\n\
-         \x20   t  /lib/books/2::title#books/2\n\
-         \x20   a  /lib/authors/2::name#authors/2\n\
+         \x20   t  lib:/books/2::title#books/2\n\
+         \x20   a  lib:/authors/2::name#authors/2\n\
          \x20   n"
     );
     // a scalar result has one line, and a node its own
     assert_eq!(
         plain(&d, &["--prov", "/row[..2]::title", "lib.csv"]),
-        "The Iliad\n    /row[1]::title\nThe Odyssey\n    /row[2]::title"
+        "The Iliad\n    lib:/row[1]::title\n\
+         The Odyssey\n    lib:/row[2]::title"
     );
     assert_eq!(
         plain(&d, &["--prov", "/row[2]", "lib.csv"]),
-        "/row[2]\n    /row[2]"
+        "/row[2]\n    lib:/row[2]"
     );
     // an aggregate: every origin while they are few
     assert_eq!(
         plain(&d, &["--prov", "/row::pages @| sum", "lib.csv"]),
-        "1120\n    /row[1]::pages;/row[2]::pages;/row[3]::pages"
+        "1120\n    lib:/row[1]::pages;\
+         lib:/row[2]::pages;\
+         lib:/row[3]::pages"
     );
     // nested: a field of a record in a record, an item of a list
     assert_eq!(
@@ -108,9 +120,9 @@ fn a_line_a_field_under_each_result() {
             ]
         ),
         "%(b = %(t = \"The Iliad\"; p = \"560\"); gs = @(\"epic\"; \"x\"))\n\
-         \x20   b:t    /row[1]::title\n\
-         \x20   b:p    /row[1]::pages\n\
-         \x20   gs[1]  /row[1]::genre\n\
+         \x20   b:t    lib:/row[1]::title\n\
+         \x20   b:p    lib:/row[1]::pages\n\
+         \x20   gs[1]  lib:/row[1]::genre\n\
          \x20   gs[2]"
     );
     let _ = std::fs::remove_dir_all(&d);
@@ -150,13 +162,16 @@ fn the_answer_is_the_same_with_the_layer_and_without() {
 #[test]
 fn one_document_of_four_members() {
     let d = fixture("document");
-    let entry = |path: &str, field: &str, dpid: &str| {
+    let entry = |path: &str, field: &str, dpid: &str, digest: &str| {
         format!(
             "{{\"source\": \"lib\", \"path\": \"{path}\", \"field\": \"{field}\", \
-             \"instant\": null, \"instant-from\": null, \"dpid\": \"{dpid}\", \"claim\": null, \
+             \"instant\": null, \"instant-from\": null, \"dpid\": \"{dpid}\", \
+             \"node-digest\": null, \"ancestry-digest\": {digest}, \
+             \"subtree-digest\": null, \"claim\": null, \
              \"count\": null, \"at-most\": null, \"query\": null}}"
         )
     };
+    // (no digest in an entry of a run that asks for none)
     assert_eq!(
         plain(
             &d,
@@ -171,12 +186,34 @@ fn one_document_of_four_members() {
             "{{\"results\": [{{\"t\": \"Candide\", \"a\": \"Voltaire\", \"n\": 1}}], \
              \"provenance\": [{{\"t\": [{}], \"a\": [{}], \"n\": []}}], \
              \"mounts\": {{\"lib\": \"lib.db\"}}, \"diagnostics\": []}}",
-            entry("/books/2", "title", "books/2"),
-            entry("/authors/2", "name", "authors/2"),
+            entry("/books/2", "title", "books/2", "null"),
+            entry("/authors/2", "name", "authors/2", "null"),
         )
     );
-    // an apex mount stands in the table under the empty name, and a
-    // warning of the run is in the document as on standard error
+    // and the one that its switch asks for, in each
+    let of = |path: &str| format!("\"{}\"", ancestry(&d, path, "lib=lib.db"));
+    assert_eq!(
+        plain(
+            &d,
+            &[
+                "--prov",
+                "--ancestry-digest",
+                "--json",
+                "/lib/books/2 | %(t = ::title; a = ::author_id-->::name; n = 1)",
+                "lib=lib.db"
+            ]
+        ),
+        format!(
+            "{{\"results\": [{{\"t\": \"Candide\", \"a\": \"Voltaire\", \"n\": 1}}], \
+             \"provenance\": [{{\"t\": [{}], \"a\": [{}], \"n\": []}}], \
+             \"mounts\": {{\"lib\": \"lib.db\"}}, \"diagnostics\": []}}",
+            entry("/books/2", "title", "books/2", &of("/lib/books/2")),
+            entry("/authors/2", "name", "authors/2", &of("/lib/authors/2")),
+        )
+    );
+    // a source mounted alone stands in the table under the name its
+    // provenance writes, and a warning of the run is in the document
+    // as on standard error
     let (doc, err) = qua(
         &d,
         &[
@@ -186,7 +223,7 @@ fn one_document_of_four_members() {
             "lib.csv",
         ],
     );
-    assert!(doc.contains("\"mounts\": {\"\": \"lib.csv\"}"), "{doc}");
+    assert!(doc.contains("\"mounts\": {\"lib\": \"lib.csv\"}"), "{doc}");
     assert!(
         doc.contains("\"diagnostics\": [{\"severity\": \"warning\", \"code\": \"UNKNOWN_FIELD\""),
         "{doc}"
@@ -205,7 +242,7 @@ fn a_table_of_rows_in_the_document() {
         doc.starts_with(
             "{\"results\": [{\"title\": \"The Iliad\", \"genre\": \"epic\", \"pages\": 560}, \
              {\"title\": \"The Odyssey\", \"genre\": \"epic\", \"pages\": 430}], \
-             \"provenance\": [{\"title\": [{\"source\": null, \"path\": \"/row[1]\", \
+             \"provenance\": [{\"title\": [{\"source\": \"lib\", \"path\": \"/row[1]\", \
              \"field\": \"title\","
         ),
         "{doc}"
@@ -233,8 +270,10 @@ fn a_table_computed_whole_answers_its_list_at_every_cell() {
     let under: Vec<&str> = printed.lines().filter(|l| l.starts_with("    ")).collect();
     assert_eq!(
         under,
-        ["    /lib/authors/1#authors/1;/lib/authors/2#authors/2;\
-          /lib/books/1#books/1;/lib/books/2#books/2"],
+        ["    lib:/authors/1#authors/1;\
+          lib:/authors/2#authors/2;\
+          lib:/books/1#books/1;\
+          lib:/books/2#books/2"],
         "{printed}"
     );
     assert!(
@@ -242,9 +281,12 @@ fn a_table_computed_whole_answers_its_list_at_every_cell() {
         "the list stands under the table: {printed}"
     );
     let entry = |table: &str, key: u8| {
+        let digest = ancestry(&d, &format!("/lib/{table}/{key}"), "lib=lib.db");
         format!(
             "{{\"source\": \"lib\", \"path\": \"/{table}/{key}\", \"field\": null, \
              \"instant\": null, \"instant-from\": null, \"dpid\": \"{table}/{key}\", \
+             \"node-digest\": null, \"ancestry-digest\": \"{digest}\", \
+             \"subtree-digest\": null, \
              \"claim\": null, \"count\": null, \"at-most\": null, \"query\": null}}"
         )
     };
@@ -258,7 +300,10 @@ fn a_table_computed_whole_answers_its_list_at_every_cell() {
     let row = format!(
         "{{\"source\": {list}, \"target\": {list}, \"label\": {list}, \"directed\": {list}}}"
     );
-    let doc = plain(&d, &["--prov", "--json", query, "lib=lib.db"]);
+    let doc = plain(
+        &d,
+        &["--prov", "--ancestry-digest", "--json", query, "lib=lib.db"],
+    );
     assert!(
         doc.contains(&format!("\"provenance\": [{row}, {row}], \"mounts\"")),
         "{doc}"
@@ -276,8 +321,10 @@ fn a_table_computed_whole_answers_its_list_at_every_cell() {
                 "lib=lib.db"
             ]
         ),
-        "?/lib/authors/1#authors/1;/lib/authors/2#authors/2;\
-         /lib/books/1#books/1;/lib/books/2#books/2"
+        "?lib:/authors/1#authors/1;\
+         lib:/authors/2#authors/2;\
+         lib:/books/1#books/1;\
+         lib:/books/2#books/2"
     );
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -293,8 +340,10 @@ fn an_item_of_a_reordered_list_answers_its_own_entry() {
     let d = fixture("items");
     let entry = |row: u8| {
         format!(
-            "{{\"source\": null, \"path\": \"/row[{row}]\", \"field\": \"pages\", \
-             \"instant\": null, \"instant-from\": null, \"dpid\": null, \"claim\": null, \
+            "{{\"source\": \"lib\", \"path\": \"/row[{row}]\", \"field\": \"pages\", \
+             \"instant\": null, \"instant-from\": null, \"dpid\": null, \
+             \"node-digest\": null, \"ancestry-digest\": null, \
+             \"subtree-digest\": null, \"claim\": null, \
              \"count\": null, \"at-most\": null, \"query\": null}}"
         )
     };
@@ -357,9 +406,9 @@ fn a_node_among_the_values_is_a_node_under_the_layer() {
     );
     assert_eq!(
         plain(&d, &["--prov", query, "lib=lib.db"]),
-        "/lib/books/1\n    /lib/books/1#books/1\n\
-         /lib/books/2\n    /lib/books/2#books/2\n\
-         Homer\n    /lib/authors/1::name#authors/1"
+        "/lib/books/1\n    lib:/books/1#books/1\n\
+         /lib/books/2\n    lib:/books/2#books/2\n\
+         Homer\n    lib:/authors/1::name#authors/1"
     );
     // and in the document: the node as its locator, its own entry
     let doc = plain(&d, &["--prov", "--json", query, "lib=lib.db"]);
@@ -384,7 +433,10 @@ fn the_layer_is_refused_beside_csv_and_json_lines() {
             .unwrap();
         assert!(!out.status.success(), "{form}");
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("--prov shows the layer"), "{form}: {err}");
+        assert!(
+            err.contains("--prov shows the provenance layer under each result"),
+            "{form}: {err}"
+        );
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -416,7 +468,8 @@ fn the_stores_filter_stays_on_where_provenance_is_asked() {
     );
     assert_eq!(
         with,
-        "%(b = \"second\")\n    b  /notes/2::body\n%(b = \"fourth\")\n    b  /notes/4::body"
+        "%(b = \"second\")\n    b  lib:/notes/2::body\n\
+         %(b = \"fourth\")\n    b  lib:/notes/4::body"
     );
     assert_eq!(
         with,
@@ -445,7 +498,9 @@ fn the_stores_filter_stays_on_where_provenance_is_asked() {
 fn a_closing_count_names_what_it_counted() {
     let d = fixture("count");
     // a file: the walk's count, and the count of what a test kept
-    let whole = "3\n    /row[1];/row[2];/row[3]";
+    let whole = "3\n    lib:/row[1];\
+                 lib:/row[2];\
+                 lib:/row[3]";
     assert_eq!(plain(&d, &["--prov", "/row @| count", "lib.csv"]), whole);
     assert_eq!(
         plain(&d, &["--prov", "/row[..3] @| count", "lib.csv"]),
@@ -453,24 +508,30 @@ fn a_closing_count_names_what_it_counted() {
     );
     assert_eq!(
         plain(&d, &["--prov", "/row[::pages > 200] @| count", "lib.csv"]),
-        "2\n    /row[1];/row[2]"
+        "2\n    lib:/row[1];\
+         lib:/row[2]"
     );
     assert_eq!(
         plain(&d, &["--prov", "/row::title @| count", "lib.csv"]),
-        "3\n    /row[1]::title;/row[2]::title;/row[3]::title"
+        "3\n    lib:/row[1]::title;\
+         lib:/row[2]::title;\
+         lib:/row[3]::title"
     );
     // a store that counts by itself where nothing is asked of it
     assert_eq!(plain(&d, &["/lib/books/* @| count", "lib=lib.db"]), "3");
     assert_eq!(
         plain(&d, &["--prov", "/lib/books/* @| count", "lib=lib.db"]),
-        "3\n    /lib/books/1#books/1;/lib/books/2#books/2;/lib/books/3#books/3"
+        "3\n    lib:/books/1#books/1;\
+         lib:/books/2#books/2;\
+         lib:/books/3#books/3"
     );
     assert_eq!(
         plain(
             &d,
             &["--prov", "/lib/books/*[::year < 0] @| count", "lib=lib.db"]
         ),
-        "2\n    /lib/books/1#books/1;/lib/books/3#books/3"
+        "2\n    lib:/books/1#books/1;\
+         lib:/books/3#books/3"
     );
     // past the bound the sources are counted
     assert_eq!(
@@ -484,7 +545,7 @@ fn a_closing_count_names_what_it_counted() {
                 "lib=lib.csv"
             ]
         ),
-        "3\n    /lib×3"
+        "3\n    lib:/row×3"
     );
     let _ = std::fs::remove_dir_all(&d);
 }

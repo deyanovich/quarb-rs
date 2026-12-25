@@ -11,8 +11,14 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-quarb-json = { path = "../quarb-json", version = "0.79.0" }
+quarb-json = { path = "../quarb-json", version = "0.80.0" }
 # file order for a table's keys, as JSON and YAML keep it: without
 # the feature the crate's tables are sorted maps
 toml = { version = "1", features = ["preserve_order"] }
 serde_json.workspace = true
+# the reader's traits: a document is read by a visitor of our own
+serde = "1"
+
+[dev-dependencies]
+# the tests run queries over a parsed document
+quarb = { path = "../quarb", version = "0.80.0" }

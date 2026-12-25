@@ -24,10 +24,32 @@ fn shelf(tag: &str) -> (PathBuf, String) {
     (dir, path)
 }
 
+/// The command line of a run. A query that opens with an expression
+/// head reads no source, and the tool tells of one named beside it
+/// (SOURCE_UNREAD): such a query is run with none, the sources that
+/// follow it on the line left out.
+fn command_line<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let head = |a: &&str| {
+        let a = a.trim_start();
+        a.starts_with('=')
+            || ((a.starts_with("def ") || a.starts_with("macro ")) && quarb::opens_with_head(a))
+    };
+    // (an environment is no source: `sh=shell:`, `u=exec:DIR`)
+    let environment = |a: &str| a.contains("=shell:") || a.contains("=exec:");
+    match args.iter().rposition(head) {
+        Some(query) if args[query + 1..].iter().all(|a| !a.starts_with('-')) => {
+            let mut line = args[..=query].to_vec();
+            line.extend(args[query + 1..].iter().copied().filter(|a| environment(a)));
+            line
+        }
+        _ => args.to_vec(),
+    }
+}
+
 fn qua(args: &[&str]) -> String {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
         .env("QUARB_LOCALE", "C")
-        .args(args)
+        .args(command_line(args))
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -43,7 +65,7 @@ fn qua(args: &[&str]) -> String {
 #[test]
 fn the_aggregation_pipe_heads_a_quarqs_body() {
     let (_dir, f) = shelf("head");
-    let spliced = |body: &str| qua(&[&format!("= {body} | .f | ^/books/*::title | &$.f"), &f]);
+    let spliced = |body: &str| qua(&[&format!("^ | {body} | .f | ^/books/*::title | &$.f"), &f]);
     // the short form is the long one
     assert_eq!(spliced("q($_ @| count)"), "3");
     assert_eq!(spliced("q(@| count)"), "3");

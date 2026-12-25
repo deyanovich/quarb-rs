@@ -21,7 +21,7 @@
 //!
 //! **Target**: `kuzu:PATH` — the database directory.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_cypher::bt;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -340,9 +340,10 @@ impl KuzuAdapter {
             bt(&table),
             bt(&pk_col)
         );
-        let rows = quarb::fetched(self.query_v(&stmt, &pk), || {
-            format!("kuzu: reading the relationships of a {table} node")
-        });
+        let rows = quarb::fetched(
+            || self.query_v(&stmt, &pk),
+            || format!("kuzu: reading the relationships of a {table} node"),
+        );
         let mut out: Vec<(String, NodeId)> = rows
             .iter()
             .filter_map(|row| {
@@ -378,7 +379,7 @@ impl KuzuAdapter {
     }
 }
 
-impl AstAdapter for KuzuAdapter {
+impl ArborAdapter for KuzuAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -427,6 +428,16 @@ impl AstAdapter for KuzuAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// The tables are a set under their names, and a table's rows a
+    /// set under their primary keys, by which this reader names them
+    /// (spec: Digests, "The chain and the nesting").
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root | Kind::Table { .. } => Some(quarb::adapter::ChildrenStand::Members),
+            _ => None,
+        }
     }
 
     /// A node's table and primary key, `Author/Homer`: the store
@@ -492,12 +503,14 @@ impl AstAdapter for KuzuAdapter {
                 let index = *index;
                 let stmt = format!("MATCH (m:{}) RETURN count(m)", bt(&self.tables[index]));
                 drop(nodes);
-                let conn = quarb::fetched_opt(kuzu::Connection::new(&self.db), || {
-                    "kuzu: connecting".to_string()
-                })?;
-                let mut result = quarb::fetched_opt(conn.query(&stmt), || {
-                    format!("kuzu: counting table {}", self.tables[index])
-                })?;
+                let conn = quarb::fetched_opt(
+                    || kuzu::Connection::new(&self.db),
+                    || "kuzu: connecting".to_string(),
+                )?;
+                let mut result = quarb::fetched_opt(
+                    || conn.query(&stmt),
+                    || format!("kuzu: counting table {}", self.tables[index]),
+                )?;
                 result.next()?.first().map(cell_value)
             }
             (Kind::Entity { table, .. }, "table") => Some(Value::Str(table.clone())),
@@ -539,9 +552,10 @@ impl AstAdapter for KuzuAdapter {
             bt(table),
             bt(&pk)
         );
-        let rows = quarb::fetched_opt(self.query_v(&stmt, &value), || {
-            format!("kuzu: resolving into table {table}")
-        })?;
+        let rows = quarb::fetched_opt(
+            || self.query_v(&stmt, &value),
+            || format!("kuzu: resolving into table {table}"),
+        )?;
         match rows.first()?.first()? {
             kuzu::Value::Node(nv) => self.intern(nv),
             _ => None,

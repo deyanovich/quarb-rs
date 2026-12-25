@@ -314,7 +314,7 @@ fn rank_average_shares_the_mean() {
         &d,
         &["= @(7; 8; 8; 9) | rank(-a)"],
         "",
-        "error SYNTAX (query): parse error: 'rank' has no option '-a'; the signature: rank{value}(list?; -d|--desc --average) / rank{stream}(-d|--desc --average)",
+        "error SYNTAX (query): parse error: 'rank' has no option '-a'; the signature: rank{value}(list?; -d|--desc --average) / rank{stream}(-d|--desc --average) (at character 26)",
         false,
     );
     let _ = std::fs::remove_dir_all(&d);

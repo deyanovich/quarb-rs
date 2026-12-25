@@ -20,7 +20,7 @@
 use crate::{JqError, Translation};
 use quarb::diagnostic as d;
 use quarb::reflect::QueryArbor;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 /// Translate a Quarb query to a jq filter. A construct whose jq
 /// form answers otherwise is refused, the refusal naming `--lenient`
@@ -112,6 +112,19 @@ const NULL_TEST: &str = "a test that a key's value is null: jq's '== null' holds
      hold for an array or an object, whose value is null here; this path (an ordinal or a \
      predicate on one of its steps, or a wildcard before the last) has no short jq filter \
      that says so";
+
+/// The note of the first tolerated difference, read in the export
+/// direction (spec: Bridges, "a plain read of a key, where jq answers
+/// null for a key that is missing and the container for a key that
+/// holds one", and of the exporters "its constructs meet the same
+/// fates in the other direction"). The filter written for a read of
+/// a key is jq's own read, which is no exact form: over a shelf with
+/// one book that lacks the key, `/books/*/read::` answers four
+/// values and `.books[].read` five. It was written with nothing
+/// said, where `jq2quarb` tells the same difference of the same pair
+/// (the review of 2026-12-17, bridges-sql W-2; lang's reading of
+/// 2026-12-21: on every plain read of a key, once a query).
+pub const KEY_READ_NOTE: &str = "key read: the filter and the query agree where a key holds a scalar; for a key that is missing jq answers null and the query nothing, and for a key that holds an array or an object jq answers the container and the query null";
 
 struct Exporter {
     arbor: QueryArbor,
@@ -436,8 +449,15 @@ impl Exporter {
 
     fn branch(&mut self, b: NodeId) -> Result<String, JqError> {
         let mut out = String::new();
+        let mut reads_a_key = false;
         for step in self.kids(b, "step") {
+            // (a step by a name that is no list's place: a key)
+            reads_a_key |= self.prop_s(step, "matcher-kind") == "name"
+                && quarb::item_index(&self.prop_s(step, "matcher")).is_none();
             out.push_str(&self.step(step)?);
+        }
+        if reads_a_key && !self.notes.iter().any(|n| n == KEY_READ_NOTE) {
+            self.notes.push(KEY_READ_NOTE.into());
         }
         // a branch's own chain of fields after its projection
         // (`/a::head:year || /b::title`) has no translation here
@@ -487,6 +507,24 @@ impl Exporter {
                 "index" | "range" => {
                     if !positional.is_empty() {
                         return Err(JqError::Unsupported("stacked ordinal predicates".into()));
+                    }
+                    // An ordinal after a condition counts among the
+                    // nodes the condition kept, and the index is
+                    // written into the step's own brackets, before
+                    // any `select`: `[cond][1]` came out as the text
+                    // of `[1][cond]`, the first item if it passes,
+                    // where the query asks the first that passes.
+                    // jq's form collects first, `[.books[] |
+                    // select(c)][0]`, around the path so far, which a
+                    // step does not write. (The review of 2026-12-17,
+                    // bridges-sql B-EJ1.)
+                    if !selects.is_empty() {
+                        return Err(JqError::Unsupported(
+                            "an ordinal after a condition on one step ('[cond][n]': jq \
+                             indexes the array before it selects; in jq the selection is \
+                             collected first, '[.items[] | select(...)][0]')"
+                                .into(),
+                        ));
                     }
                     positional = self.positional(p)?;
                 }
@@ -858,9 +896,19 @@ impl Exporter {
                 if let Some(p) = self.kid(o, "projection")
                     && !(self.prop_s(p, "kind") == "property" && self.prop(p, "key").is_none())
                 {
-                    return Err(JqError::Unsupported(
-                        "a named projection in a predicate (JSON fields are child steps)".into(),
-                    ));
+                    // (the message said "in a predicate" wherever
+                    // the read stood, after a pipe too: `/books/* |
+                    // ::price`. Lang's finding of 2026-12-21.)
+                    let what = match (self.prop_s(p, "kind").as_str(), self.prop(p, "key")) {
+                        ("property", Some(key)) => format!(
+                            "the named projection '::{key}' (a JSON field is a child step: \
+                             write it as one, '/{key}::')"
+                        ),
+                        _ => "a projection other than the node's value, '::' (jq reads a \
+                              JSON value and nothing beside it)"
+                            .to_string(),
+                    };
+                    return Err(JqError::Unsupported(what));
                 }
                 Ok(if out.is_empty() { ".".into() } else { out })
             }
@@ -928,7 +976,22 @@ impl Exporter {
                     // jq writes for `[…]`
                     "@" => format!("[{input}]"),
                     "count" => format!("[{input}] | length"),
-                    "sum" => format!("[{input}] | add"),
+                    // jq's `add` joins texts, where `@| sum` adds a
+                    // text that writes a number and passes over one
+                    // that writes none: `/t/*:: @| sum` over
+                    // ["3","4"] is 7 here and "34" in jq. No readable
+                    // jq says the sum, so it is refused naming
+                    // `--lenient`, as the extremes are. (It was
+                    // written with nothing said. Lang's finding J4
+                    // of 2026-12-18.)
+                    "sum" => {
+                        self.differs(
+                            d::SUM_NOT_TRANSLATED,
+                            "sum: jq's add joins texts, where Quarb's sum adds a text that \
+                             writes a number and passes over one that writes none",
+                        )?;
+                        format!("[{input}] | add")
+                    }
                     extreme @ ("min" | "max") => {
                         self.differs(
                             d::EXTREME_NOT_TRANSLATED,

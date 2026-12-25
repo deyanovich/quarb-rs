@@ -20,7 +20,7 @@
 //! [account]`. Named databases route via `x-goog-request-params`;
 //! the adapter sends it always.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use serde_json::{Value as Json, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -175,10 +175,16 @@ struct Node {
 }
 
 /// A Datastore database, exposed as an arbor.
+/// The service's address.
+const ENDPOINT: &str = "https://datastore.googleapis.com";
+
 pub struct DatastoreAdapter {
     project: String,
     database: String,
     token: String,
+    /// The service's address: Google's, and in this crate's tests a
+    /// listener on this machine.
+    endpoint: String,
     nodes: RefCell<Vec<Node>>,
     /// (kind, key) → properties.
     #[allow(clippy::type_complexity)]
@@ -217,10 +223,19 @@ impl DatastoreAdapter {
                 .find_map(|kv| kv.strip_prefix("account=").map(str::to_string))
         });
         let token = gcp_token(account.as_deref()).map_err(DatastoreError::Api)?;
-        let adapter = DatastoreAdapter {
+        let adapter = DatastoreAdapter::at(ENDPOINT, project, database, token);
+        adapter.kinds()?; // probe
+        Ok(adapter)
+    }
+
+    /// The adapter over a database of the service at `endpoint`,
+    /// nothing asked of it yet.
+    fn at(endpoint: &str, project: &str, database: String, token: String) -> Self {
+        DatastoreAdapter {
             project: project.to_string(),
             database,
             token,
+            endpoint: endpoint.to_string(),
             nodes: RefCell::new(vec![Node {
                 kind: Kind::Root,
                 name: None,
@@ -230,9 +245,7 @@ impl DatastoreAdapter {
             entities: RefCell::new(HashMap::new()),
             entity_nodes: RefCell::new(HashMap::new()),
             kind_nodes: RefCell::new(HashMap::new()),
-        };
-        adapter.kinds()?; // probe
-        Ok(adapter)
+        }
     }
 
     /// A human-readable locator: `/kind/key`.
@@ -263,10 +276,7 @@ impl DatastoreAdapter {
     }
 
     fn run_query(&self, query: Json) -> Result<Json, DatastoreError> {
-        let url = format!(
-            "https://datastore.googleapis.com/v1/projects/{}:runQuery",
-            self.project
-        );
+        let url = format!("{}/v1/projects/{}:runQuery", self.endpoint, self.project);
         let mut body = json!({"query": query});
         if !self.database.is_empty() {
             body["databaseId"] = json!(self.database);
@@ -316,8 +326,14 @@ impl DatastoreAdapter {
         id
     }
 
-    /// A kind's entities via runQuery, following cursors.
-    fn list_entities(&self, parent: NodeId, kind: &str) -> Vec<NodeId> {
+    /// A kind's entities via runQuery, following cursors. `None`
+    /// where a query fails, the first or a later one: the listing is
+    /// refused in words ([`quarb::fetched_opt`]: "a failed read never
+    /// answers as an empty one"), and the caller returns before it
+    /// caches. (A failed query ended the loop: the kind was empty, or
+    /// cut where the failure fell, cached so, with no word said. The
+    /// review of 2026-12-17.)
+    fn list_entities(&self, parent: NodeId, kind: &str) -> Option<Vec<NodeId>> {
         let mut ids = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
@@ -325,7 +341,10 @@ impl DatastoreAdapter {
             if let Some(c) = &cursor {
                 q["startCursor"] = json!(c);
             }
-            let Ok(resp) = self.run_query(q) else { break };
+            let resp = quarb::fetched_opt(
+                || self.run_query(q),
+                || format!("datastore: listing the entities of kind {kind}"),
+            )?;
             let batch = resp.pointer("/batch");
             if let Some(results) = batch
                 .and_then(|b| b.pointer("/entityResults"))
@@ -343,19 +362,7 @@ impl DatastoreAdapter {
                         .and_then(|v| v.as_object())
                         .map(|m| m.iter().map(|(k, v)| (k.clone(), decode(v))).collect())
                         .unwrap_or_default();
-                    self.entities
-                        .borrow_mut()
-                        .insert((k.clone(), key.clone()), props);
-                    let id = self.push_node(
-                        Kind::Entity {
-                            kind: k.clone(),
-                            key: key.clone(),
-                        },
-                        Some(key.clone()),
-                        Some(parent),
-                    );
-                    self.entity_nodes.borrow_mut().insert((k, key), id);
-                    ids.push(id);
+                    ids.push(self.intern_entity(k, key, props, parent));
                 }
             }
             let more = batch
@@ -370,7 +377,38 @@ impl DatastoreAdapter {
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
         }
-        ids
+        Some(ids)
+    }
+
+    /// The node of the entity `(kind, key)`, made under `parent`
+    /// with `props` where the entity is not known yet. A listing
+    /// that fails at a later page is left unkept and read again by
+    /// the next run, and an entity of its earlier pages keeps its
+    /// node then. (Each reading made a node: the entity was two
+    /// nodes, the one a reference had found and the one under the
+    /// kind. The cloud review of 2026-12-18.)
+    fn intern_entity(
+        &self,
+        kind: String,
+        key: String,
+        props: Vec<(String, Prop)>,
+        parent: NodeId,
+    ) -> NodeId {
+        let at = (kind, key);
+        if let Some(&id) = self.entity_nodes.borrow().get(&at) {
+            return id;
+        }
+        self.entities.borrow_mut().insert(at.clone(), props);
+        let id = self.push_node(
+            Kind::Entity {
+                kind: at.0.clone(),
+                key: at.1.clone(),
+            },
+            Some(at.1.clone()),
+            Some(parent),
+        );
+        self.entity_nodes.borrow_mut().insert(at, id);
+        id
     }
 
     /// The node for `(kind, key)`, loading its kind if needed.
@@ -397,7 +435,7 @@ impl DatastoreAdapter {
     }
 }
 
-impl AstAdapter for DatastoreAdapter {
+impl ArborAdapter for DatastoreAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -424,7 +462,14 @@ impl AstAdapter for DatastoreAdapter {
         };
         let ids = match plan {
             Plan::Root => {
-                let kinds = self.kinds().unwrap_or_default();
+                // (refused and left uncached: a listing of the kinds
+                // that failed was a database with no kind in it)
+                let Some(kinds) = quarb::fetched_opt(
+                    || self.kinds(),
+                    || "datastore: listing the kinds".to_string(),
+                ) else {
+                    return Vec::new();
+                };
                 kinds
                     .into_iter()
                     .map(|k| {
@@ -438,7 +483,10 @@ impl AstAdapter for DatastoreAdapter {
                     })
                     .collect()
             }
-            Plan::KindDir(name) => self.list_entities(node, &name),
+            Plan::KindDir(name) => match self.list_entities(node, &name) {
+                Some(ids) => ids,
+                None => return Vec::new(),
+            },
             Plan::Entity => {
                 let props = self.props_of(node).unwrap_or_default();
                 props
@@ -489,6 +537,19 @@ impl AstAdapter for DatastoreAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The kinds are a set under their names, a kind's entities a set
+    /// under their keys, and an entity's properties a set under their
+    /// names (spec: Digests, "The chain and the nesting"): the same
+    /// data in the store and in a JSON file nests alike.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root | Kind::KindDir { .. } | Kind::Entity { .. } => {
+                Some(quarb::adapter::ChildrenStand::Members)
+            }
+            _ => None,
+        }
+    }
+
     /// The entity the node is, or stands in: its kind and its key, an
     /// entity with ancestors by the whole key path, as the store
     /// identifies it. The project and the database are the mount's.
@@ -517,8 +578,14 @@ impl AstAdapter for DatastoreAdapter {
         }
     }
 
-    /// `<kind>`, `<entity>`, `<key>`, `<list>`, `<map>`, or the
-    /// scalar's JSON kind.
+    /// `<kind>`, `<entity>`, `<key>`, `<list>`, or the scalar's JSON
+    /// kind. An entity that is a property's value carries no trait: the
+    /// container that holds its members under names is a node and
+    /// nothing more, so its kind reads `node` and `<!*>` selects it
+    /// (the user's ruling of 2026-12-22, AT9: "In quarb, arrays are
+    /// @-prefixed, scalars are properties, and objects are nodes",
+    /// which lang reads as of the container and of no format). It
+    /// carried `map` until 0.80. An entity of a kind keeps `<entity>`.
     fn traits(&self, node: NodeId) -> Vec<String> {
         let t = match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Root => "database",
@@ -527,7 +594,7 @@ impl AstAdapter for DatastoreAdapter {
             Kind::Field { value } => match value {
                 Prop::Key(..) => "key",
                 Prop::Array(_) => "list",
-                Prop::Entity(_) => "map",
+                Prop::Entity(_) => return Vec::new(),
                 Prop::Scalar(Value::Str(_)) => "string",
                 Prop::Scalar(Value::Int(_) | Value::Float(_)) => "number",
                 Prop::Scalar(Value::Bool(_)) => "boolean",
@@ -573,6 +640,11 @@ impl AstAdapter for DatastoreAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a keyed container carried until 0.80, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(|| quarb::adapter::keyed_trait_renamed("map"));
+        }
         // (the trait a list node carried until 0.79, for the
         // engine's note: KIND_RENAMED)
         if key == quarb::adapter::KINDS_RENAMED {
@@ -694,5 +766,237 @@ mod tests {
         // ...but hold distinct identities, so neither map entry
         // overwrites the other.
         assert_ne!(a.1, b.1);
+    }
+
+    /// A service on this machine: it answers the requests in the
+    /// order they come, each with the next status and body of
+    /// `script`, and any request past the script with a status 500.
+    fn service(script: Vec<(u16, String)>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut script = script.into_iter();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                // the request: its head, then the body its length names
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut wanted: Option<usize> = None;
+                loop {
+                    let n = match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    request.extend_from_slice(&chunk[..n]);
+                    if wanted.is_none()
+                        && let Some(i) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let head = String::from_utf8_lossy(&request[..i]).to_ascii_lowercase();
+                        let body: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        wanted = Some(i + 4 + body);
+                    }
+                    if wanted.is_some_and(|w| request.len() >= w) {
+                        break;
+                    }
+                }
+                let (status, body) = script.next().unwrap_or((500, String::new()));
+                let response = format!(
+                    "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    if status == 200 {
+                        "OK"
+                    } else {
+                        "Internal Server Error"
+                    },
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn count(query: &str, a: &impl quarb::ArborAdapter) -> Result<String, String> {
+        match quarb::run(query, a) {
+            Ok(quarb::QueryResult::Values(vs)) => Ok(vs
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")),
+            Ok(other) => Err(format!("{other:?}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn ok(body: Json) -> (u16, String) {
+        (200, body.to_string())
+    }
+
+    fn kinds() -> (u16, String) {
+        ok(json!({"batch": {"entityResults": [
+            {"entity": {"key": {"path": [{"kind": "__kind__", "name": "Poet"}]}}},
+        ]}}))
+    }
+
+    fn poet(name: &str, work: &str) -> Json {
+        json!({"entity": {
+            "key": {"path": [{"kind": "Poet", "name": name}]},
+            "properties": {"work": {"stringValue": work}},
+        }})
+    }
+
+    /// A kind whose listing fails at a later query is refused in
+    /// words, and what the queries before it held is no answer: the
+    /// next run asks again and has the kind whole. (A failed query
+    /// ended the loop: the kind was cut where the failure fell, kept
+    /// so for as long as the mount lived, with no word said. The
+    /// review of 2026-12-17.)
+    #[test]
+    fn a_listing_that_fails_at_a_later_query_is_refused_and_asked_again() {
+        let first = json!({"batch": {
+            "entityResults": [poet("homer", "Iliad")],
+            "moreResults": "NOT_FINISHED",
+            "endCursor": "c1",
+        }});
+        let a = DatastoreAdapter::at(
+            &service(vec![
+                kinds(),
+                ok(first.clone()),
+                (500, String::new()),
+                ok(first),
+                ok(json!({"batch": {
+                    "entityResults": [poet("dante", "Commedia")],
+                    "moreResults": "NO_MORE_RESULTS",
+                }})),
+            ]),
+            "p",
+            String::new(),
+            "t".to_string(),
+        );
+        let e = count("/Poet/* @| count", &a).unwrap_err();
+        assert!(
+            e.contains("datastore: listing the entities of kind Poet") && e.contains("500"),
+            "{e}"
+        );
+        assert_eq!(count("/Poet/* @| count", &a).as_deref(), Ok("2"));
+        assert_eq!(count("/Poet/*/work::", &a).as_deref(), Ok("Iliad Commedia"));
+    }
+
+    /// One that fails at its first query is no empty kind, and a
+    /// listing of the kinds that fails is no database with no kind
+    /// in it.
+    #[test]
+    fn a_listing_that_fails_at_its_first_query_is_no_empty_answer() {
+        let a = DatastoreAdapter::at(
+            &service(vec![
+                (500, String::new()),
+                kinds(),
+                (500, String::new()),
+                ok(json!({"batch": {"entityResults": [poet("homer", "Iliad")]}})),
+            ]),
+            "p",
+            String::new(),
+            "t".to_string(),
+        );
+        let e = count("/* @| count", &a).unwrap_err();
+        assert!(
+            e.contains("datastore: listing the kinds") && e.contains("500"),
+            "{e}"
+        );
+        let e = count("/Poet/* @| count", &a).unwrap_err();
+        assert!(
+            e.contains("datastore: listing the entities of kind Poet") && e.contains("500"),
+            "{e}"
+        );
+        assert_eq!(count("/Poet/* @| count", &a).as_deref(), Ok("1"));
+    }
+
+    /// An entity that is a property's value carries no trait: it is a
+    /// node and nothing more, so its kind reads `node`, a word that is
+    /// no trait, and `<!*>` selects it (the user's ruling of
+    /// 2026-12-22, AT9: "In quarb, arrays are @-prefixed, scalars are
+    /// properties, and objects are nodes", which lang reads as of the
+    /// container and of no format). A list keeps `list`, a scalar its
+    /// type, and an entity of a kind `entity`. It carried `map` until
+    /// 0.80: `:kind` answered "map", `<map>` selected it and `<!*>`
+    /// selected nothing.
+    #[test]
+    fn an_embedded_entity_carries_no_trait() {
+        let a = DatastoreAdapter::at(
+            &service(vec![
+                kinds(),
+                ok(json!({"batch": {"entityResults": [{"entity": {
+                    "key": {"path": [{"kind": "Poet", "name": "homer"}]},
+                    "properties": {
+                        "shelf": {"entityValue": {"properties": {
+                            "title": {"stringValue": "Iliad"},
+                            "lines": {"integerValue": "15693"},
+                        }}},
+                        "authors": {"arrayValue": {"values": [
+                            {"stringValue": "Homer"},
+                            {"entityValue": {"properties": {
+                                "name": {"stringValue": "Herodotus"},
+                            }}},
+                        ]}},
+                    },
+                }}]}})),
+            ]),
+            "p",
+            String::new(),
+            "t".to_string(),
+        );
+        let run = |q: &str| match quarb::run(q, &a).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect::<Vec<_>>(),
+            quarb::QueryResult::Nodes(ns) => ns.iter().map(|n| a.locator(*n)).collect(),
+        };
+        // an entity under a property and an entity in an array
+        for map in ["/Poet/homer/shelf", "/Poet/homer/authors/2"] {
+            assert_eq!(
+                run(&format!("{map} | @(:kind; :traits)")),
+                [r#"@("node"; @())"#],
+                "{map}"
+            );
+        }
+        assert_eq!(
+            run("//*<!*>"),
+            ["/Poet/homer/shelf", "/Poet/homer/authors/2"]
+        );
+        // a list keeps `list`, a scalar its type, an entity of a kind its
+        // word
+        assert_eq!(
+            run("/Poet/homer/authors | @(:kind; :traits)"),
+            [r#"@("list"; @("list"))"#]
+        );
+        assert_eq!(
+            run("/Poet/homer/shelf/* | @(:kind; :traits)"),
+            [r#"@("string"; @("string"))"#, r#"@("number"; @("number"))"#]
+        );
+        assert_eq!(
+            run("/Poet/homer | @(:kind; :traits)"),
+            [r#"@("entity"; @("entity"))"#]
+        );
+        // the old word and the kind's word are no traits
+        assert_eq!(run("//*<map> @| count"), ["0"]);
+        assert_eq!(run("//*<node> @| count"), ["0"]);
+        // How the nodes hold their children (spec: Digests, "The chain
+        // and the nesting"): the catalog, its collection and the
+        // document are sets under their names; a map among the fields
+        // and a list say nothing.
+        let top = a.children(a.root())[0];
+        let document = a.children(top)[0];
+        for node in [a.root(), top, document] {
+            assert_eq!(
+                a.children_stand(node),
+                Some(quarb::adapter::ChildrenStand::Members)
+            );
+        }
+        for field in a.children(document) {
+            assert_eq!(a.children_stand(field), None);
+        }
     }
 }

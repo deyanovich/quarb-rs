@@ -99,7 +99,7 @@ fn nfmt_says_what_it_cannot_do() {
     assert_eq!(
         refused(&d, &["= 1234567 | nfmt(xx)"]),
         "error REFUSED (query): refused: nfmt: no number format for locale \"xx\" (shipped: \
-         en, zh, es, ar, pt, ru, ja, de, fr, tr, it)"
+         en, zh, es, ar, pt, ru, ja, de, fr, tr, it, hr)"
     );
     // a topic with no numeric reading is null, with the library's
     // warning
@@ -205,7 +205,7 @@ fn save_writes_an_archive_of_the_files() {
     // it refuses to overwrite, as --save does for a .json file
     assert_eq!(
         refused(&d, &["--save", "site.zip", SECTIONS, "text:poem.md"]),
-        "Error: site.zip already exists (refusing to overwrite)"
+        "error REFUSED (save): refused: site.zip already exists: --overwrite replaces it"
     );
     // a reproducible run stamps the epoch: the same bytes twice
     for name in ["a.tar.gz", "b.tar.gz"] {
@@ -244,7 +244,9 @@ fn save_writes_a_directory_of_the_files() {
     // the directory is made by the save: one that exists is refused
     assert_eq!(
         refused(&d, &["--save", "out/", SECTIONS, "text:poem.md"]),
-        "Error: out/ already exists (refusing to overwrite)"
+        "error REFUSED (save): refused: out/ is a directory, and a directory is never replaced: \
+         --overwrite replaces a file, an archive or a table; take the directory away to save \
+         there"
     );
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -320,7 +322,7 @@ fn save_refuses_what_is_no_file() {
         for name in ["no.zip", "no/"] {
             assert_eq!(
                 refused(&d, &["--save", name, query, "text:poem.md"]),
-                format!("Error: --save {name}: {why}"),
+                format!("error REFUSED (save): refused: --save {name}: {why}"),
                 "{query}"
             );
             assert!(!d.join(name).exists(), "{name} was written for {query}");

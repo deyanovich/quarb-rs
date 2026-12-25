@@ -1,12 +1,12 @@
 //! The adapter surface: how a data source plugs into the engine.
 //!
 //! The live methods — those the engine currently drives — are
-//! the navigation set ([`root`](AstAdapter::root),
-//! [`children`](AstAdapter::children), [`name`](AstAdapter::name),
-//! [`parent`](AstAdapter::parent)) plus the projection set
-//! ([`traits`](AstAdapter::traits), [`property`](AstAdapter::property),
-//! [`default_value`](AstAdapter::default_value),
-//! [`metadata`](AstAdapter::metadata)). The projection methods have
+//! the navigation set ([`root`](ArborAdapter::root),
+//! [`children`](ArborAdapter::children), [`name`](ArborAdapter::name),
+//! [`parent`](ArborAdapter::parent)) plus the projection set
+//! ([`traits`](ArborAdapter::traits), [`property`](ArborAdapter::property),
+//! [`default_value`](ArborAdapter::default_value),
+//! [`metadata`](ArborAdapter::metadata)). The projection methods have
 //! defaults, so an adapter can implement only what its domain
 //! supports. The reference cluster (`->`, `<-`, `-->`, `<--`,
 //! `=>`), the search fast paths and provenance are documented on
@@ -86,6 +86,31 @@ pub fn header_names(header: &[String], within: Option<&str>) -> Vec<String> {
     names
 }
 
+/// The mount option that names the row of a tabular source's header
+/// (the user's ruling of 2026-12-22, "L107: agreed: 1(a) (how about
+/// ?headerrow=2)"). Its spelling is still his to strike, `headerrow`
+/// or `header-row`, so it is written here and nowhere else: the
+/// opener matches the option through this, and the readers' refusals
+/// name it through this.
+pub const HEADER_ROW_OPTION: &str = "headerrow";
+
+/// The row the header-row option names: a whole number counted from
+/// one, the row as the source counts it (a sheet's row, a delimited
+/// file's line, empty ones counted). Anything else is refused in
+/// words that name the option and say what it takes; the value is
+/// not written, as no refusal of an option writes one. One reading
+/// for the delimited files and the workbooks.
+pub fn header_row(value: &str) -> Result<usize, String> {
+    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    match value.parse::<usize>() {
+        Ok(row) if digits && row > 0 => Ok(row),
+        _ => Err(format!(
+            "{HEADER_ROW_OPTION}= takes the number of the row that holds the header, counted \
+             from one, as in ?{HEADER_ROW_OPTION}=3"
+        )),
+    }
+}
+
 /// The zero-based index a list item's name stands for, when the name
 /// is an ordinal as [`item_name`] writes it (`"1"` the first; `"0"`,
 /// `"01"` and `"+1"` name nothing).
@@ -112,10 +137,12 @@ pub struct NodeId(pub u64);
 pub struct Provenance {
     /// The name of the mount the node was read from, none under an
     /// apex mount (the user's ruling of 2026-12-05, D19). The mount
-    /// answers it and no adapter does, with one exception: a node a
-    /// model elevates answers its derivation
-    /// ([`derivation_source`]). Until 0.78 it was the document, the
-    /// file, the store or the page as the innermost layer wrote it.
+    /// answers it and no adapter does. A node that a model elevates
+    /// was read from no mount: it answers the sources of the value it
+    /// was made from ([`ArborAdapter::elevated_from`]), and until 0.80
+    /// it answered a derivation, the word `model` and its container.
+    /// Until 0.78 the source was the document, the file, the store or
+    /// the page as the innermost layer wrote it.
     pub source: Option<String>,
     /// The node's path under its mount: its locator path
     /// ([`crate::locator_path`]), the file one step among the others
@@ -157,6 +184,26 @@ pub struct Provenance {
     /// level of a query: the text of the query before it, which
     /// returns the data points when it is run.
     pub query: Option<String>,
+    /// The digests of the node the entry names (spec: Digests), each
+    /// as a digest is written, 64 hexadecimal characters: the node
+    /// digest, the ancestry digest and the subtree digest. An entry
+    /// bears the ones the run asked for and no other (the user's
+    /// ruling of 2026-12-23: "--prov writes no digest; we should have
+    /// separate --ancestor-digest, --node-digest, and
+    /// --subtree-digest"; the first is `--ancestry-digest`, the
+    /// digest's ruled name). The engine says them where an entry is
+    /// made for a reader, the provenance string, the record forms
+    /// and the layer, and nowhere else: no adapter says one and no
+    /// layer fills one, so a read of `:source` or `:instant` takes
+    /// no digest. `None` where the run did not ask, where the node
+    /// (for the ancestry digest, a node above it; for the subtree
+    /// digest, a node beneath it) has no node digest, and on an
+    /// entry that stands for many. Through the working pins of 0.80
+    /// an entry bore its ancestry digest always, after `##` and the
+    /// word `sha256:`.
+    pub node_digest: Option<String>,
+    pub ancestry_digest: Option<String>,
+    pub subtree_digest: Option<String>,
     /// Whether the node is the root of a document of its own inside
     /// its source: a file of a directory. A reference written at it or
     /// beneath it is relative to it, so `searching.html` in
@@ -170,14 +217,11 @@ pub struct Provenance {
     pub document: bool,
 }
 
-/// The source a node that a model elevates answers: its derivation,
-/// `model:/CONTAINER`. Such a node was read from no mount.
-pub fn derivation_source(container: &str) -> String {
-    format!("model:/{container}")
-}
-
-/// Whether `source` is a derivation ([`derivation_source`]) and so
-/// no mount's name.
+/// Whether `source` is a derivation, `model:/CONTAINER`, the source
+/// that a node a model elevates answered until 0.80. No adapter says
+/// one since (the user's ruling of 2026-12-23: such a node answers
+/// the sources of the value it was made from), and the one reader
+/// left is the arm of [`Provenance::locator`] that wrote it.
 fn is_derivation(source: &str) -> bool {
     source.starts_with("model:/")
 }
@@ -228,6 +272,9 @@ impl Provenance {
             count: self.count,
             at_most: self.at_most,
             query: self.query,
+            node_digest: self.node_digest,
+            ancestry_digest: self.ancestry_digest,
+            subtree_digest: self.subtree_digest,
             document: self.document,
         }
     }
@@ -238,12 +285,6 @@ impl Provenance {
             && self.instant.is_none()
             && self.dpid.is_none()
             && self.claim.is_none()
-    }
-
-    /// Whether the source is a derivation ([`derivation_source`]):
-    /// the node was read from no mount, and no mount names it.
-    pub fn is_derived(&self) -> bool {
-        self.source.as_deref().is_some_and(is_derivation)
     }
 
     /// The node's locator: the source and the path together,
@@ -273,46 +314,114 @@ impl Provenance {
     /// there. Until 0.78 the line ended in `;+N`, the number of the
     /// origins it did not name (the user's ruling of 2026-12-05, D3).
     pub fn canonical_list(entries: &[Provenance]) -> Option<String> {
-        // Entries that write alike are one in the text.
+        // Two entries that name one place and write alike are one in
+        // the text: one datum has one entry before the writer sees
+        // the list, so this drops nothing of a value's own origins.
+        // Entries that name no place, digests alone, are each
+        // written, alike or not: two data points of one content are
+        // two entries (spec: Provenance of a Value, "Every entry
+        // stands in the line"), as a provenance layer with structure
+        // holds two records.
         let mut parts: Vec<String> = Vec::new();
-        for c in entries.iter().filter_map(|e| e.canonical()) {
-            let c = c.trim_start_matches('?').to_string();
-            if !parts.contains(&c) {
+        for e in entries {
+            let Some(c) = e.written() else { continue };
+            if !e.has_place() || !parts.contains(&c) {
                 parts.push(c);
             }
         }
         if parts.is_empty() {
             return None;
         }
-        Some(format!("?{}", parts.join(";")))
+        // (one question mark, before the first entry, where the
+        // entries name a place: it is the source's mark, and a list
+        // of entries that name none, digests alone, has none)
+        let placed = entries.iter().any(|e| e.has_place());
+        Some(format!(
+            "{}{}",
+            if placed { "?" } else { "" },
+            parts.join(";")
+        ))
     }
 
     /// The provenance string, made for a reader (spec: Data
     /// Provenance; the term is the user's of 2026-12-09, "a
-    /// ?-prefixed compact representation of the provenance fields"):
-    /// `?` and the node's locator, then the instant after `@` and the
-    /// identifier after `#`, a component the node cannot answer
-    /// absent from it, `?/lib/books/2@2026-07-28T14:00:00Z#books/2`.
-    /// The instant is in Quarb's dashed-extended display form.
-    /// `None` where nothing is known, the locator neither.
+    /// ?-prefixed compact representation of the provenance fields").
+    /// It is its parts, each after its mark (the user's ruling of
+    /// 2026-12-23: "a string composed of
+    /// {source}{dpid}{instant}{digests}, and each component is
+    /// identified by a prefix - ?, #, @, *, **, ***"): `?` and the
+    /// place, `@` and the instant, `#` and the identifier, `*` and
+    /// the node digest, `**` and the ancestry digest, `***` and the
+    /// subtree digest, in that order, a part the entry does not hold
+    /// absent with its mark:
+    /// `?lib:/books/2::title@2026-07-28T14:00:00Z#books/2**9bc0…`.
     ///
-    /// Until 0.78 the line was `?src@ts#dpid` in kaiv's grammar, the
-    /// source as the innermost layer wrote it and no path. The kaiv
-    /// export writes kaiv's own line, from the components.
+    /// The place is the source's name, a colon and the node's path
+    /// under its source, then the property of a value's entry as a
+    /// query writes it ("I like the ?model:/books syntax better as
+    /// it is independent of the way the source was mounted"). A
+    /// source mounted alone is named as one mounted under a name is,
+    /// by the name the run gives it ([`crate::Run::apex_source`]);
+    /// where the run gives none the path stands alone, `?/books/2`.
+    /// An entry that names no place, a layer of digests alone, has
+    /// no question mark: `@2026-07-28T14:00:00Z**9bc0…`.
+    ///
+    /// The instant is in Quarb's dashed-extended display form.
+    /// `None` where the entry holds nothing to write.
+    ///
+    /// Through the working pins of 0.80 the place was the node's
+    /// locator in the run's arbor, `/lib/books/2` under a name and
+    /// `/books/2` alone, and the one digest an entry bore, the
+    /// ancestry digest, stood after `##` and the word `sha256:`.
+    /// Until 0.78 the line was `?src@ts#dpid` in kaiv's grammar. The
+    /// kaiv export writes kaiv's own line, from the components.
     pub fn canonical(&self) -> Option<String> {
-        let locator = self.locator();
-        if self.is_empty() && locator.is_none() {
-            return None;
+        let written = self.written()?;
+        Some(if self.has_place() {
+            format!("?{written}")
+        } else {
+            written
+        })
+    }
+
+    /// Whether the entry names a place: a source or a path.
+    pub fn has_place(&self) -> bool {
+        self.source.is_some() || self.path.is_some()
+    }
+
+    /// The place as the string writes it: the source's name, a
+    /// colon, and the path under the source, each with a name that
+    /// holds one of the string's marks in quotes. `None` where the
+    /// entry names neither.
+    fn place(&self) -> Option<String> {
+        match (&self.source, &self.path) {
+            // (a node that a model elevates, until it answers its
+            // value's origins: its derivation, written as it is)
+            (Some(s), _) if is_derivation(s) => Some(s.clone()),
+            (Some(s), path) => {
+                let name = in_line(&crate::syntax::unparse::written_name(s));
+                Some(match path.as_deref() {
+                    None | Some("/") => format!("{name}:/"),
+                    Some(path) => format!("{name}:{}", in_line(path)),
+                })
+            }
+            (None, Some(path)) => Some(in_line(path)),
+            (None, None) => None,
         }
-        let mut out = String::from("?");
-        if let Some(locator) = &locator {
-            out.push_str(&in_line(locator));
-        }
-        // An entry that stands for many is the locator of the node
+    }
+
+    /// [`canonical`](Self::canonical) without the question mark: an
+    /// entry as it stands in a list after the first.
+    fn written(&self) -> Option<String> {
+        let place = self.place();
+        let mut out = place.clone().unwrap_or_default();
+        // An entry that stands for many is the place of the node
         // above the data points and their count after `×`, with `≤`
-        // before a count that is an upper bound: `/big×10000`,
+        // before a count that is an upper bound: `big:/×10000`,
         // `/big×≤20000` (the user's ruling of 2026-12-05, AS108). It
-        // names no property, no instant and no identifier.
+        // names no property, no instant, no identifier and no digest.
+        // Where the place is not asked the count stands alone, `×12`
+        // (his ruling of 2026-12-23 on L124).
         if let Some(count) = self.count {
             out.push('×');
             if self.at_most == Some(true) {
@@ -322,9 +431,10 @@ impl Provenance {
             return Some(out);
         }
         // An entry of a value is the datum's address: the property
-        // after the locator, as a query writes it,
-        // `/lib/books/2::title`.
-        if let Some(field) = &self.field {
+        // after the path, as a query writes it, `lib:/books/2::title`.
+        if place.is_some()
+            && let Some(field) = &self.field
+        {
             out.push_str(&crate::syntax::unparse::projection(
                 &crate::syntax::ast::Projection::Property(Some(field.clone())),
             ));
@@ -339,13 +449,234 @@ impl Provenance {
             out.push('#');
             out.push_str(&in_line(dpid));
         }
-        Some(out)
+        // (a digest as it is written holds none of the string's
+        // marks: hexadecimal characters. Node, ancestry, subtree,
+        // each at most once: the bytes a Darbor line writes too.)
+        for (mark, digest) in [
+            ("*", &self.node_digest),
+            ("**", &self.ancestry_digest),
+            ("***", &self.subtree_digest),
+        ] {
+            if let Some(digest) = digest {
+                out.push_str(mark);
+                out.push_str(digest);
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 }
 
-/// The marks of a provenance string: `@` before the instant, `#` before
-/// the identifier, `;` between two entries, `×` before a count.
-const LINE_MARKS: [char; 4] = ['@', '#', ';', '×'];
+impl Provenance {
+    /// A provenance string read back into its entries, one for each
+    /// that the string holds, with the parts the string has and no
+    /// other (spec: The Provenance Layer, `decode(provenance)`; the
+    /// user's ruling of 2026-12-23: "Yes on decode(provenance)"):
+    /// the inverse of [`canonical_list`](Self::canonical_list). The
+    /// source and the path are parted at the colon after the name, a
+    /// name out of the quotes the string put it in for a mark, the
+    /// path as `:path` answers it, and an entry that stands for many
+    /// has its count and whether it is an upper bound. `None` for a
+    /// text that is no provenance string.
+    ///
+    /// The identifier is answered with each of its steps as a path
+    /// writes a name, which is how the identifier of a row, of a
+    /// message and of a line is made. An identifier that a source
+    /// keeps as one opaque text with a mark in it, a graph database's
+    /// `4:abc:12`, stands in quotes in the string and reads back in
+    /// them: the string does not say whose the quotes were.
+    pub fn read_list(text: &str) -> Option<Vec<Provenance>> {
+        let text = text.strip_prefix('?').unwrap_or(text);
+        if text.is_empty() {
+            return None;
+        }
+        let mut entries = Vec::new();
+        let mut rest = text;
+        loop {
+            let end = unquoted(rest, |c, _| c == ';').unwrap_or(rest.len());
+            entries.push(Self::read_entry(&rest[..end])?);
+            if end == rest.len() {
+                break;
+            }
+            rest = &rest[end + 1..];
+        }
+        Some(entries)
+    }
+
+    /// One entry of a provenance string, without its question mark.
+    fn read_entry(text: &str) -> Option<Provenance> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut entry = Provenance::default();
+        // the place: to the first mark that is not the colon between
+        // the source's name and the path
+        let place_end = unquoted(text, |c, next| match c {
+            ':' => next == Some(':'),
+            '@' | '#' | '*' | '×' => true,
+            _ => false,
+        })
+        .unwrap_or(text.len());
+        let (place, mut rest) = text.split_at(place_end);
+        if !place.is_empty() {
+            let path = match unquoted(place, |c, _| c == ':') {
+                Some(at) => {
+                    entry.source = Some(name_out_of_line(&place[..at])?);
+                    &place[at + 1..]
+                }
+                None => place,
+            };
+            if !path.starts_with('/') {
+                return None;
+            }
+            entry.path = Some(out_of_line(path)?);
+        }
+        // an entry that stands for many: its count, and nothing else
+        if let Some(count) = rest.strip_prefix('×') {
+            let (at_most, digits) = match count.strip_prefix('≤') {
+                Some(digits) => (true, digits),
+                None => (false, count),
+            };
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            entry.count = Some(digits.parse().ok()?);
+            entry.at_most = Some(at_most);
+            // (with its place, or alone where digests alone were
+            // asked: the count is always kept)
+            return Some(entry);
+        }
+        if let Some(after) = rest.strip_prefix("::") {
+            let end = unquoted(after, |c, _| matches!(c, '@' | '#' | '*')).unwrap_or(after.len());
+            entry.field = Some(name_out_of_line(&after[..end])?);
+            rest = &after[end..];
+        }
+        if let Some(after) = rest.strip_prefix('@') {
+            let end = after.find(['#', '*']).unwrap_or(after.len());
+            entry.instant = Some(crate::temporal::parse_iso(&after[..end])?);
+            rest = &after[end..];
+        }
+        if let Some(after) = rest.strip_prefix('#') {
+            let end = unquoted(after, |c, _| c == '*').unwrap_or(after.len());
+            if end == 0 {
+                return None;
+            }
+            entry.dpid = Some(out_of_line(&after[..end])?);
+            rest = &after[end..];
+        }
+        // the digests, each after its stars, in their order
+        let mut last = 0;
+        while !rest.is_empty() {
+            let stars = rest.bytes().take_while(|b| *b == b'*').count();
+            let digest = rest.get(stars..stars + 64)?;
+            if stars <= last
+                || stars > 3
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return None;
+            }
+            let slot = match stars {
+                1 => &mut entry.node_digest,
+                2 => &mut entry.ancestry_digest,
+                _ => &mut entry.subtree_digest,
+            };
+            *slot = Some(digest.to_string());
+            last = stars;
+            rest = &rest[stars + 64..];
+        }
+        Some(entry)
+    }
+}
+
+/// Where in `text` the first character outside double quotes stands
+/// that `mark` says is one, asked with the character after it.
+fn unquoted(text: &str, mark: impl Fn(char, Option<char>) -> bool) -> Option<usize> {
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if quoted {
+            match c {
+                '\\' if !escaped => escaped = true,
+                '"' if !escaped => quoted = false,
+                _ => escaped = false,
+            }
+        } else if c == '"' {
+            quoted = true;
+        } else if mark(c, chars.peek().map(|(_, next)| *next)) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// A name as the data has it, out of the quotes a provenance string
+/// or a path writes it in: the text between the quotes with its
+/// escapes read, and a bare name as it stands. `None` for a text
+/// that is neither.
+fn name_out_of_line(written: &str) -> Option<String> {
+    let Some(inner) = written.strip_prefix('"') else {
+        return (!written.is_empty() && !written.contains('"')).then(|| written.to_string());
+    };
+    let inner = inner.strip_suffix('"')?;
+    let mut name = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => name.push(chars.next()?),
+            '"' => return None,
+            c => name.push(c),
+        }
+    }
+    Some(name)
+}
+
+/// The inverse of [`in_line`]: a path or an identifier as the node
+/// answers it, each step that stands in quotes written again by the
+/// parser's rule alone, so a step that the string quoted for one of
+/// its marks is bare again and one that a path quotes stays quoted.
+fn out_of_line(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let end = unquoted(rest, |c, _| c == '/' || c == '!').unwrap_or(rest.len());
+        let step = &rest[..end];
+        match step.strip_prefix('"') {
+            Some(after) => {
+                // the closing quote, and what follows it (an ordinal)
+                let mut escaped = false;
+                let close = after.char_indices().find_map(|(at, c)| match c {
+                    '\\' if !escaped => {
+                        escaped = true;
+                        None
+                    }
+                    '"' if !escaped => Some(at),
+                    _ => {
+                        escaped = false;
+                        None
+                    }
+                })?;
+                let name = name_out_of_line(&step[..close + 2])?;
+                out.push_str(&crate::syntax::unparse::written_name(&name));
+                out.push_str(&after[close + 1..]);
+            }
+            None => out.push_str(step),
+        }
+        if end == rest.len() {
+            break;
+        }
+        out.push_str(&rest[end..end + 1]);
+        rest = &rest[end + 1..];
+    }
+    Some(out)
+}
+
+/// The marks of a provenance string: `:` after the source's name
+/// (and twice before a property), `@` before the instant, `#` before
+/// the identifier, `*` before a digest (one, two or three), `;`
+/// between two entries, `×` before a count.
+const LINE_MARKS: [char; 6] = [':', '@', '#', '*', ';', '×'];
 
 /// A locator or an identifier as the provenance string writes it (the
 /// user's ruling of 2026-12-07, AS125): a name that holds one of the
@@ -432,7 +763,7 @@ fn in_line(text: &str) -> String {
 /// A node's provenance as a list: several entries where the datum
 /// was recorded from several sources (a kaiv leaf's `?a;b`), and how
 /// many further sources the record elides (its `;+N`). The singular
-/// [`AstAdapter::provenance`] is the list's anchoring first entry.
+/// [`ArborAdapter::provenance`] is the list's anchoring first entry.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProvenanceList {
     pub entries: Vec<Provenance>,
@@ -519,7 +850,7 @@ impl ProvenanceList {
 }
 
 /// The direction of a crosslink walk, for the batching hint
-/// [`AstAdapter::prefetch_links`].
+/// [`ArborAdapter::prefetch_links`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LinkDir {
     /// `->`: the links a node carries.
@@ -580,7 +911,7 @@ impl ExternalRef {
 }
 
 /// What one navigation step asks of an adapter, lowered for
-/// [`AstAdapter::select`]: the axis, the name matcher, the
+/// [`ArborAdapter::select`]: the axis, the name matcher, the
 /// predicate conjuncts the engine can express as plain comparisons,
 /// and — when the command after the step consumes them — a limit and
 /// an order. An adapter answers from an index what it can and names
@@ -649,7 +980,7 @@ pub enum Conjunct<'a> {
     Equals(&'a str, &'a Value),
     /// `[::prop OP literal]`: a comparison on one property, lowered
     /// for pricing (a listing's sizes, a store's statistics). An
-    /// adapter never applies it in [`AstAdapter::select`]; the
+    /// adapter never applies it in [`ArborAdapter::select`]; the
     /// engine runs it. `Cmp::Eq` here is an equality on a
     /// non-text literal.
     Compare(&'a str, Cmp, &'a Value),
@@ -728,7 +1059,7 @@ pub struct Selection {
 }
 
 /// What reaching one step's nodes would cost, as an adapter can
-/// say before running it ([`AstAdapter::estimate`]): intervals, a
+/// say before running it ([`ArborAdapter::estimate`]): intervals, a
 /// request count, a latency class and how sure the adapter is. A
 /// host composes these along a query ([`crate::graph::plan::Plan`]) and
 /// refuses before running when a budget is exceeded.
@@ -768,7 +1099,7 @@ pub enum Confidence {
     Exact,
 }
 
-/// Why a text did not graft on demand ([`AstAdapter::graft_text`]).
+/// Why a text did not graft on demand ([`ArborAdapter::graft_text`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum GraftRefusal {
     /// The text is not written in the notation asked of it (spec:
@@ -790,7 +1121,7 @@ impl From<String> for GraftRefusal {
 }
 
 /// The surface a source declares for a container
-/// ([`AstAdapter::surface`]): what its members have, all of it. Each
+/// ([`ArborAdapter::surface`]): what its members have, all of it. Each
 /// side is declared or open on its own: a CSV declares its columns
 /// and not what a model will link.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -831,6 +1162,19 @@ impl Surface {
         }
         self
     }
+}
+
+/// The children a source declares for a node, every one of them
+/// ([`ArborAdapter::declared_children`]): a database's tables, a
+/// workbook's sheets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeclaredChildren {
+    /// What one of them is, as a message says it: `table`, `sheet`.
+    pub one: &'static str,
+    /// The same word for several: `tables`, `sheets`.
+    pub many: &'static str,
+    /// Their names, in the source's order.
+    pub names: Vec<String>,
 }
 
 /// What a source knows about itself before it is read: how many
@@ -926,7 +1270,7 @@ impl Unopened {
 /// it, so the two agree by construction.
 pub struct Bare;
 
-impl AstAdapter for Bare {
+impl ArborAdapter for Bare {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -938,7 +1282,7 @@ impl AstAdapter for Bare {
     }
 }
 
-impl AstAdapter for Unopened {
+impl ArborAdapter for Unopened {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -1091,6 +1435,77 @@ impl Estimate {
 /// counting: past this many the count is a lower bound.
 pub const ARENA_ESTIMATE_BUDGET: u64 = 2_000_000;
 
+/// The class a file's extension says, the extension in lower case:
+/// `code`, `text`, `document`, `image`, `audio`, `video`, `archive`,
+/// `data`. One table for a file of a directory and a member of an
+/// archive, which read alike (ruled 2026-12-21, lang's L25).
+pub fn file_class(ext: &str) -> Option<&'static str> {
+    let class = match ext {
+        "rs" | "py" | "c" | "cpp" | "cc" | "h" | "hpp" | "js" | "mjs" | "cjs" | "jsx" | "ts"
+        | "go" | "java" | "rb" | "php" | "sh" | "swift" | "kt" | "lua" | "pl" | "scala" | "clj"
+        | "ex" | "hs" => "code",
+        "txt" | "md" | "rst" | "adoc" | "org" | "tex" => "text",
+        "pdf" | "doc" | "docx" | "odt" | "rtf" | "ps" | "epub" => "document",
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "tiff" | "ico" => "image",
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" => "audio",
+        "mp4" | "mkv" | "webm" | "mov" | "avi" => "video",
+        "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "tgz" | "tbz2" | "txz"
+        | "tzst" => "archive",
+        "json" | "yaml" | "yml" | "toml" | "xml" | "csv" | "ini" => "data",
+        _ => return None,
+    };
+    Some(class)
+}
+
+/// The language trait for source files the code level lowers —
+/// named exactly as the code level's `:::lang` answers, so
+/// `//*<javascript>` covers the whole extension family where
+/// `*.js` names one spelling. Grows with the grammar set.
+pub fn source_language(ext: &str) -> Option<&'static str> {
+    match ext {
+        "rs" => Some("rust"),
+        "py" => Some("python"),
+        "js" | "mjs" | "cjs" | "jsx" => Some("javascript"),
+        "c" | "h" => Some("c"),
+        _ => None,
+    }
+}
+
+/// The traits a file's name gives it, after its kind: the class of
+/// its extension and the language, and for a file the extension
+/// itself, with the inner `tar` of a compound suffix (`.tar.gz`,
+/// `.tar.xz` and kin). `name` is the file's name or a path that
+/// ends in it. The file system's adapter and the archive's both
+/// write a node's traits with it, so a member of an archive bears
+/// what the file bears.
+pub fn file_name_traits(name: &std::path::Path, is_file: bool, out: &mut Vec<String>) {
+    let Some(ext) = name.extension().and_then(|e| e.to_str()) else {
+        return;
+    };
+    let ext = ext.to_ascii_lowercase();
+    if let Some(class) = file_class(&ext) {
+        out.push(class.into());
+    }
+    if let Some(lang) = source_language(&ext) {
+        out.push(lang.into());
+    }
+    if is_file {
+        // The compound archive suffix: `.tar.gz`, `.tar.xz`
+        // and kin carry the inner `tar` too.
+        let inner = name
+            .file_stem()
+            .map(std::path::Path::new)
+            .and_then(|s| s.extension())
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let tar = inner.as_deref() == Some("tar") && ext != "tar";
+        out.push(ext);
+        if tar {
+            out.push("tar".into());
+        }
+    }
+}
+
 /// An estimate for an adapter whose arbor is in memory (a parsed
 /// document, a walked directory, an archive's member table, a
 /// shelf of documents): the plan's base found by the literal
@@ -1100,7 +1515,7 @@ pub const ARENA_ESTIMATE_BUDGET: u64 = 2_000_000;
 /// per node. Exact; a bound under a conjunct or past the walk's
 /// budget. Not the trait's default: for a lazy or remote adapter a
 /// walk is a read.
-pub fn arena_estimate<A: AstAdapter + ?Sized>(
+pub fn arena_estimate<A: ArborAdapter + ?Sized>(
     adapter: &A,
     scope: &[&str],
     plan: &StepPlan<'_>,
@@ -1195,14 +1610,51 @@ pub const KINDS_RENAMED: &str = "kinds-renamed";
 /// may bear a kind of that name rightly (an array literal of a code
 /// arbor).
 pub fn list_trait_renamed() -> crate::Value {
-    crate::Value::record(vec![(
+    crate::Value::record(vec![list_trait_was()])
+}
+
+/// The field of [`list_trait_renamed`].
+fn list_trait_was() -> (String, crate::Value) {
+    (
         "<array>".to_string(),
         crate::Value::Str(
             "no node of this source carries the trait 'array': a list node carries 'list' \
              since 0.79 ('<list>', and ':kind' answers \"list\")"
                 .to_string(),
         ),
-    )])
+    )
+}
+
+/// The field for the trait that the container which holds its
+/// members under names carried until 0.80, `object`, `map` or
+/// `dictionary` by its reader. It carries no trait now and is the
+/// plain node (the user's ruling of 2026-12-22, AT9), so a query that
+/// still filters by the word matches nothing there, and the engine's
+/// note says how such a node is selected.
+fn keyed_trait_was(was: &str) -> (String, crate::Value) {
+    (
+        format!("<{was}>"),
+        crate::Value::Str(format!(
+            "no node of this source carries the trait '{was}': a container that holds its \
+             members under names carries no trait since 0.80 ('<!*>' selects it, and ':kind' \
+             answers \"node\")"
+        )),
+    )
+}
+
+/// What a source answers under [`KINDS_RENAMED`] for the trait its
+/// keyed container carried until 0.80 ([`keyed_trait_was`]): a
+/// reader whose list nodes said `list` already.
+pub fn keyed_trait_renamed(was: &str) -> crate::Value {
+    crate::Value::record(vec![keyed_trait_was(was)])
+}
+
+/// What a source of the JSON data model answers under
+/// [`KINDS_RENAMED`]: both words its containers have left, `array`
+/// for a list ([`list_trait_renamed`]) and the keyed container's,
+/// `object` in JSON, YAML and TOML and `map` in CBOR.
+pub fn container_traits_renamed(keyed: &str) -> crate::Value {
+    crate::Value::record(vec![list_trait_was(), keyed_trait_was(keyed)])
 }
 
 /// The metadata key under which a table node of a text reading
@@ -1220,13 +1672,75 @@ pub fn list_trait_renamed() -> crate::Value {
 /// so it is the layers' alone and no part of what a query reads.
 pub const TABLE_GRID: &str = "\u{0}table-grid";
 
-/// [`AstAdapter::select`]'s default, through the individual hooks:
+/// The key under which a text reading's table answers where its
+/// cells' nodes stand in the grid of [`TABLE_GRID`], for a writer,
+/// which reads a cell's links and its code from the cell's node: a
+/// record of `of`, by row and column of the grid's `rows` the number
+/// of a cell in `paths`, from zero, or null where no node stands (an
+/// empty cell, a row's label); and `paths`, for each such cell its
+/// way down from the table's node, the place among the children at
+/// every step, from zero. A way and no node id, since a value passes
+/// every wrapper as it is and a node id does not: under a mount the
+/// id of a node is the mount's to give, and its children every
+/// wrapper hands on in their order. A key of its own, so that `| #`,
+/// which reads the grid alone, builds none of it.
+pub const TABLE_CELLS: &str = "\u{0}table-cells";
+
+/// The metadata key under which a node says that its name is its
+/// store's own handle on it and no datum (spec: Digests, "The chain
+/// and the nesting": "a child whose name is no datum where its
+/// siblings' names are"): a node of a label that a `?key=` mount
+/// names by a key property, where the node has none of the key's
+/// properties and is named by the store's id; a message of a topic
+/// that has no key and is named by its place. Any answer says so. The
+/// engine asks it of the children of a node whose reader answered
+/// [`ChildrenStand::Members`] or [`ChildrenStand::Elements`] for it,
+/// and of no node that stands by its traits alone. Such a child's
+/// line in the node's subtree digest bears no name: among members it
+/// stands before the named ones, by its digest, and among elements it
+/// keeps its place. Metadata, and no method of its own, for the
+/// reason [`KINDS_RENAMED`] is: every wrapper hands a node's metadata
+/// on. The key opens with a character no query can write after
+/// `:::`, so it is the layers' alone.
+pub const NAME_IS_HANDLE: &str = "\u{0}name-is-handle";
+
+/// The metadata key by which a reader says of a node that its
+/// content is there and could not be read: a file without a read
+/// permission, a member of an archive that is encrypted or packed in
+/// a way the reader does not unpack. Any answer says so. The node's
+/// value is null, as READING tells where it is asked, and the node
+/// has no digest (spec: Digests; the user's ruling of 2026-12-23 on
+/// L115, "(a)": "a node whose content is there and could not be read
+/// has no node digest. Every digest taken over it answers null, the
+/// subtree digest of its directory among them"). A digest is asked
+/// as evidence that a source was not changed, and one taken over a
+/// record that leaves a file's content out would read as whole. A
+/// symbolic link that leads to nothing has no content, and its
+/// reader answers nothing here: it keeps the digest of its empty
+/// record. Metadata, and no method of its own, for the reason
+/// [`NAME_IS_HANDLE`] is, and spelt as that key is.
+pub const CONTENT_UNREAD: &str = "\u{0}content-unread";
+
+/// The metadata key under which a node answers the names of the
+/// properties its kind had in an earlier release and has no more: a
+/// record, each field an old name and its value the sentence to say
+/// of it ("a page's 'pagerank' is an annotation since 0.80:
+/// ':::pagerank'"). The engine asks it where a read of such a name
+/// is about to be told as a name that is not there
+/// (UNKNOWN_PROPERTY), and the sentence closes that line, so a query
+/// of the release before is told where its read went. A source that
+/// moved nothing answers nothing and pays one metadata read where a
+/// warning is told. Metadata, and no method of its own, for the
+/// reason [`KINDS_RENAMED`] is, and spelt as [`NAME_IS_HANDLE`] is.
+pub const PROPERTIES_MOVED: &str = "\u{0}properties-moved";
+
+/// [`ArborAdapter::select`]'s default, through the individual hooks:
 /// a child step by `children_named`; a descendant search by
 /// `descendants_where` when the plan leads with an equality the
 /// adapter indexes, else `descendants_named`. A wrapper that
 /// translates node ids forwards `select` to its inner adapter and
 /// falls back to this over its own hooks.
-pub fn select_by_hooks<A: AstAdapter + ?Sized>(
+pub fn select_by_hooks<A: ArborAdapter + ?Sized>(
     adapter: &A,
     from: NodeId,
     plan: &StepPlan<'_>,
@@ -1258,7 +1772,7 @@ pub fn select_by_hooks<A: AstAdapter + ?Sized>(
     }
 }
 
-/// The probe behind [`AstAdapter::has_node`]'s default: run a
+/// The probe behind [`ArborAdapter::has_node`]'s default: run a
 /// closure that may panic on a foreign node id, answering `false`
 /// when it does, without the panic reaching stderr. The process's
 /// hook is wrapped once (the first probe installs the wrapper,
@@ -1313,6 +1827,65 @@ pub fn value_kind(v: &crate::Value) -> &'static str {
         Value::Node(_) => "node",
         Value::Projection { .. } => "projector",
         Value::Quarq(_) => "quarq",
+    }
+}
+
+/// How a node's children stand in its source's own model (spec:
+/// Digests, "The chain and the nesting"): two facts that are the
+/// reader's to say of its source. Whether the source ORDERS the
+/// children, their order a part of the format's own model (a list, a
+/// document's content, a grid's rows), or holds them as a set under
+/// names (an object's members, a catalog's tables, a directory's
+/// entries). And whether the source NAMES them, or the reader does,
+/// by their ordinals or by a word of its own. A subtree digest is
+/// taken by it ([`ArborAdapter::children_stand`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildrenStand {
+    /// Ordered and named: in the source's order, each under its
+    /// name. A document's elements, a sheet's rows. A child whose
+    /// name is no datum says so ([`NAME_IS_HANDLE`]) and keeps its
+    /// place, its line bearing no name.
+    Elements,
+    /// Ordered and not named: in the source's order, with no name. A
+    /// list's items, the rows of a delimited file.
+    Items,
+    /// Not ordered, and named: in the order RFC 8785 gives the names,
+    /// each under its name, and children of one name in the ascending
+    /// order of their subtree digests. An object's members, a
+    /// database's tables, the rows of a table under their keys, a
+    /// directory's entries. A child whose name is no datum where its
+    /// siblings' names are says so ([`NAME_IS_HANDLE`]).
+    Members,
+    /// Not ordered and not named: in the ascending order of their
+    /// subtree digests, with no name. The rows of a table that has no
+    /// key.
+    Unordered,
+    /// The node holds sources under the names a reader gave them, the
+    /// root of an arbor of named mounts: its children stand as
+    /// [`Unordered`](Self::Unordered) ones do, and the node is no link
+    /// of their ancestry chains, the root of a source being a root
+    /// under a named mount as under an apex mount.
+    Sources,
+}
+
+impl ChildrenStand {
+    /// What a node's traits say of its children where its reader
+    /// says nothing ([`ArborAdapter::children_stand`] answers `None`):
+    /// the items of a node that carries `list` are ordered and not
+    /// named, as the serializers tell an array; the members of a node
+    /// that carries no trait are named and not ordered (the user's
+    /// ruling of 2026-12-22, AT9: the container that holds its
+    /// members under names is the plain node); the children of every
+    /// other node are ordered and named. A layer that lends a node
+    /// another document's children reads that document's root by it.
+    pub fn of_traits(traits: &[String]) -> ChildrenStand {
+        if traits.iter().any(|t| t == "list") {
+            ChildrenStand::Items
+        } else if traits.is_empty() {
+            ChildrenStand::Members
+        } else {
+            ChildrenStand::Elements
+        }
     }
 }
 
@@ -1380,7 +1953,7 @@ pub fn value_kind(v: &crate::Value) -> &'static str {
 /// `child_host` (filesystem symlinks), `aliased_metadata` (git's
 /// closed surface), `provenance_list` (kaiv's layered sources),
 /// `index_lookup` / `index_referrers` (a model's declared indexes).
-pub trait AstAdapter {
+pub trait ArborAdapter {
     /// The root node — the initial navigation context.
     fn root(&self) -> NodeId;
 
@@ -1504,21 +2077,49 @@ pub trait AstAdapter {
     }
 
     /// The names of the properties a node has — what "any
-    /// property" means for `<--(SCOPE::*)`. By default its off-tree
-    /// properties, its reference property, and its children's names
-    /// (a row's columns, an object's keys are properties under the
-    /// same names); an adapter whose properties are not children
-    /// (an element's attributes) lists them.
+    /// property" means for `<--(SCOPE::*)`, what `:props` lists and
+    /// the fields of the node's record, `| %`. By default its
+    /// off-tree properties, its reference property, and the names of
+    /// the children that `::name` answers for (a row's cells, a
+    /// member that holds a scalar: properties under the same names);
+    /// an adapter whose properties are not children (an element's
+    /// attributes) lists them.
     fn property_names(&self, node: NodeId) -> Vec<String> {
-        let mut ps: Vec<String> = self.properties(node).into_iter().map(|(k, _)| k).collect();
+        // A property with no value is no field of the record and is
+        // not listed, whatever the source writes there: a null of a
+        // document, an empty cell of a sheet, a NULL of a database's
+        // row (the user's ruling of 2026-12-22, L108: "agreed, leave
+        // out nulls"). A read by name answers null as it did. A
+        // JSON object's null member was listed and stood in the
+        // record, `b = null`, where a row's NULL cell did not.
+        let mut ps: Vec<String> = self
+            .properties(node)
+            .into_iter()
+            .filter(|(_, v)| !matches!(v, Value::Null))
+            .map(|(k, _)| k)
+            .collect();
         if let Some(r) = self.ref_property(node)
             && !ps.contains(&r)
         {
             ps.push(r);
         }
+        // A child is listed where its name reads as a property does,
+        // `::name` answering a value for it (a member that holds a
+        // scalar, in a reading where every member is a node). A
+        // child that answers to navigation alone is no property:
+        // `:props` does not list it and it is no field of the node's
+        // record (the user's ruling of 2026-12-22, L103: "no nodes in
+        // | %, only properties"). Every child's name was listed, and
+        // the record held a null under it: `^ | %` over `{"a": 1,
+        // "c": {"d": 1}}` answered `%(a = 1; c = null)`.
+        let mut asked: std::collections::HashSet<String> = std::collections::HashSet::new();
         for c in self.children(node) {
             if let Some(name) = self.name(c)
                 && !ps.contains(&name)
+                && asked.insert(name.clone())
+                && self
+                    .property(node, &name)
+                    .is_some_and(|v| !matches!(v, Value::Null))
             {
                 ps.push(name);
             }
@@ -2034,6 +2635,35 @@ pub trait AstAdapter {
     fn mount_names(&self) -> Option<Vec<String>> {
         None
     }
+    /// How the children of `node` stand in the source's own model
+    /// ([`ChildrenStand`]): whether the source orders them, and
+    /// whether it names them. `None`, the default, says nothing, and
+    /// the engine reads the node's traits: the items of a node that
+    /// carries `list` are ordered and not named, the members of a
+    /// node that carries no trait are named and not ordered, and the
+    /// children of every other node are ordered and named. A reader
+    /// answers where its source says otherwise: a table's rows, a
+    /// directory's entries. A layer over another adapter answers for
+    /// the adapter that owns the node, and the root over named
+    /// mounts answers [`ChildrenStand::Sources`].
+    fn children_stand(&self, _node: NodeId) -> Option<ChildrenStand> {
+        None
+    }
+
+    /// The children the source declares for `node`, where they are a
+    /// whole, closed list: a database's tables, a workbook's sheets.
+    /// A child step from such a node under a literal name that none
+    /// of them carries names what cannot be there, and the run says
+    /// so with the names there are (UNKNOWN_TABLE; the user's ruling
+    /// of 2026-12-22, "L105: agreed, (a) - warning"). `None`, the
+    /// default, is a node whose children are data: a child that a
+    /// document lacks is an ordinary answer, a row that a table lacks
+    /// too, and nothing is said. A composite answers for the adapter
+    /// that owns the node; the root of named mounts declares its
+    /// sources through [`mount_names`](Self::mount_names).
+    fn declared_children(&self, _node: NodeId) -> Option<DeclaredChildren> {
+        None
+    }
     /// The columns of the rows `row_text` serves, asked for the
     /// source `node` belongs to (the one-pass typed build,
     /// 2026-11-06): a source whose rows are records of one shape — a
@@ -2100,7 +2730,7 @@ pub trait AstAdapter {
     /// The names of the properties an edge carries — the weights a
     /// budget quantifier may sum (spec: The budget quantifier) and
     /// the columns `@| edges` lists. Empty by default: an adapter
-    /// whose edges carry properties ([`AstAdapter::link_property`])
+    /// whose edges carry properties ([`ArborAdapter::link_property`])
     /// names them here, so the engine can pick the one of the
     /// budget's dimension.
     fn link_property_names(&self, _source: NodeId, _label: &str, _target: NodeId) -> Vec<String> {
@@ -2135,8 +2765,15 @@ pub trait AstAdapter {
     /// names it when the data breaks it. `None` for a link that
     /// makes no promise, every link by default. Under the promise the
     /// exact forms of a quantified walk expand by node and round
-    /// instead of by history.
-    fn acyclic_link(&self, _label: &str) -> Option<String> {
+    /// instead of by history. The question is asked for each link
+    /// step, at `node`, where the path stands when it takes it. A
+    /// source's own word is about its own links, so an adapter over
+    /// several sources hands the question to the one that holds the
+    /// node, and a source that promises nothing takes no promise from
+    /// the one beside it. The promise is of the link walked one way,
+    /// forward or backward: the walk tells a return that closes over
+    /// a step with no promise from one the data breaks its promise by.
+    fn acyclic_link(&self, _node: NodeId, _label: &str) -> Option<String> {
         None
     }
 
@@ -2243,8 +2880,10 @@ pub trait AstAdapter {
     /// components its substrate genuinely records (never the
     /// invocation clock); wrapper adapters fill missing components
     /// from what they know — the mount its target, a graft its
-    /// outer leaf, a model its derivation — and forward the rest
-    /// inward, so resolution is nearest-ancestor per component.
+    /// outer leaf — and forward the rest inward, so resolution is
+    /// nearest-ancestor per component. A model answers for a node
+    /// it elevates what the value it was made from answers
+    /// ([`elevated_from`](Self::elevated_from)).
     fn provenance(&self, _node: NodeId) -> Provenance {
         Provenance::default()
     }
@@ -2296,6 +2935,41 @@ pub trait AstAdapter {
     /// overrides it, and a wrapper layers each entry.
     fn provenance_list(&self, node: NodeId) -> ProvenanceList {
         ProvenanceList::single(self.provenance(node))
+    }
+
+    /// Whether `node` was made from a value and read from no source,
+    /// as a node that a model elevates is (spec: Elevation and
+    /// aliasing, "An elevated node is a new value with no base
+    /// identity of its own"). Such a node has no record of its own:
+    /// its data provenance is that of the value it was made from
+    /// ([`elevated_from`](Self::elevated_from)), an entry for each
+    /// origin of that value, and none for a value that has no
+    /// origin. So of a node that the adapter made of no value at
+    /// all, a model's container: it was read from no source, has no
+    /// origin and answers an empty provenance ("So does the
+    /// container: the model made it, and it was read from no
+    /// source"). `false`, the default, for every node read from a
+    /// source.
+    ///
+    /// Answered from what the adapter holds, with no work: a
+    /// reference to the node asks this and asks for no provenance.
+    fn elevated(&self, _node: NodeId) -> bool {
+        false
+    }
+
+    /// The origins of the value that an [`elevated`](Self::elevated)
+    /// node was made from: the nodes of this adapter the value was
+    /// read from, each with the property read there, as the run that
+    /// made the value would have kept them, bounded as that run
+    /// bounds them. No origin for a value that has none (a literal),
+    /// and for every node that is not elevated (the default).
+    ///
+    /// Asked where a provenance of the node is read and nowhere
+    /// else (the owner's rule: provenance is on demand, and a run
+    /// that asks for none pays nothing), so an adapter that kept no
+    /// origin when it made the node finds them then.
+    fn elevated_from(&self, _node: NodeId) -> crate::Origins {
+        crate::Origins::default()
     }
 
     /// The scale of a unit expression — (factor, canonical SI-base
@@ -2360,7 +3034,17 @@ pub trait AstAdapter {
     }
 }
 
-/// Forwards every [`AstAdapter`] method to a wrapped adapter — the
+/// [`forward_arbor_adapter!`] under the name it had until 0.80,
+/// kept for one release and told as deprecated where it is used.
+#[deprecated(since = "0.80.0", note = "renamed `forward_arbor_adapter!`")]
+#[macro_export]
+macro_rules! forward_ast_adapter {
+    ($($tokens:tt)*) => {
+        $crate::forward_arbor_adapter! { $($tokens)* }
+    };
+}
+
+/// Forwards every [`ArborAdapter`] method to a wrapped adapter — the
 /// one definition behind the wrappers (the boxed carrier, the
 /// decoding layer, the mount and model wrappers), so a method added to the
 /// trait is forwarded everywhere at once instead of silently
@@ -2368,13 +3052,13 @@ pub trait AstAdapter {
 /// hand-written list missed.
 ///
 /// The first argument names the wrapped adapter: a field (`inner`,
-/// `0`) reached as `self.FIELD`, or `*` for a `Box<dyn AstAdapter>`
+/// `0`) reached as `self.FIELD`, or `*` for a `Box<dyn ArborAdapter>`
 /// forwarding through `**self`. The optional `except` list names the
 /// methods the wrapper defines itself, right after the invocation:
 ///
 /// ```ignore
-/// impl<A: AstAdapter> AstAdapter for Bounded<'_, A> {
-///     quarb::forward_ast_adapter!(inner; except quantifier_bound);
+/// impl<A: ArborAdapter> ArborAdapter for Bounded<'_, A> {
+///     quarb::forward_arbor_adapter!(inner; except quantifier_bound);
 ///     fn quantifier_bound(&self) -> usize {
 ///         self.bound
 ///     }
@@ -2384,13 +3068,19 @@ pub trait AstAdapter {
 /// The method table inside the macro is checked against the trait
 /// by `forwarding::the_macro_lists_every_trait_method`, and each
 /// shipped wrapper against a probe adapter by
-/// `forwarding::every_wrapper_forwards_every_method`.
+/// `forwarding::every_wrapper_forwards_every_method`. The same table
+/// is [`ARBOR_ADAPTER_METHODS`], which holds the forwarders written by
+/// hand ([`methods_left_to_defaults`]).
 #[macro_export]
-macro_rules! forward_ast_adapter {
+macro_rules! forward_arbor_adapter {
     ($inner:tt $(; except $($except:ident),+ $(,)?)? $(;)?) => {
-        $crate::forward_ast_adapter!(@each [$inner] [$($($except)+)?]
-            // Every method of `AstAdapter`, in the trait's order; the
-            // coverage test reads this list from the source.
+        $crate::forward_arbor_adapter!(@methods [@each [$inner] [$($($except)+)?]]);
+    };
+    // Every method of `ArborAdapter`, in the trait's order, after the
+    // tokens handed in: the one table, read by the arm that writes
+    // the forwarders and by the arm that names the methods.
+    (@methods [$($head:tt)*]) => {
+        $crate::forward_arbor_adapter! { $($head)*
             root children name parent traits property properties
             walks_for_references siblings_held can_refer_to reference_properties
             resolve_needs_label reverse_label tree_identities
@@ -2404,17 +3094,22 @@ macro_rules! forward_ast_adapter {
             resolve_fragment ref_property ref_label link_property
             document_by_ref reverse_resolve descendants_named
             descendants_where may_hold_below select select_plan estimate count
-            surface judged_by_the_run mount_names row_columns intrinsic row_text prefetch_properties
+            surface judged_by_the_run mount_names children_stand declared_children row_columns intrinsic row_text
+            prefetch_properties
             prefetch_links prefetch_links_by whole_listings refresh link_property_names edge_weights acyclic_link quantifier_bound frontier_bound
             property_withheld withheld_properties nodes_withheld
             graph_bound graph_declarations graph_measure store_graph_measure
             provenance has_node prose_between
-            provenance_list unit_scale unit_names declared_notation graft_text grafts_on_demand
+            provenance_list elevated elevated_from
+            unit_scale unit_names declared_notation graft_text grafts_on_demand
             form_of
-        );
+        }
+    };
+    (@names $($m:ident)*) => {
+        &[$(stringify!($m)),*]
     };
     (@each [$inner:tt] $ex:tt $($m:ident)*) => {
-        $( $crate::forward_ast_adapter!(@unless [$inner] $ex $m); )*
+        $( $crate::forward_arbor_adapter!(@unless [$inner] $ex $m); )*
     };
 
     // The excepted method heads the list: emit nothing. One arm per
@@ -2491,6 +3186,8 @@ macro_rules! forward_ast_adapter {
     (@unless [$i:tt] [surface $($r:ident)*] surface) => {};
     (@unless [$i:tt] [judged_by_the_run $($r:ident)*] judged_by_the_run) => {};
     (@unless [$i:tt] [mount_names $($r:ident)*] mount_names) => {};
+    (@unless [$i:tt] [children_stand $($r:ident)*] children_stand) => {};
+    (@unless [$i:tt] [declared_children $($r:ident)*] declared_children) => {};
     (@unless [$i:tt] [intrinsic $($r:ident)*] intrinsic) => {};
     (@unless [$i:tt] [row_text $($r:ident)*] row_text) => {};
     (@unless [$i:tt] [prefetch_properties $($r:ident)*] prefetch_properties) => {};
@@ -2506,6 +3203,8 @@ macro_rules! forward_ast_adapter {
     (@unless [$i:tt] [has_node $($r:ident)*] has_node) => {};
     (@unless [$i:tt] [prose_between $($r:ident)*] prose_between) => {};
     (@unless [$i:tt] [provenance_list $($r:ident)*] provenance_list) => {};
+    (@unless [$i:tt] [elevated $($r:ident)*] elevated) => {};
+    (@unless [$i:tt] [elevated_from $($r:ident)*] elevated_from) => {};
     (@unless [$i:tt] [unit_scale $($r:ident)*] unit_scale) => {};
     (@unless [$i:tt] [unit_names $($r:ident)*] unit_names) => {};
     (@unless [$i:tt] [declared_notation $($r:ident)*] declared_notation) => {};
@@ -2517,11 +3216,11 @@ macro_rules! forward_ast_adapter {
     (@unless [$i:tt] [form_of $($r:ident)*] form_of) => {};
     // Another method heads the list: look further down.
     (@unless [$i:tt] [$x:ident $($r:ident)*] $m:ident) => {
-        $crate::forward_ast_adapter!(@unless [$i] [$($r)*] $m);
+        $crate::forward_arbor_adapter!(@unless [$i] [$($r)*] $m);
     };
     // Not excepted: forward.
     (@unless [$i:tt] [] $m:ident) => {
-        $crate::forward_ast_adapter!(@fwd [$i] $m);
+        $crate::forward_arbor_adapter!(@fwd [$i] $m);
     };
 
     // The wrapped adapter, as an expression on `self`.
@@ -2530,52 +3229,52 @@ macro_rules! forward_ast_adapter {
 
     (@fwd [$i:tt] root) => {
         fn root(&self) -> $crate::NodeId {
-            $crate::forward_ast_adapter!(@target self $i).root()
+            $crate::forward_arbor_adapter!(@target self $i).root()
         }
     };
     (@fwd [$i:tt] children) => {
         fn children(&self, node: $crate::NodeId) -> Vec<$crate::NodeId> {
-            $crate::forward_ast_adapter!(@target self $i).children(node)
+            $crate::forward_arbor_adapter!(@target self $i).children(node)
         }
     };
     (@fwd [$i:tt] name) => {
         fn name(&self, node: $crate::NodeId) -> Option<String> {
-            $crate::forward_ast_adapter!(@target self $i).name(node)
+            $crate::forward_arbor_adapter!(@target self $i).name(node)
         }
     };
     (@fwd [$i:tt] parent) => {
         fn parent(&self, node: $crate::NodeId) -> Option<$crate::NodeId> {
-            $crate::forward_ast_adapter!(@target self $i).parent(node)
+            $crate::forward_arbor_adapter!(@target self $i).parent(node)
         }
     };
     (@fwd [$i:tt] traits) => {
         fn traits(&self, node: $crate::NodeId) -> Vec<String> {
-            $crate::forward_ast_adapter!(@target self $i).traits(node)
+            $crate::forward_arbor_adapter!(@target self $i).traits(node)
         }
     };
     (@fwd [$i:tt] property) => {
         fn property(&self, node: $crate::NodeId, name: &str) -> Option<$crate::Value> {
-            $crate::forward_ast_adapter!(@target self $i).property(node, name)
+            $crate::forward_arbor_adapter!(@target self $i).property(node, name)
         }
     };
     (@fwd [$i:tt] properties) => {
         fn properties(&self, node: $crate::NodeId) -> Vec<(String, $crate::Value)> {
-            $crate::forward_ast_adapter!(@target self $i).properties(node)
+            $crate::forward_arbor_adapter!(@target self $i).properties(node)
         }
     };
     (@fwd [$i:tt] walks_for_references) => {
         fn walks_for_references(&self) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).walks_for_references()
+            $crate::forward_arbor_adapter!(@target self $i).walks_for_references()
         }
     };
     (@fwd [$i:tt] siblings_held) => {
         fn siblings_held(&self, parent: $crate::NodeId) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).siblings_held(parent)
+            $crate::forward_arbor_adapter!(@target self $i).siblings_held(parent)
         }
     };
     (@fwd [$i:tt] can_refer_to) => {
         fn can_refer_to(&self, source: $crate::NodeId, target: $crate::NodeId) -> Option<bool> {
-            $crate::forward_ast_adapter!(@target self $i).can_refer_to(source, target)
+            $crate::forward_arbor_adapter!(@target self $i).can_refer_to(source, target)
         }
     };
     (@fwd [$i:tt] reference_properties) => {
@@ -2584,32 +3283,32 @@ macro_rules! forward_ast_adapter {
             source: $crate::NodeId,
             target: $crate::NodeId,
         ) -> Vec<String> {
-            $crate::forward_ast_adapter!(@target self $i).reference_properties(source, target)
+            $crate::forward_arbor_adapter!(@target self $i).reference_properties(source, target)
         }
     };
     (@fwd [$i:tt] resolve_needs_label) => {
         fn resolve_needs_label(&self, node: $crate::NodeId, property: &str) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).resolve_needs_label(node, property)
+            $crate::forward_arbor_adapter!(@target self $i).resolve_needs_label(node, property)
         }
     };
     (@fwd [$i:tt] reverse_label) => {
         fn reverse_label(&self, target: $crate::NodeId) -> Option<String> {
-            $crate::forward_ast_adapter!(@target self $i).reverse_label(target)
+            $crate::forward_arbor_adapter!(@target self $i).reverse_label(target)
         }
     };
     (@fwd [$i:tt] tree_identities) => {
         fn tree_identities(&self) -> Vec<(String, $crate::NodeId)> {
-            $crate::forward_ast_adapter!(@target self $i).tree_identities()
+            $crate::forward_arbor_adapter!(@target self $i).tree_identities()
         }
     };
     (@fwd [$i:tt] property_names) => {
         fn property_names(&self, node: $crate::NodeId) -> Vec<String> {
-            $crate::forward_ast_adapter!(@target self $i).property_names(node)
+            $crate::forward_arbor_adapter!(@target self $i).property_names(node)
         }
     };
     (@fwd [$i:tt] resolves_references) => {
         fn resolves_references(&self) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).resolves_references()
+            $crate::forward_arbor_adapter!(@target self $i).resolves_references()
         }
     };
     (@fwd [$i:tt] index_lookup) => {
@@ -2619,7 +3318,7 @@ macro_rules! forward_ast_adapter {
             property: &str,
             value: &$crate::Value,
         ) -> Option<Vec<$crate::NodeId>> {
-            $crate::forward_ast_adapter!(@target self $i).index_lookup(scope, property, value)
+            $crate::forward_arbor_adapter!(@target self $i).index_lookup(scope, property, value)
         }
     };
     (@fwd [$i:tt] index_referrers) => {
@@ -2630,133 +3329,133 @@ macro_rules! forward_ast_adapter {
             label: Option<&str>,
             target: $crate::NodeId,
         ) -> Option<Vec<$crate::NodeId>> {
-            $crate::forward_ast_adapter!(@target self $i)
+            $crate::forward_arbor_adapter!(@target self $i)
                 .index_referrers(scope, property, label, target)
         }
     };
     (@fwd [$i:tt] non_tree_nodes) => {
         fn non_tree_nodes(&self) -> Vec<$crate::NodeId> {
-            $crate::forward_ast_adapter!(@target self $i).non_tree_nodes()
+            $crate::forward_arbor_adapter!(@target self $i).non_tree_nodes()
         }
     };
     (@fwd [$i:tt] child_host) => {
         fn child_host(&self, node: $crate::NodeId) -> $crate::NodeId {
-            $crate::forward_ast_adapter!(@target self $i).child_host(node)
+            $crate::forward_arbor_adapter!(@target self $i).child_host(node)
         }
     };
     (@fwd [$i:tt] children_named) => {
         fn children_named(&self, node: $crate::NodeId, name: &str) -> Vec<$crate::NodeId> {
-            $crate::forward_ast_adapter!(@target self $i).children_named(node, name)
+            $crate::forward_arbor_adapter!(@target self $i).children_named(node, name)
         }
     };
     (@fwd [$i:tt] answers_to) => {
         fn answers_to(&self, node: $crate::NodeId, name: &str) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).answers_to(node, name)
+            $crate::forward_arbor_adapter!(@target self $i).answers_to(node, name)
         }
     };
     (@fwd [$i:tt] has_trait) => {
         fn has_trait(&self, node: $crate::NodeId, name: &str) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).has_trait(node, name)
+            $crate::forward_arbor_adapter!(@target self $i).has_trait(node, name)
         }
     };
     (@fwd [$i:tt] default_value) => {
         fn default_value(&self, node: $crate::NodeId) -> Option<$crate::Value> {
-            $crate::forward_ast_adapter!(@target self $i).default_value(node)
+            $crate::forward_arbor_adapter!(@target self $i).default_value(node)
         }
     };
     (@fwd [$i:tt] metadata) => {
         fn metadata(&self, node: $crate::NodeId, key: &str) -> Option<$crate::Value> {
-            $crate::forward_ast_adapter!(@target self $i).metadata(node, key)
+            $crate::forward_arbor_adapter!(@target self $i).metadata(node, key)
         }
     };
     (@fwd [$i:tt] metadata_keys) => {
         fn metadata_keys(&self, node: $crate::NodeId) -> Vec<String> {
-            $crate::forward_ast_adapter!(@target self $i).metadata_keys(node)
+            $crate::forward_arbor_adapter!(@target self $i).metadata_keys(node)
         }
     };
     (@fwd [$i:tt] metadata_catalogue) => {
         fn metadata_catalogue(&self) -> &'static [&'static str] {
-            $crate::forward_ast_adapter!(@target self $i).metadata_catalogue()
+            $crate::forward_arbor_adapter!(@target self $i).metadata_catalogue()
         }
     };
     (@fwd [$i:tt] aliased_metadata) => {
         fn aliased_metadata(&self, node: $crate::NodeId) -> &'static [&'static str] {
-            $crate::forward_ast_adapter!(@target self $i).aliased_metadata(node)
+            $crate::forward_arbor_adapter!(@target self $i).aliased_metadata(node)
         }
     };
     (@fwd [$i:tt] links) => {
         fn links(&self, node: $crate::NodeId) -> Vec<(String, $crate::NodeId)> {
-            $crate::forward_ast_adapter!(@target self $i).links(node)
+            $crate::forward_arbor_adapter!(@target self $i).links(node)
         }
     };
     (@fwd [$i:tt] backlinks) => {
         fn backlinks(&self, node: $crate::NodeId) -> Vec<(String, $crate::NodeId)> {
-            $crate::forward_ast_adapter!(@target self $i).backlinks(node)
+            $crate::forward_arbor_adapter!(@target self $i).backlinks(node)
         }
     };
     (@fwd [$i:tt] link_rows) => {
         fn link_rows(&self, node: $crate::NodeId) -> Vec<(String, $crate::NodeId, Option<$crate::NodeId>)> {
-            $crate::forward_ast_adapter!(@target self $i).link_rows(node)
+            $crate::forward_arbor_adapter!(@target self $i).link_rows(node)
         }
     };
     (@fwd [$i:tt] edge_rows) => {
         fn edge_rows(&self, node: $crate::NodeId) -> Vec<(String, $crate::NodeId, Option<$crate::NodeId>)> {
-            $crate::forward_ast_adapter!(@target self $i).edge_rows(node)
+            $crate::forward_arbor_adapter!(@target self $i).edge_rows(node)
         }
     };
     (@fwd [$i:tt] graph_bound) => {
         fn graph_bound(&self) -> usize {
-            $crate::forward_ast_adapter!(@target self $i).graph_bound()
+            $crate::forward_arbor_adapter!(@target self $i).graph_bound()
         }
     };
     (@fwd [$i:tt] may_hold_below) => {
         fn may_hold_below(&self, node: $crate::NodeId, name: Option<&str>, traits: &[&str]) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).may_hold_below(node, name, traits)
+            $crate::forward_arbor_adapter!(@target self $i).may_hold_below(node, name, traits)
         }
     };
     (@fwd [$i:tt] property_withheld) => {
         fn property_withheld(&self, node: $crate::NodeId, name: &str) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).property_withheld(node, name)
+            $crate::forward_arbor_adapter!(@target self $i).property_withheld(node, name)
         }
     };
     (@fwd [$i:tt] withheld_properties) => {
         fn withheld_properties(&self) -> Vec<String> {
-            $crate::forward_ast_adapter!(@target self $i).withheld_properties()
+            $crate::forward_arbor_adapter!(@target self $i).withheld_properties()
         }
     };
     (@fwd [$i:tt] nodes_withheld) => {
         fn nodes_withheld(&self) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).nodes_withheld()
+            $crate::forward_arbor_adapter!(@target self $i).nodes_withheld()
         }
     };
     (@fwd [$i:tt] graph_declarations) => {
         fn graph_declarations(&self) -> Vec<$crate::GraphDeclaration> {
-            $crate::forward_ast_adapter!(@target self $i).graph_declarations()
+            $crate::forward_arbor_adapter!(@target self $i).graph_declarations()
         }
     };
     (@fwd [$i:tt] graph_measure) => {
         fn graph_measure(&self, scope: &str, step: &str, measure: &str, nodes: &[$crate::NodeId]) -> Option<Vec<$crate::Value>> {
-            $crate::forward_ast_adapter!(@target self $i).graph_measure(scope, step, measure, nodes)
+            $crate::forward_arbor_adapter!(@target self $i).graph_measure(scope, step, measure, nodes)
         }
     };
     (@fwd [$i:tt] store_graph_measure) => {
         fn store_graph_measure(&self, scope: &str, step: &str, measure: &str, nodes: &[$crate::NodeId], values: &[$crate::Value]) {
-            $crate::forward_ast_adapter!(@target self $i).store_graph_measure(scope, step, measure, nodes, values)
+            $crate::forward_arbor_adapter!(@target self $i).store_graph_measure(scope, step, measure, nodes, values)
         }
     };
     (@fwd [$i:tt] backlink_rows) => {
         fn backlink_rows(&self, node: $crate::NodeId) -> Vec<(String, $crate::NodeId, Option<$crate::NodeId>)> {
-            $crate::forward_ast_adapter!(@target self $i).backlink_rows(node)
+            $crate::forward_arbor_adapter!(@target self $i).backlink_rows(node)
         }
     };
     (@fwd [$i:tt] backlinks_unsupported) => {
         fn backlinks_unsupported(&self, node: $crate::NodeId, label: Option<&str>) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).backlinks_unsupported(node, label)
+            $crate::forward_arbor_adapter!(@target self $i).backlinks_unsupported(node, label)
         }
     };
     (@fwd [$i:tt] link_consumed) => {
         fn link_consumed(&self, source: $crate::NodeId, label: &str) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).link_consumed(source, label)
+            $crate::forward_arbor_adapter!(@target self $i).link_consumed(source, label)
         }
     };
     (@fwd [$i:tt] resolve) => {
@@ -2766,7 +3465,7 @@ macro_rules! forward_ast_adapter {
             property: &str,
             hint: Option<&str>,
         ) -> Option<$crate::NodeId> {
-            $crate::forward_ast_adapter!(@target self $i).resolve(node, property, hint)
+            $crate::forward_arbor_adapter!(@target self $i).resolve(node, property, hint)
         }
     };
     (@fwd [$i:tt] external_ref) => {
@@ -2776,22 +3475,22 @@ macro_rules! forward_ast_adapter {
             property: &str,
             hint: Option<&str>,
         ) -> Option<$crate::ExternalRef> {
-            $crate::forward_ast_adapter!(@target self $i).external_ref(node, property, hint)
+            $crate::forward_arbor_adapter!(@target self $i).external_ref(node, property, hint)
         }
     };
     (@fwd [$i:tt] resolve_fragment) => {
         fn resolve_fragment(&self, node: $crate::NodeId, fragment: &str) -> Option<$crate::NodeId> {
-            $crate::forward_ast_adapter!(@target self $i).resolve_fragment(node, fragment)
+            $crate::forward_arbor_adapter!(@target self $i).resolve_fragment(node, fragment)
         }
     };
     (@fwd [$i:tt] ref_property) => {
         fn ref_property(&self, node: $crate::NodeId) -> Option<String> {
-            $crate::forward_ast_adapter!(@target self $i).ref_property(node)
+            $crate::forward_arbor_adapter!(@target self $i).ref_property(node)
         }
     };
     (@fwd [$i:tt] ref_label) => {
         fn ref_label(&self, node: $crate::NodeId, property: &str) -> Option<String> {
-            $crate::forward_ast_adapter!(@target self $i).ref_label(node, property)
+            $crate::forward_arbor_adapter!(@target self $i).ref_label(node, property)
         }
     };
     (@fwd [$i:tt] link_property) => {
@@ -2802,12 +3501,12 @@ macro_rules! forward_ast_adapter {
             target: $crate::NodeId,
             name: &str,
         ) -> Option<$crate::Value> {
-            $crate::forward_ast_adapter!(@target self $i).link_property(source, label, target, name)
+            $crate::forward_arbor_adapter!(@target self $i).link_property(source, label, target, name)
         }
     };
     (@fwd [$i:tt] document_by_ref) => {
         fn document_by_ref(&self, id: &str) -> Option<$crate::NodeId> {
-            $crate::forward_ast_adapter!(@target self $i).document_by_ref(id)
+            $crate::forward_arbor_adapter!(@target self $i).document_by_ref(id)
         }
     };
     (@fwd [$i:tt] reverse_resolve) => {
@@ -2817,7 +3516,7 @@ macro_rules! forward_ast_adapter {
             property: Option<&str>,
             hint: Option<&str>,
         ) -> Option<Vec<$crate::NodeId>> {
-            $crate::forward_ast_adapter!(@target self $i).reverse_resolve(node, property, hint)
+            $crate::forward_arbor_adapter!(@target self $i).reverse_resolve(node, property, hint)
         }
     };
     (@fwd [$i:tt] descendants_named) => {
@@ -2826,7 +3525,7 @@ macro_rules! forward_ast_adapter {
             node: $crate::NodeId,
             name: &str,
         ) -> Option<Vec<($crate::NodeId, usize)>> {
-            $crate::forward_ast_adapter!(@target self $i).descendants_named(node, name)
+            $crate::forward_arbor_adapter!(@target self $i).descendants_named(node, name)
         }
     };
     (@fwd [$i:tt] descendants_where) => {
@@ -2837,7 +3536,7 @@ macro_rules! forward_ast_adapter {
             property: &str,
             value: &$crate::Value,
         ) -> Option<Vec<($crate::NodeId, usize)>> {
-            $crate::forward_ast_adapter!(@target self $i)
+            $crate::forward_arbor_adapter!(@target self $i)
                 .descendants_where(node, name, property, value)
         }
     };
@@ -2847,7 +3546,7 @@ macro_rules! forward_ast_adapter {
             from: $crate::NodeId,
             plan: &$crate::adapter::StepPlan<'_>,
         ) -> Option<$crate::adapter::Selection> {
-            $crate::forward_ast_adapter!(@target self $i).select(from, plan)
+            $crate::forward_arbor_adapter!(@target self $i).select(from, plan)
         }
     };
     (@fwd [$i:tt] select_plan) => {
@@ -2856,7 +3555,7 @@ macro_rules! forward_ast_adapter {
             scope: &[&str],
             plan: &$crate::adapter::StepPlan<'_>,
         ) -> Option<Vec<bool>> {
-            $crate::forward_ast_adapter!(@target self $i).select_plan(scope, plan)
+            $crate::forward_arbor_adapter!(@target self $i).select_plan(scope, plan)
         }
     };
     (@fwd [$i:tt] estimate) => {
@@ -2865,52 +3564,68 @@ macro_rules! forward_ast_adapter {
             scope: &[&str],
             plan: &$crate::adapter::StepPlan<'_>,
         ) -> Option<$crate::adapter::Estimate> {
-            $crate::forward_ast_adapter!(@target self $i).estimate(scope, plan)
+            $crate::forward_arbor_adapter!(@target self $i).estimate(scope, plan)
         }
     };
     (@fwd [$i:tt] count) => {
         fn count(&self, from: $crate::NodeId, plan: &$crate::adapter::StepPlan<'_>) -> Option<usize> {
-            $crate::forward_ast_adapter!(@target self $i).count(from, plan)
+            $crate::forward_arbor_adapter!(@target self $i).count(from, plan)
         }
     };
     (@fwd [$i:tt] row_columns) => {
         fn row_columns(&self, node: $crate::NodeId) -> Option<Vec<String>> {
-            $crate::forward_ast_adapter!(@target self $i).row_columns(node)
+            $crate::forward_arbor_adapter!(@target self $i).row_columns(node)
         }
     };
     (@fwd [$i:tt] surface) => {
         fn surface(&self, node: $crate::NodeId) -> Option<$crate::Surface> {
-            $crate::forward_ast_adapter!(@target self $i).surface(node)
+            $crate::forward_arbor_adapter!(@target self $i).surface(node)
         }
     };
     (@fwd [$i:tt] judged_by_the_run) => {
         fn judged_by_the_run(&self, node: $crate::NodeId, name: &str) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).judged_by_the_run(node, name)
+            $crate::forward_arbor_adapter!(@target self $i).judged_by_the_run(node, name)
         }
     };
     (@fwd [$i:tt] mount_names) => {
         fn mount_names(&self) -> Option<Vec<String>> {
-            $crate::forward_ast_adapter!(@target self $i).mount_names()
+            $crate::forward_arbor_adapter!(@target self $i).mount_names()
+        }
+    };
+    (@fwd [$i:tt] children_stand) => {
+        fn children_stand(
+            &self,
+            node: $crate::NodeId,
+        ) -> Option<$crate::adapter::ChildrenStand> {
+            $crate::forward_arbor_adapter!(@target self $i).children_stand(node)
+        }
+    };
+    (@fwd [$i:tt] declared_children) => {
+        fn declared_children(
+            &self,
+            node: $crate::NodeId,
+        ) -> Option<$crate::adapter::DeclaredChildren> {
+            $crate::forward_arbor_adapter!(@target self $i).declared_children(node)
         }
     };
     (@fwd [$i:tt] intrinsic) => {
         fn intrinsic(&self, node: $crate::NodeId) -> $crate::NodeId {
-            $crate::forward_ast_adapter!(@target self $i).intrinsic(node)
+            $crate::forward_arbor_adapter!(@target self $i).intrinsic(node)
         }
     };
     (@fwd [$i:tt] row_text) => {
         fn row_text(&self, node: $crate::NodeId, f: &mut dyn FnMut(&[&str])) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).row_text(node, f)
+            $crate::forward_arbor_adapter!(@target self $i).row_text(node, f)
         }
     };
     (@fwd [$i:tt] prefetch_properties) => {
         fn prefetch_properties(&self, nodes: &[$crate::NodeId], names: &[&str]) {
-            $crate::forward_ast_adapter!(@target self $i).prefetch_properties(nodes, names)
+            $crate::forward_arbor_adapter!(@target self $i).prefetch_properties(nodes, names)
         }
     };
     (@fwd [$i:tt] prefetch_links) => {
         fn prefetch_links(&self, nodes: &[$crate::NodeId], dir: $crate::LinkDir) {
-            $crate::forward_ast_adapter!(@target self $i).prefetch_links(nodes, dir)
+            $crate::forward_arbor_adapter!(@target self $i).prefetch_links(nodes, dir)
         }
     };
     (@fwd [$i:tt] prefetch_links_by) => {
@@ -2920,7 +3635,7 @@ macro_rules! forward_ast_adapter {
             dir: $crate::LinkDir,
             by: $crate::LinkBy<'_>,
         ) {
-            $crate::forward_ast_adapter!(@target self $i).prefetch_links_by(nodes, dir, by)
+            $crate::forward_arbor_adapter!(@target self $i).prefetch_links_by(nodes, dir, by)
         }
     };
     (@fwd [$i:tt] link_rows_by) => {
@@ -2929,7 +3644,7 @@ macro_rules! forward_ast_adapter {
             node: $crate::NodeId,
             label: &str,
         ) -> Vec<(String, $crate::NodeId, Option<$crate::NodeId>)> {
-            $crate::forward_ast_adapter!(@target self $i).link_rows_by(node, label)
+            $crate::forward_arbor_adapter!(@target self $i).link_rows_by(node, label)
         }
     };
     (@fwd [$i:tt] backlink_rows_by) => {
@@ -2938,27 +3653,27 @@ macro_rules! forward_ast_adapter {
             node: $crate::NodeId,
             label: &str,
         ) -> Vec<(String, $crate::NodeId, Option<$crate::NodeId>)> {
-            $crate::forward_ast_adapter!(@target self $i).backlink_rows_by(node, label)
+            $crate::forward_arbor_adapter!(@target self $i).backlink_rows_by(node, label)
         }
     };
     (@fwd [$i:tt] whole_listings) => {
         fn whole_listings(&self) {
-            $crate::forward_ast_adapter!(@target self $i).whole_listings()
+            $crate::forward_arbor_adapter!(@target self $i).whole_listings()
         }
     };
     (@fwd [$i:tt] refresh) => {
         fn refresh(&self) {
-            $crate::forward_ast_adapter!(@target self $i).refresh()
+            $crate::forward_arbor_adapter!(@target self $i).refresh()
         }
     };
     (@fwd [$i:tt] quantifier_bound) => {
         fn quantifier_bound(&self) -> usize {
-            $crate::forward_ast_adapter!(@target self $i).quantifier_bound()
+            $crate::forward_arbor_adapter!(@target self $i).quantifier_bound()
         }
     };
     (@fwd [$i:tt] frontier_bound) => {
         fn frontier_bound(&self) -> usize {
-            $crate::forward_ast_adapter!(@target self $i).frontier_bound()
+            $crate::forward_arbor_adapter!(@target self $i).frontier_bound()
         }
     };
     (@fwd [$i:tt] link_property_names) => {
@@ -2968,7 +3683,7 @@ macro_rules! forward_ast_adapter {
             label: &str,
             target: $crate::NodeId,
         ) -> Vec<String> {
-            $crate::forward_ast_adapter!(@target self $i).link_property_names(source, label, target)
+            $crate::forward_arbor_adapter!(@target self $i).link_property_names(source, label, target)
         }
     };
     (@fwd [$i:tt] edge_weights) => {
@@ -2980,22 +3695,22 @@ macro_rules! forward_ast_adapter {
             row: Option<$crate::NodeId>,
             forward: bool,
         ) -> Vec<$crate::Value> {
-            $crate::forward_ast_adapter!(@target self $i).edge_weights(source, label, target, row, forward)
+            $crate::forward_arbor_adapter!(@target self $i).edge_weights(source, label, target, row, forward)
         }
     };
     (@fwd [$i:tt] acyclic_link) => {
-        fn acyclic_link(&self, label: &str) -> Option<String> {
-            $crate::forward_ast_adapter!(@target self $i).acyclic_link(label)
+        fn acyclic_link(&self, node: $crate::NodeId, label: &str) -> Option<String> {
+            $crate::forward_arbor_adapter!(@target self $i).acyclic_link(node, label)
         }
     };
     (@fwd [$i:tt] provenance) => {
         fn provenance(&self, node: $crate::NodeId) -> $crate::Provenance {
-            $crate::forward_ast_adapter!(@target self $i).provenance(node)
+            $crate::forward_arbor_adapter!(@target self $i).provenance(node)
         }
     };
     (@fwd [$i:tt] has_node) => {
         fn has_node(&self, node: $crate::NodeId) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).has_node(node)
+            $crate::forward_arbor_adapter!(@target self $i).has_node(node)
         }
     };
     (@fwd [$i:tt] prose_between) => {
@@ -3006,23 +3721,33 @@ macro_rules! forward_ast_adapter {
             end: Option<$crate::NodeId>,
             end_at: Option<i64>,
         ) -> Option<String> {
-            $crate::forward_ast_adapter!(@target self $i)
+            $crate::forward_arbor_adapter!(@target self $i)
                 .prose_between(start, start_at, end, end_at)
         }
     };
     (@fwd [$i:tt] provenance_list) => {
         fn provenance_list(&self, node: $crate::NodeId) -> $crate::ProvenanceList {
-            $crate::forward_ast_adapter!(@target self $i).provenance_list(node)
+            $crate::forward_arbor_adapter!(@target self $i).provenance_list(node)
+        }
+    };
+    (@fwd [$i:tt] elevated) => {
+        fn elevated(&self, node: $crate::NodeId) -> bool {
+            $crate::forward_arbor_adapter!(@target self $i).elevated(node)
+        }
+    };
+    (@fwd [$i:tt] elevated_from) => {
+        fn elevated_from(&self, node: $crate::NodeId) -> $crate::Origins {
+            $crate::forward_arbor_adapter!(@target self $i).elevated_from(node)
         }
     };
     (@fwd [$i:tt] declared_notation) => {
         fn declared_notation(&self, node: $crate::NodeId) -> Option<String> {
-            $crate::forward_ast_adapter!(@target self $i).declared_notation(node)
+            $crate::forward_arbor_adapter!(@target self $i).declared_notation(node)
         }
     };
     (@fwd [$i:tt] not_in_notation) => {
         fn not_in_notation(&self, node: $crate::NodeId, name: &str) -> Option<String> {
-            $crate::forward_ast_adapter!(@target self $i).not_in_notation(node, name)
+            $crate::forward_arbor_adapter!(@target self $i).not_in_notation(node, name)
         }
     };
     (@fwd [$i:tt] graft_node) => {
@@ -3031,7 +3756,7 @@ macro_rules! forward_ast_adapter {
             node: $crate::NodeId,
             notation: Option<&str>,
         ) -> Option<Result<$crate::NodeId, $crate::GraftRefusal>> {
-            $crate::forward_ast_adapter!(@target self $i).graft_node(node, notation)
+            $crate::forward_arbor_adapter!(@target self $i).graft_node(node, notation)
         }
     };
     (@fwd [$i:tt] graft_property) => {
@@ -3041,7 +3766,7 @@ macro_rules! forward_ast_adapter {
             name: &str,
             notation: &str,
         ) -> Option<Result<$crate::NodeId, $crate::GraftRefusal>> {
-            $crate::forward_ast_adapter!(@target self $i).graft_property(node, name, notation)
+            $crate::forward_arbor_adapter!(@target self $i).graft_property(node, name, notation)
         }
     };
     (@fwd [$i:tt] graft_text) => {
@@ -3050,33 +3775,75 @@ macro_rules! forward_ast_adapter {
             text: &str,
             notation: Option<&str>,
         ) -> Option<Result<$crate::NodeId, $crate::GraftRefusal>> {
-            $crate::forward_ast_adapter!(@target self $i).graft_text(text, notation)
+            $crate::forward_arbor_adapter!(@target self $i).graft_text(text, notation)
         }
     };
     (@fwd [$i:tt] grafts_on_demand) => {
         fn grafts_on_demand(&self) -> bool {
-            $crate::forward_ast_adapter!(@target self $i).grafts_on_demand()
+            $crate::forward_arbor_adapter!(@target self $i).grafts_on_demand()
         }
     };
     (@fwd [$i:tt] form_of) => {
         fn form_of(&self, node: NodeId) -> Option<$crate::Form> {
-            $crate::forward_ast_adapter!(@target self $i).form_of(node)
+            $crate::forward_arbor_adapter!(@target self $i).form_of(node)
         }
     };
     (@fwd [$i:tt] unit_scale) => {
         fn unit_scale(&self, expr: &str) -> Option<(f64, String)> {
-            $crate::forward_ast_adapter!(@target self $i).unit_scale(expr)
+            $crate::forward_arbor_adapter!(@target self $i).unit_scale(expr)
         }
     };
     (@fwd [$i:tt] unit_names) => {
         fn unit_names(&self) -> Vec<String> {
-            $crate::forward_ast_adapter!(@target self $i).unit_names()
+            $crate::forward_arbor_adapter!(@target self $i).unit_names()
         }
     };
 }
 
-impl AstAdapter for Box<dyn AstAdapter> {
-    crate::forward_ast_adapter!(*);
+impl ArborAdapter for Box<dyn ArborAdapter> {
+    crate::forward_arbor_adapter!(*);
+}
+
+/// Every method of [`ArborAdapter`], in the trait's order: the table
+/// [`forward_arbor_adapter!`] forwards, as names.
+pub const ARBOR_ADAPTER_METHODS: &[&str] = crate::forward_arbor_adapter!(@methods [@names]);
+
+/// The names of the `fn` items at `indent` within `block`.
+fn fn_names<'a>(block: &'a str, indent: &str) -> Vec<&'a str> {
+    block
+        .lines()
+        .filter_map(|l| l.strip_prefix(indent)?.strip_prefix("fn "))
+        .map(|rest| {
+            rest.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// The methods of [`ArborAdapter`] that the `impl` block opening with
+/// the line `head` in `source` does not define, in the trait's order:
+/// what a forwarder written by hand leaves to the trait's defaults.
+/// The forwarder's own test holds this against the names it leaves on
+/// purpose, each with its reason, so a method added to the trait
+/// fails that test until it is forwarded or named there. The source
+/// is read as `rustfmt` leaves it, the block at the file's top level.
+///
+/// # Panics
+///
+/// Where no block in `source` opens with `head`.
+#[doc(hidden)]
+pub fn methods_left_to_defaults(source: &str, head: &str) -> Vec<&'static str> {
+    let Some((_, block)) = source.split_once(head) else {
+        panic!("no block opens with `{head}`");
+    };
+    let block = block.split_once("\n}\n").map_or(block, |(b, _)| b);
+    let defined = fn_names(block, "    ");
+    ARBOR_ADAPTER_METHODS
+        .iter()
+        .copied()
+        .filter(|m| !defined.contains(m))
+        .collect()
 }
 
 /// The label a reference declared by `property` gives its edge:
@@ -3084,13 +3851,23 @@ impl AstAdapter for Box<dyn AstAdapter> {
 /// (`manager_id` → `manager`, `authorId` → `author`; spec: A table
 /// with foreign keys). A name that is only the suffix (`id`, `_id`)
 /// or ends otherwise labels the edge as written.
+///
+/// `Id` after an underscore is no camel case, and the name is
+/// "named without the suffix": `Album_Id` labels its edge by its
+/// full name. It lost the `Id` and kept the underscore, `->Album_`
+/// (lang's finding of 2026-12-18; whether a suffix in another case
+/// is the suffix is its question L34, the owner's).
 pub fn reference_label(property: &str) -> &str {
-    for suffix in ["_id", "Id"] {
-        if let Some(stem) = property.strip_suffix(suffix)
-            && !stem.is_empty()
-        {
-            return stem;
-        }
+    if let Some(stem) = property.strip_suffix("_id")
+        && !stem.is_empty()
+    {
+        return stem;
+    }
+    if let Some(stem) = property.strip_suffix("Id")
+        && !stem.is_empty()
+        && !stem.ends_with('_')
+    {
+        return stem;
     }
     property
 }
@@ -3113,6 +3890,30 @@ pub fn reference_labels<'a>(properties: impl IntoIterator<Item = &'a str>) -> Ve
 
 #[cfg(test)]
 mod line {
+    /// The label of a reference is its column without a trailing
+    /// `_id` or camel-case `Id`, and the full name otherwise (spec: A
+    /// table with foreign keys).
+    #[test]
+    fn a_reference_is_labelled_by_its_column_without_the_suffix() {
+        use super::reference_label;
+        for (column, label) in [
+            ("manager_id", "manager"),
+            ("authorId", "author"),
+            ("manager", "manager"),
+            ("id", "id"),
+            ("_id", "_id"),
+            ("Id", "Id"),
+            // `Id` after an underscore is no camel case: the full
+            // name (it was `Album_`)
+            ("Album_Id", "Album_Id"),
+            // a suffix in capitals is none of the two the text names
+            ("ALBUM_ID", "ALBUM_ID"),
+            ("AlbumID", "AlbumID"),
+        ] {
+            assert_eq!(reference_label(column), label, "{column}");
+        }
+    }
+
     use super::*;
 
     /// In the line a name that holds one of the line's marks stands
@@ -3156,12 +3957,24 @@ mod line {
             dpid: Some("hosts/a@b".to_string()),
             ..Provenance::default()
         };
+        // the source's name, a colon, the path under the source
         assert_eq!(
             entry.canonical().as_deref(),
-            Some("?/h/\"@hosts\"/0/name@2026-07-28T14:00:00Z#hosts/\"a@b\"")
+            Some("?h:/\"@hosts\"/0/name@2026-07-28T14:00:00Z#hosts/\"a@b\"")
         );
         // the path and the locator are as the parser's rule has them
         assert_eq!(entry.locator().as_deref(), Some("/h/@hosts/0/name"));
+        // a source's own root, and a source the run gave no name
+        let root = Provenance {
+            source: Some("h".to_string()),
+            ..Provenance::default()
+        };
+        assert_eq!(root.canonical().as_deref(), Some("?h:/"));
+        let unnamed = Provenance {
+            path: Some("/row[2]".to_string()),
+            ..Provenance::default()
+        };
+        assert_eq!(unnamed.canonical().as_deref(), Some("?/row[2]"));
         // an entry that stands for many
         let many = Provenance {
             path: Some("/@hosts".to_string()),
@@ -3170,6 +3983,186 @@ mod line {
             ..Provenance::default()
         };
         assert_eq!(many.canonical().as_deref(), Some("?/\"@hosts\"×≤2000"));
+        let many_of_a_source = Provenance {
+            source: Some("big".to_string()),
+            path: Some("/".to_string()),
+            count: Some(10000),
+            at_most: Some(false),
+            ..Provenance::default()
+        };
+        assert_eq!(
+            many_of_a_source.canonical().as_deref(),
+            Some("?big:/×10000")
+        );
+        // The digests, each after its mark and each at most once,
+        // node, ancestry, subtree: after the identifier, after the
+        // instant where the entry has no identifier, and after the
+        // place where it has neither. A digest is its 64 characters
+        // with no word before them.
+        const NODE: &str = "9bc05ec3342333ff548297ff395d96e1f0fa414cd6456ed3c26aa88ca1eafba9";
+        const ANCESTRY: &str = "58ece926295a8c433f412d2e7d9fa494921dfd535d62924e45985fca4fe438d8";
+        const SUBTREE: &str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+        let all = |entry: &Provenance| Provenance {
+            node_digest: Some(NODE.to_string()),
+            ancestry_digest: Some(ANCESTRY.to_string()),
+            subtree_digest: Some(SUBTREE.to_string()),
+            ..entry.clone()
+        };
+        assert_eq!(
+            all(&entry).canonical().expect("a line"),
+            format!(
+                "?h:/\"@hosts\"/0/name@2026-07-28T14:00:00Z#hosts/\"a@b\"*{NODE}**{ANCESTRY}\
+                 ***{SUBTREE}"
+            )
+        );
+        let ancestry = |entry: &Provenance| {
+            Provenance {
+                ancestry_digest: Some(ANCESTRY.to_string()),
+                ..entry.clone()
+            }
+            .canonical()
+            .expect("a line")
+        };
+        let no_dpid = Provenance {
+            dpid: None,
+            ..entry.clone()
+        };
+        assert_eq!(
+            ancestry(&no_dpid),
+            format!("?h:/\"@hosts\"/0/name@2026-07-28T14:00:00Z**{ANCESTRY}")
+        );
+        let read = Provenance {
+            path: Some("/row[2]".to_string()),
+            field: Some("title".to_string()),
+            ..Provenance::default()
+        };
+        assert_eq!(ancestry(&read), format!("?/row[2]::title**{ANCESTRY}"));
+        // two entries, each with its own, under one question mark
+        assert_eq!(
+            Provenance::canonical_list(&[
+                Provenance {
+                    ancestry_digest: Some(ANCESTRY.to_string()),
+                    ..read.clone()
+                },
+                read.clone(),
+            ])
+            .as_deref(),
+            Some(format!("?/row[2]::title**{ANCESTRY};/row[2]::title").as_str())
+        );
+        // an entry that stands for many writes its place and its
+        // count, as before
+        assert_eq!(
+            all(&many).canonical().expect("a line"),
+            "?/\"@hosts\"×≤2000"
+        );
+        // An entry that names no place, of a layer of digests alone:
+        // no question mark, the instant and the digests.
+        let digests_alone = Provenance {
+            instant: Some((1_785_247_200, 0, Some(0))),
+            node_digest: Some(NODE.to_string()),
+            ..Provenance::default()
+        };
+        assert_eq!(
+            digests_alone.canonical().expect("a line"),
+            format!("@2026-07-28T14:00:00Z*{NODE}")
+        );
+        // (two such entries that write alike are two in the line)
+        assert_eq!(
+            Provenance::canonical_list(&[digests_alone.clone(), digests_alone]).as_deref(),
+            Some(format!("@2026-07-28T14:00:00Z*{NODE};@2026-07-28T14:00:00Z*{NODE}").as_str())
+        );
+        // a name that holds a mark stands in quotes, a star among them
+        let starred = Provenance {
+            path: Some("/a*b/1".to_string()),
+            ..Provenance::default()
+        };
+        assert_eq!(starred.canonical().as_deref(), Some("?/\"a*b\"/1"));
+    }
+
+    /// A string read back is the entries it was written from, with
+    /// the parts it holds: `decode(provenance)`.
+    #[test]
+    fn a_string_reads_back_into_its_entries() {
+        const NODE: &str = "9bc05ec3342333ff548297ff395d96e1f0fa414cd6456ed3c26aa88ca1eafba9";
+        const SUBTREE: &str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+        let entries = vec![
+            Provenance {
+                source: Some("lib".to_string()),
+                path: Some("/@hosts/0/name".to_string()),
+                field: Some("title".to_string()),
+                instant: Some((1_785_247_200, 0, Some(0))),
+                // (a part of a key as a step writes it, in its quotes)
+                dpid: Some("hosts/\"a@b\"".to_string()),
+                node_digest: Some(NODE.to_string()),
+                subtree_digest: Some(SUBTREE.to_string()),
+                ..Provenance::default()
+            },
+            // a source's own root, a name that holds a colon
+            Provenance {
+                source: Some("a:b".to_string()),
+                path: Some("/".to_string()),
+                ..Provenance::default()
+            },
+            // no source, a step that a path writes in quotes and one
+            // with an ordinal, and an identifier whose step the
+            // string alone puts in quotes, for the mark it holds
+            Provenance {
+                path: Some("/\"shelf name\"/row[2]".to_string()),
+                field: Some("first name".to_string()),
+                dpid: Some("@log/7".to_string()),
+                ..Provenance::default()
+            },
+            // an entry that stands for many
+            Provenance {
+                source: Some("big".to_string()),
+                path: Some("/".to_string()),
+                count: Some(10000),
+                at_most: Some(true),
+                ..Provenance::default()
+            },
+        ];
+        let line = Provenance::canonical_list(&entries).expect("a line");
+        assert_eq!(
+            line,
+            format!(
+                "?lib:/\"@hosts\"/0/name::title@2026-07-28T14:00:00Z#hosts/\"a@b\"*{NODE}***{SUBTREE};\
+                 \"a:b\":/;/\"shelf name\"/row[2]::\"first name\"#\"@log\"/7;big:/×≤10000"
+            )
+        );
+        assert_eq!(Provenance::read_list(&line), Some(entries));
+        // digests alone, with no question mark
+        let alone = Provenance {
+            instant: Some((1_785_247_200, 0, Some(0))),
+            node_digest: Some(NODE.to_string()),
+            ..Provenance::default()
+        };
+        assert_eq!(
+            Provenance::read_list(&format!("@2026-07-28T14:00:00Z*{NODE}")),
+            Some(vec![alone])
+        );
+        // an entry that stands for many with no place: its count alone
+        let many_alone = Provenance {
+            count: Some(12),
+            at_most: Some(false),
+            ..Provenance::default()
+        };
+        assert_eq!(many_alone.canonical().as_deref(), Some("×12"));
+        assert_eq!(Provenance::read_list("×12"), Some(vec![many_alone]));
+        // what is no provenance string
+        for text in [
+            "",
+            "?",
+            "?lib",
+            "?lib:books",
+            "?/a@yesterday",
+            "?/a*1234",
+            &format!("?/a***{SUBTREE}*{NODE}"),
+            "?/a×",
+            "?/a;",
+            "?/\"a",
+        ] {
+            assert_eq!(Provenance::read_list(text), None, "{text}");
+        }
     }
 }
 
@@ -3177,42 +4170,22 @@ mod line {
 mod forwarding {
     use super::*;
 
-    /// The names of the `fn` items at `indent` within `block`.
-    fn fn_names(block: &str, indent: &str) -> Vec<String> {
-        block
-            .lines()
-            .filter_map(|l| l.strip_prefix(indent)?.strip_prefix("fn "))
-            .map(|rest| {
-                rest.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .next()
-                    .unwrap()
-                    .to_string()
-            })
-            .collect()
-    }
-
     /// The macro's method table is the trait's method list — a
-    /// method added to `AstAdapter` without a forwarding arm would
+    /// method added to `ArborAdapter` without a forwarding arm would
     /// otherwise answer with the trait default inside every wrapper.
     #[test]
     fn the_macro_lists_every_trait_method() {
         let src = include_str!("adapter.rs");
-        let trait_src = &src[src.find("pub trait AstAdapter {").unwrap()..];
+        let trait_src = &src[src.find("pub trait ArborAdapter {").unwrap()..];
         let trait_src = &trait_src[..trait_src.find("\n}\n").unwrap()];
         let in_trait = fn_names(trait_src, "    ");
 
-        let table = &src[src
-            .find("coverage test reads this list from the source.")
-            .unwrap()..];
-        let table = &table[table.find('\n').unwrap()..table.find(");").unwrap()];
-        let listed: Vec<String> = table.split_whitespace().map(str::to_string).collect();
-
         assert_eq!(
-            listed, in_trait,
+            ARBOR_ADAPTER_METHODS, in_trait,
             "the forwarding table drifted from the trait"
         );
 
-        let macro_src = &src[src.find("macro_rules! forward_ast_adapter").unwrap()..];
+        let macro_src = &src[src.find("macro_rules! forward_arbor_adapter").unwrap()..];
         let macro_src = &macro_src[..macro_src.find("\n}\n").unwrap()];
         for m in &in_trait {
             assert!(
@@ -3243,7 +4216,7 @@ mod forwarding {
         }
     }
 
-    impl AstAdapter for Probe {
+    impl ArborAdapter for Probe {
         fn root(&self) -> NodeId {
             n(1)
         }
@@ -3517,21 +4490,169 @@ mod forwarding {
                 elided: node.0 as u32,
             }
         }
+        fn elevated(&self, node: NodeId) -> bool {
+            node.0 == 2
+        }
+        fn elevated_from(&self, node: NodeId) -> crate::Origins {
+            crate::Origins {
+                more: node.0 as u32,
+                ..Default::default()
+            }
+        }
         fn unit_scale(&self, expr: &str) -> Option<(f64, String)> {
             Some((expr.len() as f64, format!("scale:{expr}")))
         }
         fn unit_names(&self) -> Vec<String> {
             vec!["probe".to_string()]
         }
+        fn acyclic_link(&self, node: NodeId, label: &str) -> Option<String> {
+            Some(format!("promised:{}:{label}", node.0))
+        }
+        fn link_rows(&self, node: NodeId) -> Vec<(String, NodeId, Option<NodeId>)> {
+            vec![("row".into(), n(node.0 + 41), Some(n(4)))]
+        }
+        fn edge_rows(&self, node: NodeId) -> Vec<(String, NodeId, Option<NodeId>)> {
+            vec![("edge".into(), n(node.0 + 43), Some(n(5)))]
+        }
+        fn backlink_rows(&self, node: NodeId) -> Vec<(String, NodeId, Option<NodeId>)> {
+            vec![("backrow".into(), n(node.0 + 47), None)]
+        }
+        fn link_consumed(&self, source: NodeId, label: &str) -> bool {
+            source.0 == 2 && label == "lbl"
+        }
+        fn may_hold_below(&self, node: NodeId, name: Option<&str>, traits: &[&str]) -> bool {
+            !(node.0 == 2 && name == Some("abc") && traits == ["t"])
+        }
+        fn surface(&self, node: NodeId) -> Option<Surface> {
+            Some(Surface {
+                container: format!("/c{}", node.0),
+                ..Default::default()
+            })
+        }
+        fn judged_by_the_run(&self, node: NodeId, name: &str) -> bool {
+            !(node.0 == 2 && name == "nm")
+        }
+        fn mount_names(&self) -> Option<Vec<String>> {
+            Some(vec!["m".to_string()])
+        }
+        fn children_stand(&self, node: NodeId) -> Option<ChildrenStand> {
+            (node.0 == 2).then_some(ChildrenStand::Unordered)
+        }
+
+        fn declared_children(&self, node: NodeId) -> Option<DeclaredChildren> {
+            Some(DeclaredChildren {
+                one: "child",
+                many: "children",
+                names: vec![format!("child{}", node.0)],
+            })
+        }
+        fn row_columns(&self, node: NodeId) -> Option<Vec<String>> {
+            Some(vec![format!("col{}", node.0)])
+        }
+        fn intrinsic(&self, node: NodeId) -> NodeId {
+            n(node.0 + 2000)
+        }
+        fn row_text(&self, node: NodeId, f: &mut dyn FnMut(&[&str])) -> bool {
+            f(&["cell", &node.0.to_string()]);
+            node.0 == 2
+        }
+        fn whole_listings(&self) {
+            TOLD.with(|t| t.set(t.get() + 1));
+        }
+        fn refresh(&self) {
+            TOLD.with(|t| t.set(t.get() + 10));
+        }
+        fn edge_weights(
+            &self,
+            source: NodeId,
+            label: &str,
+            target: NodeId,
+            row: Option<NodeId>,
+            forward: bool,
+        ) -> Vec<Value> {
+            vec![
+                Value::Int((source.0 + target.0 * 10 + row.map_or(0, |r| r.0) * 100) as i64),
+                Value::Str(format!("{label}:{forward}")),
+            ]
+        }
+        fn property_withheld(&self, node: NodeId, name: &str) -> bool {
+            node.0 == 2 && name == "k"
+        }
+        fn withheld_properties(&self) -> Vec<String> {
+            vec!["held".to_string()]
+        }
+        fn nodes_withheld(&self) -> bool {
+            true
+        }
+        fn graph_bound(&self) -> usize {
+            7777
+        }
+        fn graph_declarations(&self) -> Vec<crate::graph::edges::GraphDeclaration> {
+            vec![crate::graph::edges::GraphDeclaration {
+                scope: "/s".into(),
+                step: "->*".into(),
+                measures: vec!["rank".into()],
+            }]
+        }
+        fn graph_measure(
+            &self,
+            scope: &str,
+            step: &str,
+            measure: &str,
+            nodes: &[NodeId],
+        ) -> Option<Vec<Value>> {
+            Some(vec![Value::Int(
+                (scope.len() + step.len() * 10 + measure.len() * 100 + nodes.len() * 1000) as i64,
+            )])
+        }
+        fn store_graph_measure(
+            &self,
+            scope: &str,
+            step: &str,
+            measure: &str,
+            nodes: &[NodeId],
+            values: &[Value],
+        ) {
+            TOLD.with(|t| {
+                t.set(
+                    scope.len()
+                        + step.len() * 10
+                        + measure.len() * 100
+                        + nodes.len() * 1000
+                        + values.len() * 10000,
+                )
+            });
+        }
+        fn declared_notation(&self, node: NodeId) -> Option<String> {
+            Some(format!("notation{}", node.0))
+        }
+        fn graft_text(
+            &self,
+            text: &str,
+            notation: Option<&str>,
+        ) -> Option<Result<NodeId, GraftRefusal>> {
+            Some(match notation {
+                Some(n) => Ok(NodeId((text.len() + n.len()) as u64)),
+                None => Err(GraftRefusal::Refused(format!("text:{text}"))),
+            })
+        }
+        fn grafts_on_demand(&self) -> bool {
+            true
+        }
+        fn form_of(&self, node: NodeId) -> Option<crate::Form> {
+            (node.0 == 2).then(|| crate::Form::Pipeline(Vec::new()))
+        }
     }
 
     thread_local! {
         static PREFETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// What the probe was told by a method that answers nothing.
+        static TOLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// Every method of `w` answers as `Probe` does, except those in
     /// `except`, which the wrapper defines itself.
-    fn assert_forwards(w: &dyn AstAdapter, except: &[&str]) {
+    fn assert_forwards(w: &dyn ArborAdapter, except: &[&str]) {
         let p = Probe;
         let v = Value::Int(6);
         macro_rules! same {
@@ -3634,24 +4755,86 @@ mod forwarding {
         same!(frontier_bound);
         same!(link_property_names, n(1), "e", n(2));
         same!(edge_weights, n(1), "e", n(2), None, true);
+        same!(acyclic_link, n(2), "e");
         same!(provenance, n(2));
         same!(has_node, n(8));
         same!(has_node, n(9));
         same!(prose_between, n(2), Some(4), Some(n(3)), None);
         same!(prose_between, n(2), None, None, None);
         same!(provenance_list, n(2));
+        same!(elevated, n(2));
+        same!(elevated, n(3));
+        same!(elevated_from, n(2));
         same!(unit_scale, "km");
         same!(unit_names);
         same!(not_in_notation, n(2), "json");
         same!(graft_node, n(2), Some("json"));
         same!(graft_node, n(2), None);
         same!(graft_property, n(2), "col", "json");
+        same!(link_rows, n(2));
+        same!(edge_rows, n(2));
+        same!(backlink_rows, n(2));
+        same!(link_consumed, n(2), "lbl");
+        same!(link_consumed, n(3), "lbl");
+        same!(may_hold_below, n(2), Some("abc"), &["t"]);
+        same!(may_hold_below, n(3), None, &[]);
+        same!(surface, n(2));
+        same!(judged_by_the_run, n(2), "nm");
+        same!(judged_by_the_run, n(3), "nm");
+        same!(mount_names);
+        same!(children_stand, n(2));
+        same!(children_stand, n(3));
+        same!(declared_children, n(2));
+        same!(row_columns, n(2));
+        same!(intrinsic, n(2));
+        if !except.contains(&"row_text") {
+            let read = |a: &dyn ArborAdapter, node: NodeId| {
+                let mut cells: Vec<String> = Vec::new();
+                let whole = a.row_text(node, &mut |row| {
+                    cells.extend(row.iter().map(|c| c.to_string()))
+                });
+                (whole, cells)
+            };
+            assert_eq!(read(w, n(2)), read(&p, n(2)), "row_text");
+            assert_eq!(read(w, n(3)), read(&p, n(3)), "row_text");
+        }
+        if !except.contains(&"whole_listings") {
+            TOLD.with(|t| t.set(0));
+            w.whole_listings();
+            assert_eq!(TOLD.with(|t| t.get()), 1, "whole_listings");
+        }
+        if !except.contains(&"refresh") {
+            TOLD.with(|t| t.set(0));
+            w.refresh();
+            assert_eq!(TOLD.with(|t| t.get()), 10, "refresh");
+        }
+        same!(property_withheld, n(2), "k");
+        same!(property_withheld, n(3), "k");
+        same!(withheld_properties);
+        same!(nodes_withheld);
+        same!(graph_bound);
+        same!(graph_declarations);
+        same!(graph_measure, "s", "st", "msr", &[n(1), n(2)]);
+        if !except.contains(&"store_graph_measure") {
+            TOLD.with(|t| t.set(0));
+            w.store_graph_measure("s", "st", "msr", &[n(1), n(2)], std::slice::from_ref(&v));
+            assert_eq!(TOLD.with(|t| t.get()), 12321, "store_graph_measure");
+        }
+        same!(declared_notation, n(2));
+        same!(graft_text, "txt", Some("json"));
+        same!(graft_text, "txt", None);
+        same!(grafts_on_demand);
+        if !except.contains(&"form_of") {
+            let text = |a: &dyn ArborAdapter, node: NodeId| a.form_of(node).map(|f| f.text());
+            assert_eq!(text(w, n(2)), text(&p, n(2)), "form_of");
+            assert_eq!(text(w, n(3)), text(&p, n(3)), "form_of");
+        }
     }
 
     #[test]
     fn every_wrapper_forwards_every_method() {
         let p = Probe;
-        let b: Box<dyn AstAdapter> = Box::new(Probe);
+        let b: Box<dyn ArborAdapter> = Box::new(Probe);
         assert_forwards(&b, &[]);
 
         let s = crate::graph::source::Sourced {
@@ -3675,7 +4858,46 @@ mod forwarding {
             crate::graph::autounits::Suffixes::Known,
             "probe",
         );
-        assert_forwards(&u, &["descendants_named", "descendants_where"]);
+        // and a member's surface, which the layer leaves open: it
+        // renames the properties, and the source's own list would
+        // warn of the new names
+        assert_forwards(&u, &["descendants_named", "descendants_where", "surface"]);
         assert_eq!(u.descendants_named(n(2), "x"), None);
+        assert_eq!(u.surface(n(2)), None);
+    }
+
+    /// The probe answers every method of the trait and the comparison
+    /// asks every one. A method the probe left to the trait's default
+    /// was compared default against default, or not at all, and an
+    /// arm of the macro that forwarded it to another method, or to
+    /// nothing, passed: 25 of the 88 stood so (the review of
+    /// 2026-12-17, fix F25). A method added to the trait fails here
+    /// until the probe answers it and `assert_forwards` compares it.
+    #[test]
+    fn the_probe_answers_and_the_comparison_asks_every_method() {
+        let src = include_str!("adapter.rs");
+        let block = |head: &str| {
+            let from = &src[src.find(head).unwrap()..];
+            &from[..from.find("\n    }\n").unwrap()]
+        };
+        let answered = fn_names(block("    impl ArborAdapter for Probe {"), "        ");
+        let compared = block("    fn assert_forwards(");
+        for m in ARBOR_ADAPTER_METHODS {
+            assert!(
+                answered.contains(m),
+                "the probe leaves {m} to the trait's default"
+            );
+            assert!(
+                [
+                    format!("same!({m});"),
+                    format!("same!({m},"),
+                    format!("w.{m}("),
+                    format!("a.{m}(")
+                ]
+                .iter()
+                .any(|call| compared.contains(call.as_str())),
+                "assert_forwards does not compare {m}"
+            );
+        }
     }
 }

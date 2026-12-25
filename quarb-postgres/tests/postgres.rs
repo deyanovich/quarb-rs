@@ -54,6 +54,24 @@ fn fk_machinery() {
     );
 }
 
+/// Whether the fixture declares `tracks.price` a four-byte float
+/// (`real`): a fixture loaded by hand may, and the repo's loader
+/// declares it double precision. The tests that read the column
+/// hold either.
+fn price_is_real() -> bool {
+    let config = std::env::var("QUARB_PG").expect("QUARB_PG connection string");
+    let none = quarb_relational::PlanOrder::default();
+    let (_, rows) = quarb_postgres::raw_query(
+        &config,
+        "SELECT data_type::text FROM information_schema.columns \
+         WHERE table_name = 'tracks' AND column_name = 'price'",
+        &none,
+        None,
+    )
+    .unwrap();
+    matches!(rows.first().and_then(|r| r.first()), Some(quarb::Value::Str(t)) if t == "real")
+}
+
 #[test]
 #[ignore = "needs QUARB_PG pointing at a music-store database"]
 fn sql_shapes() {
@@ -64,13 +82,23 @@ fn sql_shapes() {
             "/tracks/* | ::price | .artist(::album_id-->::artist_id-->::name) @|{.artist} sum \
              | .rev | %."
         ),
-        // (the fixture's `price REAL` is a four-byte float here, read
-        // as the nearest double: 0.99 is 0.9900000095367432)
-        vec![
-            r#"%(artist = "Holst"; rev = 3.569999933242798)"#,
-            r#"%(artist = "Bartok"; rev = 3.569999933242798)"#,
-            r#"%(artist = "Satie"; rev = 0.9900000095367432)"#
-        ]
+        // (where the fixture declares `price` a four-byte float it is
+        // read as the nearest double, 0.99 as 0.9900000095367432;
+        // the repo's loader, `scripts/test-dbs.sh`, declares it
+        // double precision, as SQLite's REAL is)
+        if price_is_real() {
+            vec![
+                r#"%(artist = "Holst"; rev = 3.569999933242798)"#,
+                r#"%(artist = "Bartok"; rev = 3.569999933242798)"#,
+                r#"%(artist = "Satie"; rev = 0.9900000095367432)"#,
+            ]
+        } else {
+            vec![
+                r#"%(artist = "Holst"; rev = 3.5700000000000003)"#,
+                r#"%(artist = "Bartok"; rev = 3.5700000000000003)"#,
+                r#"%(artist = "Satie"; rev = 0.99)"#,
+            ]
+        }
     );
     assert_eq!(
         values(
@@ -229,8 +257,8 @@ fn text_comparisons_columns_and_arithmetic_answer_as_the_scan() {
 /// a float column plainly, under a parallel plan in whatever order
 /// its workers return, and the last digits of a sum move from run
 /// to run; `sum(x ORDER BY key)` adds in the order the scan reads
-/// the rows. A four-byte column (the fixture's `price REAL`) is
-/// widened first: PostgreSQL would add it in four bytes.
+/// the rows. A four-byte column (a `price REAL`) is widened first:
+/// PostgreSQL would add it in four bytes.
 #[test]
 #[ignore = "needs QUARB_PG pointing at a music-store database"]
 fn a_float_sum_is_asked_in_key_order() {
@@ -242,6 +270,12 @@ fn a_float_sum_is_asked_in_key_order() {
         column_sql: column,
         order: vec![("tracks", "tracks")],
     };
+    // (the column as the form reads it: widened where it is `real`)
+    let price = if price_is_real() {
+        "(price)::float8"
+    } else {
+        "price"
+    };
     assert_eq!(
         quarb_postgres::float_sum_forms(
             &config,
@@ -249,8 +283,8 @@ fn a_float_sum_is_asked_in_key_order() {
         )
         .unwrap(),
         [
-            Some(r#"sum((price)::float8 ORDER BY "tracks"."id")"#.to_string()),
-            Some(r#"avg((price)::float8 ORDER BY "tracks"."id")"#.to_string()),
+            Some(format!(r#"sum({price} ORDER BY "tracks"."id")"#)),
+            Some(format!(r#"avg({price} ORDER BY "tracks"."id")"#)),
             None,
         ]
     );
@@ -264,7 +298,7 @@ fn a_float_sum_is_asked_in_key_order() {
     assert_eq!(plan.sums.len(), 1);
     let sql = plan.sql.replace(
         &plan.sums[0].text,
-        r#"sum((price)::float8 ORDER BY "tracks"."id")"#,
+        &format!(r#"sum({price} ORDER BY "tracks"."id")"#),
     );
     let none = quarb_relational::PlanOrder::default();
     let (_, cells) = quarb_postgres::raw_query(
@@ -465,4 +499,117 @@ fn a_bytea_cell_is_a_bytes_value() {
     if let Err(e) = ran {
         std::panic::resume_unwind(e);
     }
+}
+
+/// A float that is nan is no number, and PostgreSQL orders one above
+/// every number: its `>` holds of it, its descending order begins
+/// with it, its MAX answers it. A column that holds one is not
+/// numeric to a plan that takes it for a number, where the type
+/// alone was taken at its word (`/t/*[::f > 1] | ::f` answered the
+/// nan). And the key the rows of a `top` are fetched by: the table's
+/// one key column, where the scan reads the command's column as a
+/// number, with the test that keeps a nan out of the order. The test
+/// makes its own table and drops it.
+#[test]
+#[ignore = "needs QUARB_PG pointing at a database the test may make a table in"]
+fn a_column_holding_a_nan_is_no_number_to_a_plan() {
+    let config = std::env::var("QUARB_PG").expect("QUARB_PG connection string");
+    let sql = |batch: &str| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (client, connection) = tokio_postgres::connect(&config, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            let held = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client.batch_execute(batch).await.unwrap();
+            drop(client);
+            let _ = held.await;
+        });
+    };
+    sql("DROP TABLE IF EXISTS quarb_nans;
+         CREATE TABLE quarb_nans (id integer PRIMARY KEY, f double precision,
+           g double precision, r real, d numeric(8,2), e numeric(8,2), n integer, t text);
+         INSERT INTO quarb_nans VALUES
+           (1, 1.5, 1.5, 1.5, 1.50, 1.50, 1, 'a'),
+           (2, 'NaN', 2.5, 'NaN', 'NaN', 2.25, 2, 'b'),
+           (3, 'Infinity', NULL, 0.5, 9.99, NULL, NULL, 'c');");
+    let ran = std::panic::catch_unwind(|| {
+        let columns = ["f", "g", "r", "d", "e", "n"];
+        let numeric = |facts: &[(String, bool, bool, bool)]| {
+            columns.map(|c| facts.iter().find(|f| f.0 == c).unwrap().1)
+        };
+        let asked: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
+        let id = || "\"id\"".to_string();
+        // by the statement over the plan's table, and again by the
+        // catalog once the door holds it
+        for held in [false, true] {
+            let door = quarb_postgres::PlanDoor::connect(&config).unwrap();
+            if held {
+                door.hold_catalog().unwrap();
+            }
+            // the type's word
+            assert_eq!(
+                numeric(&door.column_catalog(&["quarb_nans"]).unwrap()),
+                [true; 6]
+            );
+            // asked of the columns a plan takes for numbers
+            assert_eq!(
+                numeric(&door.column_catalog_asked(&["quarb_nans"], &asked).unwrap()),
+                [false, true, false, false, true, true]
+            );
+            // a column the plan does not take for a number is not
+            // asked of
+            assert_eq!(
+                numeric(
+                    &door
+                        .column_catalog_asked(&["quarb_nans"], &["g".to_string()])
+                        .unwrap()
+                ),
+                [true; 6]
+            );
+            let key = |column: &str| door.top_rows_key("quarb_nans", Some(column)).unwrap();
+            assert_eq!(key("n"), Some((id(), None)));
+            assert_eq!(key("f"), Some((id(), Some("{} = 'NaN'"))));
+            assert_eq!(key("r"), Some((id(), Some("{} = 'NaN'"))));
+            // a decimal is read as its text, which the command
+            // orders as a text
+            assert_eq!(key("d"), None);
+            assert_eq!(key("t"), None);
+            assert_eq!(key("nosuch"), None);
+            assert_eq!(door.top_rows_key("nosuch", Some("n")).unwrap(), None);
+            // for a cut of the first rows: the key alone
+            assert_eq!(
+                door.top_rows_key("quarb_nans", None).unwrap(),
+                Some((id(), None))
+            );
+            assert_eq!(door.top_rows_key("nosuch", None).unwrap(), None);
+        }
+    });
+    sql("DROP TABLE IF EXISTS quarb_nans;");
+    if let Err(e) = ran {
+        std::panic::resume_unwind(e);
+    }
+}
+
+/// What a column refers to, for a plan that follows the reference in
+/// its statement: the far table and its key, by the catalog's one
+/// declared key.
+#[test]
+#[ignore = "needs QUARB_PG pointing at a music database"]
+fn the_door_names_what_a_column_refers_to() {
+    let config = std::env::var("QUARB_PG").expect("QUARB_PG");
+    let door = quarb_postgres::PlanDoor::connect(&config).unwrap();
+    let target = |table: &str, column: &str| door.reference_target(table, column).unwrap();
+    let to = |table: &str, key: &str| Some((table.to_string(), key.to_string()));
+    assert_eq!(target("tracks", "album_id"), to("albums", "id"));
+    assert_eq!(target("albums", "artist_id"), to("artists", "id"));
+    assert_eq!(target("invoices", "track_id"), to("tracks", "id"));
+    assert_eq!(target("tracks", "title"), None);
+    assert_eq!(target("tracks", "nosuch"), None);
+    assert_eq!(target("nosuch", "album_id"), None);
 }

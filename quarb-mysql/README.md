@@ -30,7 +30,7 @@ database and never writes to it.
 
 In the URL's query string:
 
-- `crosslinks=LABEL,LABEL` changes no answer. It holds the foreign
+- `crosslinks=LABEL,LABEL` changes no result. It holds the foreign
   keys of the named labels in memory, at the price of one whole
   read of their tables, and a reverse step along one is then a
   lookup.

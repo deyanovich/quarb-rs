@@ -15,11 +15,12 @@
 //! and the record of the decoding a read made goes on the
 //! mount's root as `:::encoding` / `:::replaced`.
 
+pub mod ladder;
 pub mod offline;
 
 use anyhow::Context;
 use quarb::source::LIT_READS;
-use quarb::{AstAdapter, NodeId};
+use quarb::{ArborAdapter, NodeId};
 use quarb_age::AgeAdapter;
 use quarb_arangodb::ArangoAdapter;
 use quarb_archive::ArchiveAdapter;
@@ -84,6 +85,53 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+/// The name of the option that says which row holds a tabular
+/// source's header, as the engine spells it (one place:
+/// [`quarb::adapter::HEADER_ROW_OPTION`]).
+const HEADER_ROW: &str = quarb::adapter::HEADER_ROW_OPTION;
+
+/// What a mount string alone shows wrong, as the error the tools
+/// tell it by: `error SYNTAX (mount): parse error: …`, the words as
+/// they were, as a word that is no reading is told. An option that
+/// is not known, a value that an option does not take, an option
+/// that the target's kind does not take, a scheme that no source
+/// opens (the engine's item WI115; the documents' session's ruling
+/// of 2026-12-23 on the row of SOURCE_NOT_OPENED: "what the mount
+/// string alone shows wrong … is SYNTAX at the mount"). What the
+/// opening shows is the other code's ([`not_opened`]). Through 0.79
+/// each printed with no code, as the plain `Error:`.
+fn mount_string_fault(words: String) -> anyhow::Error {
+    quarb::QuarbError::parse(words).with_site("mount").into()
+}
+
+/// A mount that the run forbids, the source being one that could be
+/// opened: `--no-graft` against a mount string that asks for a
+/// graft. REFUSED at the mount (lang's reading of 2026-12-23, on the
+/// specification's own word, "a mount string that asks for a graft
+/// in such a run is refused").
+fn run_refuses_mount(words: String) -> anyhow::Error {
+    quarb::QuarbError::refused(words).with_site("mount").into()
+}
+
+/// Refuse a mount string for what it alone shows wrong
+/// ([`mount_string_fault`]), in the words given as `format!` takes
+/// them.
+macro_rules! bail_mount {
+    ($($words:tt)+) => {
+        return Err(mount_string_fault(format!($($words)+)))
+    };
+}
+
+/// Hold a mount string to a condition, or refuse it
+/// ([`bail_mount`]).
+macro_rules! ensure_mount {
+    ($held:expr, $($words:tt)+) => {
+        if !$held {
+            bail_mount!($($words)+);
+        }
+    };
+}
+
 /// The source boundary of one open: the options the target carried
 /// — `?encoding=` (the explicit label), `?delimiter=` / `?decimal=`
 /// for a delimited file, `?references=STANDARD` for a text reading —
@@ -131,6 +179,18 @@ pub struct SourceCtx {
     /// is refused.
     include_taken: std::cell::Cell<bool>,
     csv: std::cell::RefCell<quarb_csv::CsvOptions>,
+    /// The `?headerrow=N` of a tabular source: the row that holds its
+    /// header, a delimited file's line or a row of every sheet of a
+    /// workbook (the user's ruling of 2026-12-22, L107).
+    header_row: std::cell::Cell<Option<usize>>,
+    /// Whether a reader of tables took it: on another source it would
+    /// do nothing and is refused.
+    header_row_taken: std::cell::Cell<bool>,
+    /// The first step of the mount's `?root=PATH`, where it has one:
+    /// in a workbook the sheet that the root names. Where a header's
+    /// row is named too it is that sheet's alone, and the workbook's
+    /// reader is handed the sheet (spec: Mounts, the header's row).
+    root_step: std::cell::RefCell<Option<String>>,
     references: std::cell::RefCell<Option<String>>,
     /// The `?notes=mounted` or `?notes=hidden` of a text reading: the
     /// notes in the tree, under a node of their family at the root.
@@ -191,10 +251,10 @@ impl SourceCtx {
     /// What a `?schema=` that no database took is told: which sources
     /// take one.
     pub fn refuse_untaken_schema(shown: &str) -> anyhow::Error {
-        anyhow::anyhow!(
+        mount_string_fault(format!(
             "{shown}: schema= names the schema a database is read in (a DuckDB file's, and \
              in the URL of PostgreSQL and SQL Server); this source has none"
-        )
+        ))
     }
 
     /// The `?include=PATTERN` in force for a directory mount: the files
@@ -236,13 +296,55 @@ impl SourceCtx {
         *self.encoding.borrow_mut() = None;
     }
 
-    /// The delimited-file options in force.
+    /// The delimited-file options in force, the header's row among
+    /// them: who asks reads delimited files, and takes it.
     pub fn csv(&self) -> quarb_csv::CsvOptions {
-        self.csv.borrow().clone()
+        quarb_csv::CsvOptions {
+            header_row: self.header_row(),
+            ..self.csv.borrow().clone()
+        }
     }
 
     fn set_csv(&self, next: quarb_csv::CsvOptions) {
         *self.csv.borrow_mut() = next;
+    }
+
+    /// The `?headerrow=N` in force for a tabular source: the row that
+    /// holds its header (none named: the first). Asked by the readers
+    /// of delimited files and of workbooks.
+    pub fn header_row(&self) -> Option<usize> {
+        self.header_row_taken.set(true);
+        self.header_row.get()
+    }
+
+    /// Whether a `?headerrow=` was given and no reader of tables took
+    /// it.
+    pub fn header_row_untaken(&self) -> bool {
+        self.header_row.get().is_some() && !self.header_row_taken.get()
+    }
+
+    /// What a `?headerrow=` that no reader of tables took is told:
+    /// which sources take one.
+    pub fn refuse_untaken_header_row(shown: &str) -> anyhow::Error {
+        mount_string_fault(format!(
+            "{shown}: {HEADER_ROW}= names the row that holds the header of a tabular source (a \
+             delimited file's line, a row of every sheet of a workbook); this source has none"
+        ))
+    }
+
+    fn set_header_row(&self, row: Option<usize>) {
+        self.header_row.set(row);
+        self.header_row_taken.set(false);
+    }
+
+    /// The first step of the mount's root (`scrolls` of
+    /// `?root=/scrolls/3`), where the mount has one.
+    fn root_step(&self) -> Option<String> {
+        self.root_step.borrow().clone()
+    }
+
+    fn set_root(&self, root: Option<&str>) {
+        *self.root_step.borrow_mut() = root.and_then(quarb::target::first_step);
     }
 
     fn references(&self) -> Option<String> {
@@ -287,6 +389,43 @@ impl SourceCtx {
     }
 }
 
+/// A file that the run names beside its sources and cannot open or
+/// read, told under SOURCE_NOT_OPENED at its own site: a model
+/// (`model`), a definitions file (`defs`), a units file (`units`), a
+/// references document (`refs`), a sentence bond file (`desm`),
+/// a notebook (`run`). The user's ruling of 2026-12-23 on L114,
+/// "(a)", names a model and a definitions file and reads the code
+/// "as a file that the run names and cannot open"; the others follow
+/// by the documents' session's reading of it, the general rule. Each
+/// printed with no code, as `Error: reading FILE` and the cause
+/// under it. `what` says the file in a word or two, and the line
+/// names it once: `error SOURCE_NOT_OPENED (defs): definitions
+/// 'nosuch.quarb': No such file or directory (os error 2)`. A file
+/// that is read and does not parse keeps the words it had.
+pub fn file_not_opened(
+    site: &str,
+    what: &str,
+    path: &Path,
+    e: impl std::fmt::Display,
+) -> anyhow::Error {
+    quarb::QuarbError::told(
+        quarb::diagnostic::SOURCE_NOT_OPENED,
+        site,
+        format!("{what} '{}': {e}", path.display()),
+    )
+    .into()
+}
+
+/// The bonds of one `--desm` file, loaded: a file that cannot be
+/// opened or read is told by [`file_not_opened`], and one that is
+/// read and does not parse in the words it had.
+pub fn load_bonds(file: &Path) -> anyhow::Result<syndesmos::Syndesmos> {
+    syndesmos::Syndesmos::load(file).map_err(|e| match e.downcast::<std::io::Error>() {
+        Ok(io) => file_not_opened("desm", "sentence bond file", file, io),
+        Err(e) => anyhow::anyhow!("reading {}: {e}", file.display()),
+    })
+}
+
 /// Read and parse the `--refs` document into the relational form,
 /// `(field, container)` pairs. (The Firebase adapter parses the
 /// same file into its own path-shaped form.) Empty when no --refs.
@@ -294,7 +433,7 @@ pub fn relational_refs(refs: &Option<PathBuf>) -> anyhow::Result<Vec<(String, St
     match refs {
         Some(f) => {
             let text = std::fs::read_to_string(f)
-                .with_context(|| format!("reading refs file {}", f.display()))?;
+                .map_err(|e| file_not_opened("refs", "references document", f, e))?;
             quarb_relational::parse_refs(&text).map_err(|e| anyhow::anyhow!("parsing refs: {e}"))
         }
         None => Ok(Vec::new()),
@@ -399,6 +538,44 @@ pub fn is_sqlite(path: &Path) -> bool {
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
         .is_ok()
         && &buf == b"SQLite format 3\0"
+}
+
+/// Whether an extension (in lower case) is a workbook's: the
+/// spreadsheets, with the macro-enabled, binary and add-in forms.
+fn workbook_extension(ext: &str) -> bool {
+    matches!(ext, "xlsx" | "xls" | "ods" | "xlsm" | "xlsb" | "xlam")
+}
+
+/// Whether a file's name says, by its extension alone, a format
+/// that this build reads: what a mount of the name is opened as
+/// before a byte of it is read. The lists are the opener's own, the
+/// ones its arms decide by. A name with no extension, or with one
+/// that no reader keys on, is read by its content and answers
+/// false, and so do a SQLite database's own extensions (`.db`,
+/// `.sqlite`, `.sqlite3`): under each of those a save writes a
+/// SQLite file.
+///
+/// A tool's save asks it (spec: Adapters, the paragraph on
+/// materialization: "a name whose extension belongs to a format
+/// that is read and not written, a workbook's among them, is
+/// refused"): what it wrote under such a name would not read back.
+pub fn read_by_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    let ext = ext.as_str();
+    known_text_ext(path)
+        || workbook_extension(ext)
+        || edition_ext(ext)
+        || matches!(ext, "duckdb" | "ddb" | "pdf" | "cbor")
+        || is_djvu(path)
+        || is_ofd(path)
+        || path.to_str().is_some_and(binary_text_name)
+        || text_only_kind(path).is_some()
+        || quarb_tree_sitter::supported(ext)
+        || quarb_archive::archive_extension(ext)
+        || quarb_archive::container_extension(ext)
 }
 
 /// The CSV field delimiter implied by the file extension: `.csv`
@@ -570,17 +747,59 @@ pub fn binary_text_kind(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// A file with no reading but the text model's, by its extension,
-/// for the refusal of its plain mount. It is named by the extension
+/// Whether a name may be a binary document's: every name
+/// [`binary_text_kind`] answers for, told by the name alone, for a
+/// member of an archive, whose bytes are not unpacked to ask. The
+/// kinds told by a file's bytes (`.doc`, `.hwp`, `.uot`) are decided
+/// where the bytes lie. A `.zip` is left out: an archive inside an
+/// archive is opened as one.
+fn binary_text_name(name: &str) -> bool {
+    if quarb_text_koine::is_dsl_path(Path::new(name)) {
+        return true;
+    }
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "docx" | "epub" | "odt" | "fodt" | "sxw" | "hwpx" | "uot" | "uof" | "hwp" | "doc"
+            )
+        })
+}
+
+/// A file with no reading but a text reading's, by its extension,
+/// for the refusal of its plain mount: what it is, the model that
+/// reads it and that reading's prefix. It is named by the extension
 /// alone: a `.doc` may be Word's binary form or a plain text, and
 /// `text:` reads both.
-fn text_only_kind(path: &Path) -> Option<&'static str> {
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "doc" => Some("a .doc file"),
-        "hwp" => Some("an .hwp file"),
-        "rtf" => Some("an .rtf file"),
-        _ => None,
-    }
+///
+/// The text model reads a `.tex` and a `.bib` by readers of their
+/// own. A reStructuredText, an Org and a Djot file it reads as plain
+/// prose (a title with its underline is one paragraph, "Whitewash
+/// ========="), where the koine reads their markup, a section and
+/// its paragraph: those three are pointed at `koine:`. (They were
+/// pointed at `text:`, and a `.bib` at nothing: it answered "parsing
+/// JSON: expected value at line 1 column 1". Lang's runs of
+/// 2026-12-22.)
+fn text_only_kind(path: &Path) -> Option<(&'static str, &'static str, &'static str)> {
+    const TEXT: (&str, &str) = ("the text model", "text");
+    const KOINE: (&str, &str) = ("the koine", "koine");
+    let (what, (model, reading)) = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "doc" => ("a .doc file", TEXT),
+        "hwp" => ("an .hwp file", TEXT),
+        "rtf" => ("an .rtf file", TEXT),
+        // (the marked-up texts that no plain reader takes: each
+        // answered "parsing JSON: expected value at line 1 column 1",
+        // lang's finding of 2026-12-22)
+        "tex" => ("a .tex file", TEXT),
+        "bib" => ("a .bib file", TEXT),
+        "rst" => ("an .rst file", KOINE),
+        "org" => ("an .org file", KOINE),
+        "dj" => ("a .dj file", KOINE),
+        _ => return None,
+    };
+    Some((what, model, reading))
 }
 
 pub fn binary_text_level(
@@ -640,7 +859,7 @@ pub enum WebSite {
 /// set for the reads that follow. Every reader prefix takes it.
 pub fn set_encoding_option(label: &str, ctx: &SourceCtx) -> anyhow::Result<()> {
     quarb::source::encoding_for_label(label)
-        .ok_or_else(|| anyhow::anyhow!("unknown encoding label {label:?}"))?;
+        .ok_or_else(|| mount_string_fault(format!("unknown encoding label {label:?}")))?;
     ctx.set_encoding(label);
     Ok(())
 }
@@ -708,31 +927,7 @@ fn disk(path: &str) -> PathBuf {
 /// `None` for a URL and for a source's own scheme (`kafka:topic`),
 /// which give no file's name: such a mount needs a written one.
 pub fn default_mount_name(target: &str) -> Option<String> {
-    let mut path = match target_options(target) {
-        Some((path, _)) => path,
-        None => target,
-    };
-    while let Some((word, rest)) = path.split_once(':') {
-        if !quarb::source::READINGS.contains(&word) {
-            break;
-        }
-        path = rest;
-    }
-    // `git:PATH` is a repository on disk: its directory names it
-    let path = path.strip_prefix("git:").unwrap_or(path);
-    // (a path in its quotes is named by the path inside them)
-    let path = own_path(path);
-    let path = path.as_ref();
-    let schemed = path.split_once(':').is_some_and(|(word, _)| {
-        word.len() >= 2 && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '+')
-    });
-    if schemed {
-        return None;
-    }
-    std::path::Path::new(path)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|name| !name.is_empty())
+    quarb::target::default_name(target)
 }
 
 /// A standing target under other options, in place of whatever it
@@ -793,11 +988,11 @@ fn take_encoding_alone(rest: &str, what: &str, ctx: &SourceCtx) -> anyhow::Resul
         return Ok(rest.to_string());
     };
     for pair in option_pairs(query) {
+        // (a refusal names an option and never writes its value)
+        let named = quarb::target::option_written(pair);
         match pair.split_once('=') {
             Some(("encoding", label)) => set_encoding_option(label, ctx)?,
-            _ => {
-                anyhow::bail!("unknown option {pair:?} on {what}:{path}: it takes encoding= alone")
-            }
+            _ => bail_mount!("unknown option '{named}' on {what}:{path}: it takes encoding= alone"),
         }
     }
     Ok(path.to_string())
@@ -811,16 +1006,23 @@ pub fn take_reader_encoding(rest: &str, ctx: &SourceCtx) -> anyhow::Result<Strin
         return Ok(rest.to_string());
     };
     for pair in option_pairs(query) {
+        // (a refusal names an option and never writes its value)
+        let named = quarb::target::option_written(pair);
         match pair.split_once('=') {
             Some(("encoding", label)) => set_encoding_option(label, ctx)?,
             // `?include=PATTERN`: the files a directory lists (ruling
             // 2026-11-28); a reader that opens no directory leaves it
             // untaken, and the mount is refused
             Some(("include", pattern)) => {
-                anyhow::ensure!(
+                ensure_mount!(
                     ctx.include.borrow().is_none(),
                     "include= is given once: one pattern names the files"
                 );
+                // (a pattern that is no pattern is the mount string's
+                // own fault, wherever a reader would find it)
+                if let Some(fault) = quarb_fs::include_fault(pattern) {
+                    bail_mount!("{fault}");
+                }
                 ctx.set_include(Some(pattern));
             }
             Some(("references", standard)) => set_references_option(standard, ctx)?,
@@ -833,7 +1035,7 @@ pub fn take_reader_encoding(rest: &str, ctx: &SourceCtx) -> anyhow::Result<Strin
             // that does not say so (as `lit:` and `koine:` take
             // it), else one of the notations
             Some(("format", notation)) => {
-                anyhow::ensure!(
+                ensure_mount!(
                     matches!(notation, "conllu" | "usfm" | "sfm")
                         || quarb_compose::is_notation(notation),
                     "format={notation} on {path} names no notation (conllu, usfm, or one of {})",
@@ -841,8 +1043,8 @@ pub fn take_reader_encoding(rest: &str, ctx: &SourceCtx) -> anyhow::Result<Strin
                 );
                 *ctx.format.borrow_mut() = Some(notation.to_string());
             }
-            _ => anyhow::bail!(
-                "unknown option {pair:?} on {path} — this reader takes encoding=, references=, \
+            _ => bail_mount!(
+                "unknown option '{named}' on {path} — this reader takes encoding=, references=, \
                  notes=, scheme=, milestones=, format=, and over a directory include="
             ),
         }
@@ -870,7 +1072,7 @@ pub fn set_notes_option(how: &str, ctx: &SourceCtx) -> anyhow::Result<()> {
 /// readings' always did.
 fn notes_option(how: &str, level: Option<&str>) -> anyhow::Result<()> {
     let level = level.map(|l| format!("{l}: ")).unwrap_or_default();
-    anyhow::ensure!(
+    ensure_mount!(
         NOTES_OPTIONS.contains(&how) || how == "omit",
         "{level}notes={how} — notes= takes mounted or hidden (a note stands outside the tree \
          by default)"
@@ -893,7 +1095,7 @@ fn mount_notes_as(model: &mut quarb_text::TextModel, how: &str) {
 /// stands outside the tree and the prose holds no mark of it by
 /// default.
 pub fn set_milestones_option(how: &str, ctx: &SourceCtx) -> anyhow::Result<()> {
-    anyhow::ensure!(
+    ensure_mount!(
         how == "inline",
         "milestones={how} — milestones= takes inline (each milestone written into the prose as \
          its value in square brackets; the prose holds no mark by default)"
@@ -903,7 +1105,7 @@ pub fn set_milestones_option(how: &str, ctx: &SourceCtx) -> anyhow::Result<()> {
 }
 
 pub fn set_references_option(standard: &str, ctx: &SourceCtx) -> anyhow::Result<()> {
-    anyhow::ensure!(
+    ensure_mount!(
         quarb::bibref::STANDARDS.contains(&standard),
         "references={standard} — references= takes {}",
         quarb::bibref::STANDARDS.join(", ")
@@ -1061,10 +1263,14 @@ pub fn web_level(spec: &str, ctx: &SourceCtx) -> anyhow::Result<WebSite> {
         Some((p, q)) => {
             let mut base = String::new();
             for pair in q.split('&') {
+                // (a refusal names an option and never writes its value)
+                let named = quarb::target::option_written(pair);
                 match pair.split_once('=') {
                     Some(("base", v)) => base = v.to_string(),
                     Some(("encoding", v)) => set_encoding_option(v, ctx)?,
-                    _ => anyhow::bail!("unknown web option {pair:?} — supported: base=, encoding="),
+                    _ => {
+                        bail_mount!("unknown web option '{named}' — supported: base=, encoding=")
+                    }
                 }
             }
             (p, base)
@@ -1123,6 +1329,8 @@ pub fn koine_level_inner(spec: &str, ctx: &SourceCtx) -> anyhow::Result<quarb_te
         Some((p, q)) => {
             let mut fmt = None;
             for pair in q.split('&') {
+                // (a refusal names an option and never writes its value)
+                let named = quarb::target::option_written(pair);
                 match pair.split_once('=') {
                     Some(("format", v)) => fmt = Some(v.to_string()),
                     Some(("encoding", v)) => set_encoding_option(v, ctx)?,
@@ -1130,8 +1338,8 @@ pub fn koine_level_inner(spec: &str, ctx: &SourceCtx) -> anyhow::Result<quarb_te
                     Some(("notes", v)) => set_notes_option(v, ctx)?,
                     Some(("scheme", v)) => ctx.set_scheme(Some(v)),
                     Some(("milestones", v)) => set_milestones_option(v, ctx)?,
-                    _ => anyhow::bail!(
-                        "unknown koine option {pair:?} — supported: format=, encoding=, \
+                    _ => bail_mount!(
+                        "unknown koine option '{named}' — supported: format=, encoding=, \
                          references=, notes=, scheme=, milestones="
                     ),
                 }
@@ -1182,7 +1390,8 @@ fn koine_read(
             // A Lingvo DSL dictionary into lexigramma, lowered under
             // the dictionary vocabulary.
             "dsl" => quarb_text_koine::parse_dsl_file(target),
-            other => anyhow::bail!(
+            // (a value that `format=` does not take here)
+            other => bail_mount!(
                 "unknown koine format {other:?} — known: md, html, rst, org, djot, tei, docbook, jats, usx, osis, fb2, usfm, docx, dsl, atd"
             ),
         };
@@ -1233,7 +1442,21 @@ fn koine_read(
             target.display()
         ),
     };
-    imported.with_context(|| format!("importing {} through atrep", target.display()))
+    let told = imported.with_context(|| format!("importing {} through atrep", target.display()));
+    // Where the importer refuses a document that a native reader
+    // takes, the refusal ends with that reading, as the refusal of a
+    // format with no importer does. (An HTML page with an element
+    // the importer does not take was told of the element alone:
+    // lang's guide review, G1.)
+    if matches!(
+        ext.as_deref(),
+        Some("html" | "htm" | "md" | "markdown" | "docx")
+    ) {
+        return told.map_err(|e| {
+            anyhow::anyhow!("{e:#} — the native reading is text:{}", target.display())
+        });
+    }
+    told
 }
 
 /// A document under the property reading (`json2:`, `yaml2:`,
@@ -1313,8 +1536,10 @@ pub fn property_reading(
 /// children — the tokenizer decided once, at mount. Every source
 /// `text:` reads as a prose model qualifies: plain text, HTML,
 /// Markdown, LaTeX, atrep, TEI and the other koine dialects,
-/// .docx and .epub. An archive keeps to `text:` for now, and a
-/// PDF's reading is line geometry, never prose.
+/// .docx and .epub. An archive of such documents is read member by
+/// member where it is mounted ([`archive_member_reader`]), as a
+/// directory of them is; this reads one document. A PDF's reading
+/// is line geometry, never prose.
 pub fn corpus_level(
     rest: &str,
     allow_shell: bool,
@@ -1325,7 +1550,8 @@ pub fn corpus_level(
     // runs a command over the document's prose (stdin) and reads
     // CoNLL-U from its stdout — under the shell gate, like sh().
     // `?format=conllu` names the reading when no extension can
-    // (a pipe, an extensionless file); the sniff covers the rest.
+    // (a pipe, an extensionless file). Nothing is sniffed: a file
+    // with no ending is read as prose unless the option names it.
     let (rest, conllu, annotate, desm, format, cast, places, modernize, notes, sentences) =
         match target_options(rest) {
             Some((p, q)) => {
@@ -1341,6 +1567,8 @@ pub fn corpus_level(
                     mut sentences,
                 ) = (None, None, Vec::new(), None, None, None, None, None, None);
                 for pair in q.split('&') {
+                    // (a refusal names an option and never writes its value)
+                    let named = quarb::target::option_written(pair);
                     match pair.split_once('=') {
                         Some(("conllu", v)) => conllu = Some(v.to_string()),
                         Some(("sentences", v)) => sentences = Some(v.to_string()),
@@ -1357,12 +1585,12 @@ pub fn corpus_level(
                         // (scripture under a name that does not say
                         // so, as `lit:` and `koine:` take it)
                         Some(("format", "usfm" | "sfm")) => format = Some("usfm"),
-                        Some(("format", v)) => anyhow::bail!(
+                        Some(("format", v)) => bail_mount!(
                             "corpus: format={v} names nothing this reading takes — format= takes \
                              conllu or usfm"
                         ),
-                        _ => anyhow::bail!(
-                            "unknown corpus option {pair:?} — supported: conllu=, sentences=, annotate=, desm=, cast=, places=, modernize=, notes=, scheme=, milestones=, format=, encoding="
+                        _ => bail_mount!(
+                            "unknown corpus option '{named}' — supported: conllu=, sentences=, annotate=, desm=, cast=, places=, modernize=, notes=, scheme=, milestones=, format=, encoding="
                         ),
                     }
                 }
@@ -1397,11 +1625,6 @@ pub fn corpus_level(
             "corpus: needs a prose reading, and a DjVu's is the zones of its pages — text:{rest} reads them"
         );
     }
-    if is_archive(target) && binary_text_kind(target).is_none() {
-        anyhow::bail!(
-            "corpus: over an archive is not supported yet — mount it as text:{rest}, or corpus: one member"
-        );
-    }
     let ext = target
         .extension()
         .and_then(|e| e.to_str())
@@ -1414,8 +1637,9 @@ pub fn corpus_level(
     // A treebank is its own annotation: the file's
     // tokens under its sentences; `conllu=` / `annotate=` do not
     // apply.
-    let own_annotation = || {
-        anyhow::ensure!(
+    // (an option that the target's kind does not take)
+    let own_annotation = || -> anyhow::Result<()> {
+        ensure_mount!(
             conllu.is_none() && annotate.is_none(),
             "corpus: {rest} is its own annotation — conllu= and annotate= apply to prose"
         );
@@ -1425,8 +1649,10 @@ pub fn corpus_level(
     // spelling table still apply.
     let treebank_options = |mut m: quarb_text::TextModel| -> anyhow::Result<quarb_text::TextModel> {
         if let Some(t) = &modernize {
+            // (the tables are a list of the build's: a name that is
+            // none of them is the mount string's fault)
             m.set_orthography(t)
-                .map_err(|e| anyhow::anyhow!("corpus: {e}"))?;
+                .map_err(|e| mount_string_fault(format!("corpus: {e}")))?;
         }
         if let Some(f) = &cast {
             let rows = quarb_text::CastRow::read_csv(f)
@@ -1537,16 +1763,16 @@ pub fn finish_corpus(
     if let Some(table) = &modernize {
         model
             .set_orthography(table)
-            .map_err(|e| anyhow::anyhow!("{level}: {e}"))?;
+            .map_err(|e| mount_string_fault(format!("{level}: {e}")))?;
     }
     // A given segmentation: the `.sentences` file replaces the
     // computed tier on this mount; bonds do not apply.
     if let Some(file) = sentences {
-        anyhow::ensure!(
+        ensure_mount!(
             conllu.is_none() && annotate.is_none(),
             "{level}: sentences= is a given segmentation of its own; it takes neither conllu= nor annotate="
         );
-        anyhow::ensure!(
+        ensure_mount!(
             desm.is_empty(),
             "{level}: sentences= gives the sentences as they are; desm= does not apply"
         );
@@ -1560,7 +1786,7 @@ pub fn finish_corpus(
         return finish_corpus_tables(model, cast, places, level);
     }
     let conllu_text = match (conllu, annotate) {
-        (Some(_), Some(_)) => anyhow::bail!("{level}: takes conllu= or annotate=, not both"),
+        (Some(_), Some(_)) => bail_mount!("{level}: takes conllu= or annotate=, not both"),
         (Some(file), None) => Some(
             // A sidecar is a source too; its record stays its own.
             quarb_compose::read_source(Path::new(&file), ctx.encoding().as_deref())
@@ -1659,6 +1885,8 @@ pub fn lit_level(
                     None,
                 );
                 for pair in q.split('&') {
+                    // (a refusal names an option and never writes its value)
+                    let named = quarb::target::option_written(pair);
                     match pair.split_once('=') {
                         Some(("conllu", v)) => conllu = Some(v.to_string()),
                         Some(("sentences", v)) => sentences = Some(v.to_string()),
@@ -1675,8 +1903,8 @@ pub fn lit_level(
                         Some(("modernize", v)) => modernize = Some(v.to_string()),
                         Some(("notes", v)) => notes = Some(v.to_string()),
                         Some(("encoding", v)) => set_encoding_option(v, ctx)?,
-                        _ => anyhow::bail!(
-                            "unknown lit option {pair:?} — supported: conllu=, sentences=, annotate=, desm=, cast=, places=, format=, scheme=, milestones=, modernize=, notes=, encoding="
+                        _ => bail_mount!(
+                            "unknown lit option '{named}' — supported: conllu=, sentences=, annotate=, desm=, cast=, places=, format=, scheme=, milestones=, modernize=, notes=, encoding="
                         ),
                     }
                 }
@@ -1700,14 +1928,16 @@ pub fn lit_level(
             ),
         };
     let target = &disk(rest);
+    // A directory that holds a document is the door's, a document a
+    // node. One that holds none comes here, and it was read as a
+    // file: the refusal was the system's, "reading DIR: Is a
+    // directory", where `corpus:` says what it looked for.
+    if target.is_dir() {
+        anyhow::bail!("{LIT_READS} — the directory {rest} holds no document");
+    }
     if is_ofd(target) {
         anyhow::bail!(
             "{LIT_READS} — {rest} is an OFD, a fixed layout whose lines text:{rest} reads"
-        );
-    }
-    if is_archive(target) && binary_text_kind(target).is_none() {
-        anyhow::bail!(
-            "lit: over an archive is not supported yet — mount it as text:{rest}, or lit: one member"
         );
     }
     // A word-processor file declares no literary vocabulary: its
@@ -1764,6 +1994,12 @@ pub fn lit_level(
                     format!("reading {} as {}", target.display(), kind.to_uppercase())
                 })?
         }
+        // (a value that `format=` does not take here is the mount
+        // string's fault; a vocabulary that the file itself declares
+        // is what the opening shows)
+        other if format.is_some() => {
+            bail_mount!("{LIT_READS} — not {other} (koine:{rest} reads the other XML vocabularies)")
+        }
         other => anyhow::bail!(
             "{LIT_READS} — not {other} (koine:{rest} reads the other XML vocabularies)"
         ),
@@ -1813,6 +2049,17 @@ pub fn annotate_with(cmd: &str, text: &str) -> anyhow::Result<String> {
     String::from_utf8(out.stdout).context("annotator output is not UTF-8")
 }
 
+/// The scheme of a target that is a URL: a word and `://` in front
+/// (`https` of `https://host/x.json`), the word a scheme's, a letter
+/// and then letters, digits, `+`, `.` and `-`. `None` for a path.
+fn url_scheme(target: &str) -> Option<&str> {
+    let (word, _) = target.split_once("://")?;
+    let mut chars = word.chars();
+    (chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')))
+    .then_some(word)
+}
+
 /// A prose document's text: the file, or standard input for `-`
 /// (`text:-`, `corpus:-` — the pipe reading `text:/dev/stdin`
 /// spelled the Unix way), a leading BOM dropped.
@@ -1823,6 +2070,23 @@ pub fn annotate_with(cmd: &str, text: &str) -> anyhow::Result<String> {
 /// the decoding waits for `run` / `open_mount` to put it on the
 /// root. Standard input (`-`) is a source like any other.
 pub fn read_prose(target: &Path, ctx: &SourceCtx) -> anyhow::Result<String> {
+    // A URL that no door took is no file's name (spec: Mount Strings,
+    // "A word and `://` open a URL, which is taken whole, whatever
+    // its scheme"). It was read as the path it spells: the refusal
+    // told of a missing file ("reading https://…", "No such file or
+    // directory") where the same target under QUARB_OFFLINE=1 is
+    // told as a place on the network, and a file at
+    // `nosuch:/h/x.json` was opened by `nosuch://h/x.json`. Refused
+    // here, where every reading and the plain door read a file. (The
+    // review of 2026-12-17, frontends B16.)
+    let written = target.to_string_lossy();
+    if let Some(scheme) = url_scheme(&written) {
+        bail_mount!(
+            "{}: a URL, and no source of this build opens at '{scheme}://'; a file whose name \
+             opens so is written with './' in front",
+            quarb::target::masked(&written)
+        );
+    }
     const BOM: &[u8] = b"\xEF\xBB\xBF";
     let explicit = ctx.encoding();
     let (decoded, marked) = if target == Path::new("-") {
@@ -1857,24 +2121,28 @@ pub fn read_prose(target: &Path, ctx: &SourceCtx) -> anyhow::Result<String> {
 /// The refusal of `?graft` and `?graft=` on a source that grafts
 /// nothing.
 pub fn refuse_untaken_graft(p: &Path) -> anyhow::Error {
-    anyhow::anyhow!(
+    mount_string_fault(format!(
         "{}: graft asks for the documents a mount holds to be grafted, and graft=READING \
          selects their reading (the leaves of a directory or an archive, the cells of a \
          database); this source is one document and grafts none — read it under the \
          property reading with its prefix, json2:FILE (yaml2:, toml2:)",
         p.display()
-    )
+    ))
 }
 
 /// `?include=` where no directory is listed: the option names the
-/// files a directory mount lists (spec: Mounts), and on a single file
-/// or a directory read as one document it would do nothing.
+/// files a directory mount lists (spec: Mounts), and on a single
+/// file, on an archive, whose members it does not choose among, or
+/// on a directory read as one document it would do nothing. (The
+/// sentence named two of the three, and a reading over an archive,
+/// `text:east-room.zip?include=*.md`, was told that it is a single
+/// file or a directory: lang's note of 2026-12-24.)
 pub fn refuse_untaken_include(target: &str) -> anyhow::Error {
-    anyhow::anyhow!(
+    mount_string_fault(format!(
         "{target}: include= names the files a directory mount lists, as in \
-         text:DIR?include=*.txt; this target is a single file, or a directory read as one \
-         document (treebank files), and lists none"
-    )
+         text:DIR?include=*.txt; this target is a single file, an archive, or a directory \
+         read as one document (treebank files), and the option chooses nothing there"
+    ))
 }
 
 /// `include=PATTERN` taken off a reader's directory options
@@ -1891,11 +2159,16 @@ fn take_include_option(opts: Option<String>, ctx: &SourceCtx) -> anyhow::Result<
     for pair in option_pairs(&query) {
         match pair.split_once('=') {
             Some(("include", pattern)) => {
-                anyhow::ensure!(
+                ensure_mount!(
                     !given,
                     "include= is given once: one pattern names the files"
                 );
                 given = true;
+                // (a pattern that is no pattern is the mount string's
+                // own fault, wherever a reader would find it)
+                if let Some(fault) = quarb_fs::include_fault(pattern) {
+                    bail_mount!("{fault}");
+                }
                 ctx.set_include(Some(pattern));
             }
             _ => rest.push(pair),
@@ -1975,8 +2248,8 @@ pub fn split_database_url(s: &str) -> Option<(String, Vec<(&str, &str)>)> {
 /// reading. `shown` names the source in a refusal (never a URL,
 /// which may carry a password).
 fn set_graft_option(label: &str, shown: &str, ctx: &SourceCtx) -> anyhow::Result<()> {
-    *ctx.graft.borrow_mut() =
-        quarb_compose::DataGraft::parse(label).map_err(|e| anyhow::anyhow!("{shown}: {e}"))?;
+    *ctx.graft.borrow_mut() = quarb_compose::DataGraft::parse(label)
+        .map_err(|e| mount_string_fault(format!("{shown}: {e}")))?;
     Ok(())
 }
 
@@ -1989,7 +2262,7 @@ fn set_crosslinks_option(labels: &str, shown: &str, ctx: &SourceCtx) -> anyhow::
         .filter(|l| !l.is_empty())
         .collect();
     if labels.is_empty() {
-        anyhow::bail!(
+        bail_mount!(
             "{shown}: crosslinks= names the references to hold in memory by their labels, as \
              in ?crosslinks=order,customer"
         );
@@ -2015,6 +2288,7 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
     ctx.schema_taken.set(false);
     ctx.set_include(None);
     ctx.set_csv(quarb_csv::CsvOptions::default());
+    ctx.set_header_row(None);
     let Some(s) = p.to_str() else {
         return Ok(p.to_path_buf());
     };
@@ -2031,7 +2305,7 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
             match key {
                 "graft" => set_graft_option(value, "the database", ctx)?,
                 "crosslinks" => set_crosslinks_option(value, "the database", ctx)?,
-                other => anyhow::bail!(
+                other => bail_mount!(
                     "the mount option '{other}' of a database has no reader here (the \
                      engine's own: {})",
                     DATABASE_MOUNT_OPTIONS.join(", ")
@@ -2058,10 +2332,12 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
         });
     };
     for pair in option_pairs(query) {
+        // (a refusal names an option and never writes its value)
+        let named = quarb::target::option_written(pair);
         match pair.split_once('=') {
             Some(("encoding", label)) => {
                 quarb::source::encoding_for_label(label).ok_or_else(|| {
-                    anyhow::anyhow!("{}: unknown encoding label {label:?}", p.display())
+                    mount_string_fault(format!("{}: unknown encoding label {label:?}", p.display()))
                 })?;
                 ctx.set_encoding(label);
             }
@@ -2069,7 +2345,7 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
             // as the notation (spec: Grafting)
             Some(("format", notation)) => {
                 if !quarb_compose::is_notation(notation) {
-                    anyhow::bail!(
+                    bail_mount!(
                         "{}: format={notation:?} names no notation (one of {})",
                         p.display(),
                         quarb_compose::vocabulary_listed()
@@ -2102,7 +2378,7 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
             // `?schema=archive`: the schema a database file is read
             // in (the user's ruling AS140 (iii) of 2026-12-16)
             Some(("schema", name)) => {
-                anyhow::ensure!(
+                ensure_mount!(
                     !name.is_empty(),
                     "{}: schema= names a schema, as in ?schema=archive",
                     p.display()
@@ -2114,11 +2390,19 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
             // directory: a file opens through a door that asks nothing
             // of the option.
             Some(("include", pattern)) => {
-                anyhow::ensure!(disk(path).is_dir(), refuse_untaken_include(s));
-                anyhow::ensure!(
+                // (an option that the target's kind does not take)
+                if !disk(path).is_dir() {
+                    return Err(refuse_untaken_include(s));
+                }
+                ensure_mount!(
                     ctx.include.borrow().is_none(),
                     "include= is given once: one pattern names the files"
                 );
+                // (a pattern that is no pattern is the mount string's
+                // own fault, wherever a reader would find it)
+                if let Some(fault) = quarb_fs::include_fault(pattern) {
+                    bail_mount!("{fault}");
+                }
                 ctx.set_include(Some(pattern));
             }
             Some(("delimiter", label)) => set_csv_option(|c| c.with_delimiter_label(label), ctx)?,
@@ -2126,10 +2410,24 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
             // `?null=NA,n/a`: the cell texts a CSV reads as null
             // (ruling 2026-11-08)
             Some(("null", label)) => set_csv_option(|c| c.with_null_label(label), ctx)?,
-            _ => anyhow::bail!(
-                "unknown option {pair:?} on {path} — a file or directory takes encoding=, \
-                 format=, graft=, crosslinks=, schema=, delimiter=, decimal=, null=, and a \
-                 directory graft and include="
+            // `?headerrow=3`: the row that holds a tabular source's
+            // header, a delimited file's line or a sheet's row (the
+            // user's ruling of 2026-12-22, L107). The key alone names
+            // no row, and is told what the option takes.
+            // (the refusal names the target without its options: a
+            // value is never written)
+            Some((key, row)) if key == HEADER_ROW => ctx.set_header_row(Some(
+                quarb::adapter::header_row(row)
+                    .map_err(|e| mount_string_fault(format!("{path}: {e}")))?,
+            )),
+            None if pair == HEADER_ROW => {
+                let e = quarb::adapter::header_row("").unwrap_err();
+                bail_mount!("{path}: {e}")
+            }
+            _ => bail_mount!(
+                "unknown option '{named}' on {path} — a file or directory takes encoding=, \
+                 format=, graft=, crosslinks=, schema=, delimiter=, decimal=, null=, \
+                 {HEADER_ROW}=, and a directory graft and include="
             ),
         }
     }
@@ -2142,7 +2440,11 @@ pub fn set_csv_option(
     f: impl FnOnce(quarb_csv::CsvOptions) -> Result<quarb_csv::CsvOptions, quarb_csv::CsvError>,
     ctx: &SourceCtx,
 ) -> anyhow::Result<()> {
-    let next = f(ctx.csv()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // (the options as they stand, not as a reader takes them: the
+    // header's row is kept beside them, and setting another option
+    // takes nothing)
+    let held = ctx.csv.borrow().clone();
+    let next = f(held).map_err(|e| mount_string_fault(e.to_string()))?;
     ctx.set_csv(next);
     Ok(())
 }
@@ -2225,7 +2527,8 @@ pub fn document_directory(
         respect_ignore: !no_ignore,
     };
     Ok(ComposeAdapter::with_source_paths(
-        FsAdapter::with_include(dir, opts, ctx.include().as_deref())?,
+        FsAdapter::with_include(dir, opts, ctx.include().as_deref())?
+            .with_decoding(current_decoding(ctx)?),
         |fs, n| Some(fs.path(n)),
     )
     .with_told_paths(|fs, n| Some(fs.written_path(n)))
@@ -2269,6 +2572,34 @@ fn refused_leaf(level: &str, path: &Path, e: &anyhow::Error) -> quarb_text::Text
     m
 }
 
+/// Whether an extension (in lower case) names a marked-up edition,
+/// which every text reading takes by it: atrep's own, USFM,
+/// FictionBook.
+fn edition_ext(ext: &str) -> bool {
+    matches!(ext, "atd" | "atk" | "usfm" | "sfm" | "fb2")
+}
+
+/// Whether a reading takes a file by its extension (in lower case),
+/// the binary documents aside ([`binary_text_kind`]): the one table
+/// the reader of a directory's files and the reader of an archive's
+/// members decide by, so that the two take the same files.
+fn reading_takes_ext(level: &str, ext: &str) -> bool {
+    if edition_ext(ext) {
+        return true;
+    }
+    match level {
+        "lit" => ext == "xml",
+        // (under `text:`, Markdown, HTML and plain text too, which
+        // the composed view reads by itself: read there they took
+        // none of the mount's options, and `text:DIR?notes=mounted`
+        // or `?references=` passed them by, on 0.74.0 too)
+        _ => matches!(
+            ext,
+            "md" | "markdown" | "html" | "htm" | "txt" | "tex" | "xml" | "rst" | "org" | "rtf"
+        ),
+    }
+}
+
 /// The reader a directory mount hands its document leaves to, by the
 /// prefix's reading: `text` (the formats the composed view does not
 /// parse itself, and the XML vocabularies by their declared
@@ -2296,7 +2627,7 @@ pub fn directory_reader(
             Some(q) => format!("{}?{q}", path.display()),
             None => path.display().to_string(),
         };
-        let edition = matches!(ext.as_str(), "atd" | "atk" | "usfm" | "sfm" | "fb2");
+        let edition = edition_ext(&ext);
         // An `.xml` leaf is the reading's where it declares an
         // identity the koine route knows (TEI, OSIS, DocBook, …);
         // one declaring none is left to the default grafting, its
@@ -2307,22 +2638,10 @@ pub fn directory_reader(
         }
         let read: Option<anyhow::Result<quarb_text::TextModel>> = match level {
             "corpus" => {
-                let prose = matches!(
-                    ext.as_str(),
-                    "md" | "markdown"
-                        | "html"
-                        | "htm"
-                        | "txt"
-                        | "tex"
-                        | "xml"
-                        | "rst"
-                        | "org"
-                        | "rtf"
-                ) || edition
-                    || binary_text_kind(path).is_some();
+                let prose = reading_takes_ext(level, &ext) || binary_text_kind(path).is_some();
                 prose.then(|| corpus_level(&spec, allow_shell, ctx))
             }
-            "lit" => (edition || ext == "xml").then(|| lit_level(&spec, allow_shell, ctx)),
+            "lit" => reading_takes_ext(level, &ext).then(|| lit_level(&spec, allow_shell, ctx)),
             _ => {
                 if edition {
                     Some(koine_level(&spec, ctx))
@@ -2332,24 +2651,7 @@ pub fn directory_reader(
                             .map_err(anyhow::Error::from)
                             .and_then(|bytes| binary_text_level(kind, &bytes, path, ctx)),
                     )
-                } else if matches!(
-                    ext.as_str(),
-                    // (Markdown, HTML and plain text too, which the
-                    // composed view reads by itself: read there they
-                    // took none of the mount's options, and
-                    // `text:DIR?notes=mounted` or `?references=`
-                    // passed them by, on 0.74.0 too)
-                    "tex"
-                        | "rst"
-                        | "org"
-                        | "rtf"
-                        | "xml"
-                        | "md"
-                        | "markdown"
-                        | "html"
-                        | "htm"
-                        | "txt"
-                ) {
+                } else if reading_takes_ext(level, &ext) {
                     Some(
                         read_prose(path, ctx)
                             .and_then(|text| text_level(&text, Some(path), ctx))
@@ -2368,6 +2670,274 @@ pub fn directory_reader(
             Err(e) => refused_leaf(level, path, &e),
         })
     })
+}
+
+/// Whether a reading takes a member of an archive, by the member's
+/// name alone: what [`directory_reader`] takes of a directory's files,
+/// asked before the member is unpacked, so that a member no reading
+/// takes is never written out. A name that passes may still be
+/// declined where its bytes lie (an `.xml` that declares no
+/// vocabulary, a `.doc` that is no Word file).
+fn reading_takes_member(level: &str, name: &str) -> bool {
+    // An archive inside the archive is opened as one, as a
+    // directory's is before its reader is asked (by its name, as the
+    // composed view tells it).
+    if quarb_archive::archive_extension(name.rsplit('.').next().unwrap_or("")) {
+        return false;
+    }
+    let by_extension = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| reading_takes_ext(level, &e.to_ascii_lowercase()));
+    by_extension || (level != "lit" && binary_text_name(name))
+}
+
+/// Whether a member's name is one file's name on this system, and
+/// names a place under the directory it is joined to: no separator
+/// in it, and neither `.` nor `..`.
+fn one_file_name(name: &str) -> bool {
+    matches!(
+        Path::new(name).components().collect::<Vec<_>>().as_slice(),
+        [std::path::Component::Normal(n)] if *n == std::ffi::OsStr::new(name)
+    )
+}
+
+/// The name a member's bytes are written under in the private
+/// directory: its own, where the reader finds the extension it
+/// decides by; `member.EXT` where its own would be misread in the
+/// target a reader is handed (a `?` opens the options there, and a
+/// quote hides one) or is no plain file name.
+fn member_file_name(name: &str) -> String {
+    let plain = name.len() <= 200 && !name.contains(['?', '#', '"', '\0']) && one_file_name(name);
+    if plain {
+        return name.to_string();
+    }
+    // (a dictionary is told by the two extensions, `.dsl.dz`)
+    if name.to_ascii_lowercase().ends_with(".dsl.dz") {
+        return "member.dsl.dz".to_string();
+    }
+    match name.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()) => {
+            format!("member.{ext}")
+        }
+        _ => "member".to_string(),
+    }
+}
+
+/// A text that names a member by where its bytes lay while they were
+/// read (`file`, in the private directory `dir`), with the member's
+/// own name there: its path under the archive's root.
+fn member_named(text: &str, file: &Path, dir: &Path, member: &str) -> String {
+    let file = file.display().to_string();
+    if !text.contains(&file) && !text.contains(&dir.display().to_string()) {
+        return text.to_string();
+    }
+    // (and a file a reader looked for beside it, by the directory the
+    // member lies in)
+    let beside = member.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let dir = dir.display().to_string();
+    text.replace(&file, member)
+        .replace(
+            &format!("{dir}{}", std::path::MAIN_SEPARATOR),
+            &format!("{beside}/"),
+        )
+        .replace(&dir, if beside.is_empty() { "/" } else { beside })
+}
+
+/// The reader an archive mount hands its members to, by the prefix's
+/// reading: the twin of [`directory_reader`], and the same reader (the
+/// user's ruling of 2026-12-21, L26 (a): "A reading that takes a
+/// directory takes an archive of it: `corpus:`, `lit:` and `code:`
+/// read the members as they read the files"). A member the reading
+/// takes by its name is written out under a private directory, read
+/// there by the directory's reader, and removed: the two routes are
+/// one code, and what one reads the other reads.
+///
+/// Nothing tells where the bytes lay meanwhile. The model knows the
+/// member by its path under the archive's root (`::href`), as the
+/// lines left for `--explain` name it. A member is no file, so no
+/// node in it knows its place in one, and `:::offset` answers null,
+/// as it does on a member the composed view reads by itself. A member
+/// the reading takes and whose bytes cannot be had stays a leaf.
+pub fn archive_member_reader(
+    level: &'static str,
+    opts: Option<String>,
+    allow_shell: bool,
+    ctx: &SourceCtx,
+) -> quarb_compose::DocumentNodes<ArchiveAdapter> {
+    let read = directory_reader(level, opts, allow_shell, ctx);
+    Rc::new(move |archive: &ArchiveAdapter, node: NodeId| {
+        let name = archive.name(node)?;
+        if !reading_takes_member(level, &name) {
+            return None;
+        }
+        // The member as the mount's own warnings name it (READING):
+        // its path under the archive's root, each name as it is.
+        let member = quarb::name_path(archive, node);
+        let bytes = archive.member_octets(node)?;
+        let written = (|| -> std::io::Result<(Unpacked, PathBuf)> {
+            let dir = private_dir()?;
+            let keep = Unpacked(dir.clone());
+            let file = dir.join(member_file_name(&name));
+            // a file of this run's own making: never one that stands there
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file)?;
+            std::io::Write::write_all(&mut out, &bytes)?;
+            Ok((keep, file))
+        })();
+        drop(bytes);
+        // (the directory and the file in it are removed when `keep`
+        // goes, however the read ends)
+        let (keep, file) = match written {
+            Ok(written) => written,
+            Err(e) => {
+                note(format!(
+                    "{level}: {member} not read, it stays a leaf: its bytes could not be \
+                     written out for the reader: {e}"
+                ));
+                return None;
+            }
+        };
+        let told = NOTES.with(|n| n.borrow().len());
+        let model = read(&file);
+        // What the read left for `--explain` names the member, not
+        // the file it was read from.
+        NOTES.with(|n| {
+            for line in n.borrow_mut().iter_mut().skip(told) {
+                *line = member_named(line, &file, &keep.0, &member);
+            }
+        });
+        let mut model = model?;
+        // The one place a text model keeps where it was read from is
+        // the base its `::href` answers; a reader that set it set the
+        // file's path.
+        if let Some(quarb::Value::Str(base)) = model.property(model.root(), "href")
+            && base.starts_with(&keep.0.display().to_string())
+        {
+            model.set_document_path(&member);
+        }
+        model.forget_source_offsets();
+        Some(model)
+    })
+}
+
+/// `ARCHIVE[?options]` when the target is an archive of documents,
+/// the twin of [`document_dir`]: an archive by its name or its bytes
+/// that is no one document itself (a `.docx`, an `.epub`:
+/// [`binary_text_kind`]) and no OFD (a fixed layout, which `text:`
+/// alone reads, as one document). The options ride to every member a
+/// reading takes.
+fn document_archive(rest: &str) -> Option<(PathBuf, Option<String>)> {
+    let (path, opts) = match target_options(rest) {
+        Some((p, q)) => (p, Some(q.to_string())),
+        None => (rest, None),
+    };
+    let file = disk(path);
+    (is_archive(&file) && binary_text_kind(&file).is_none() && !is_ofd(&file))
+        .then_some((file, opts))
+}
+
+/// An archive of documents as one arbor, the twin of
+/// [`document_directory`]: the members as the archive lists them,
+/// each document member read by `reader` (or, where it declines, at
+/// the text level when the format is one the composed view parses
+/// itself).
+fn archive_of_documents(
+    archive: ArchiveAdapter,
+    reader: quarb_compose::DocumentNodes<ArchiveAdapter>,
+    ctx: &SourceCtx,
+) -> anyhow::Result<ComposeAdapter<ArchiveAdapter>> {
+    Ok(ComposeAdapter::new(archive)
+        .with_source_bytes(quarb_compose::archive_member_bytes)
+        .with_source_unread(quarb_compose::archive_member_unread)
+        .with_document_graft(DocumentGraft::Text)
+        // (an archive inside this one hands the same reader to its
+        // own members: a tree reads alike at every depth)
+        .with_member_documents(reader.clone())
+        .with_document_nodes(reader)
+        .with_decoding(current_decoding(ctx)?)
+        .with_csv_options(ctx.csv())
+        .with_data_graft(ctx.data_graft())
+        .with_string_reader(string_reader(ctx)))
+}
+
+/// The treebank files an archive holds, as
+/// [`quarb_text::read_conllu_dir`] finds a directory's: every
+/// `.conllu` / `.conllup` member, none under a name that begins with
+/// a dot (the directory's reading passes a hidden entry by). Empty
+/// where the archive holds no treebank.
+fn treebank_members(archive: &ArchiveAdapter) -> Vec<NodeId> {
+    fn walk(archive: &ArchiveAdapter, at: NodeId, out: &mut Vec<NodeId>) {
+        for child in archive.children(at) {
+            let Some(name) = archive.name(child) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if !archive.children(child).is_empty() {
+                walk(archive, child, out);
+            } else if archive.traits(child).iter().any(|t| t == "file")
+                && Path::new(&name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("conllu") || e.eq_ignore_ascii_case("conllup")
+                    })
+            {
+                out.push(child);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(archive, archive.root(), &mut out);
+    out
+}
+
+/// An archive's treebank files written out under a private directory,
+/// each at its own path, for the reader of a directory's treebank
+/// ([`quarb_text::read_conllu_dir_with`]), which names every file by
+/// that path. The directory goes when what comes back is dropped.
+fn unpack_treebank(archive: &ArchiveAdapter, members: &[NodeId]) -> anyhow::Result<Unpacked> {
+    let dir = private_dir()?;
+    let keep = Unpacked(dir.clone());
+    for &member in members {
+        let entry = archive.entry_path(member);
+        let mut at = dir.clone();
+        for step in entry.split('/') {
+            // (the archive's tree holds no `..` and no empty step;
+            // held here too, where the names go to the disk)
+            anyhow::ensure!(
+                one_file_name(step),
+                "the member '{entry}' has a step that is no file's name on this system"
+            );
+            at.push(step);
+        }
+        let bytes = archive
+            .member_octets(member)
+            .ok_or_else(|| anyhow::anyhow!("the archive does not hold the bytes of '{entry}'"))?;
+        if let Some(parent) = at.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // a file of this run's own making: never one that stands there
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&at)?;
+        std::io::Write::write_all(&mut out, &bytes)?;
+    }
+    Ok(keep)
+}
+
+/// The refusal of a read made in a private directory, told of the
+/// source its bytes came from: `private` written as `source`.
+fn told_of(e: anyhow::Error, private: &Path, source: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}",
+        format!("{e:#}").replace(&private.display().to_string(), source)
+    )
 }
 
 /// Whether a directory holds a treebank — a `.conllu` file anywhere
@@ -2391,6 +2961,29 @@ pub fn conllu_dir_text(dir: &Path, ctx: &SourceCtx) -> anyhow::Result<quarb_text
         .map_err(|e| anyhow::anyhow!("reading {} as CoNLL-U: {e}", dir.display()))?;
     m.set_document_path(&dir.display().to_string());
     Ok(m)
+}
+
+/// The name that tells the text level a document's notation: one
+/// that ends as the notation of `?format=` does, where the mount
+/// names one that the text level has a reader for, else the target's
+/// own. The Readings have `?format=` as the explicit override of
+/// both routes, `text:` and `koine:` (`corpus:` and `lit:` take the
+/// option for what they read and refuse another word). It was asked
+/// for a treebank and for USFM alone: a
+/// document on standard input, `text:-?format=markdown`, and a file
+/// with no ending were read as plain prose with nothing said, and
+/// `notes.md?format=text` as Markdown.
+fn named_for_text_level(target: &Path, ctx: &SourceCtx) -> PathBuf {
+    let notation = ctx.format().map(|f| quarb_compose::canonical_notation(&f));
+    let ending = match notation.as_deref() {
+        Some("markdown") => "md",
+        Some("html") => "html",
+        Some("text") => "txt",
+        Some("xml") => "xml",
+        Some("fb2") => "fb2",
+        _ => return target.to_path_buf(),
+    };
+    PathBuf::from(format!("format.{ending}"))
 }
 
 /// The text-level reading of a document (`text:` targets and
@@ -2553,16 +3146,28 @@ pub fn split_alias(p: &Path) -> Option<(String, PathBuf)> {
 /// mounted through (`json`, `text`, `fs`, `sqlite`, `neo4j`, …),
 /// the name a trace payload's meta carries.
 pub struct Mounted {
-    pub adapter: Box<dyn AstAdapter>,
+    pub adapter: Box<dyn ArborAdapter>,
     pub render: Box<dyn Fn(NodeId) -> String>,
     pub family: &'static str,
+    /// The statements door of a relational source mounted alone and
+    /// as it is, for a session over it ([`ladder::Statements`]): a
+    /// line asks it before the engine runs, and it sends the
+    /// statement a one-shot run of the line's query would send
+    /// (`SQL-OPTIMIZATION.md`, section 7, item 6). `None` for every
+    /// other mount, and for a relational one under a root, the unit
+    /// convention, the scientific reading or a decoding record, which
+    /// a one-shot run opens as a mount and sends no statement for.
+    pub statements: Option<Rc<dyn ladder::Statements>>,
 }
 
 impl Mounted {
     /// Share `a` as the mounted adapter; the family is read off the
     /// adapter's type (its crate's name after `quarb-`, the inner
     /// type of a composed adapter).
-    pub fn of<A: AstAdapter + 'static>(a: Rc<A>, render: Box<dyn Fn(NodeId) -> String>) -> Mounted {
+    pub fn of<A: ArborAdapter + 'static>(
+        a: Rc<A>,
+        render: Box<dyn Fn(NodeId) -> String>,
+    ) -> Mounted {
         // A source with no composing layer of its own gets one that
         // grafts on demand only (spec: Grafting, `graft(NOTATION)`;
         // a `<NOTATION>` trait at a step), its leaves as they were;
@@ -2579,12 +3184,14 @@ impl Mounted {
                 adapter: Box::new(Shared(composed)),
                 render: Box::new(move |n| c.locator(n, |o| render(o))),
                 family: family_of::<A>(),
+                statements: None,
             };
         }
         Mounted {
             adapter: Box::new(Shared(a)),
             render,
             family: family_of::<A>(),
+            statements: None,
         }
     }
 }
@@ -2621,16 +3228,33 @@ pub fn family_of<A: 'static>() -> &'static str {
 /// otherwise a text column full of JSON navigates as a subtree in
 /// one flow and comes back flat in the other. Under --no-graft
 /// both flows skip the wrap.
-pub fn mounted_relational<A: AstAdapter + 'static>(
+pub fn mounted_relational<A: ArborAdapter + 'static>(
     no_graft: bool,
     graft: quarb_compose::DataGraft,
     inner: A,
     outer_loc: impl Fn(&A, NodeId) -> String + 'static,
 ) -> Mounted {
+    mounted_stated(no_graft, graft, inner, outer_loc, |_, _| None)
+}
+
+/// [`mounted_relational`] for a source a session sends statements
+/// for: the same mount, with the source's statements door over the
+/// adapter that stands (`stand`: the adapter as the mount holds it,
+/// and whether the mount's grafts read JSON under the property
+/// reading).
+fn mounted_stated<A: ArborAdapter + 'static>(
+    no_graft: bool,
+    graft: quarb_compose::DataGraft,
+    inner: A,
+    outer_loc: impl Fn(&A, NodeId) -> String + 'static,
+    stand: impl FnOnce(ladder::Held<A>, bool) -> Option<Rc<dyn ladder::Statements>>,
+) -> Mounted {
     if no_graft {
         let a = Rc::new(inner);
         let r = a.clone();
-        return Mounted::of(a, Box::new(move |n| outer_loc(&r, n)));
+        let mut m = Mounted::of(a.clone(), Box::new(move |n| outer_loc(&r, n)));
+        m.statements = stand(ladder::Held::Bare(a), graft.json);
+        return m;
     }
     let a = Rc::new(
         ComposeAdapter::new(inner)
@@ -2638,10 +3262,12 @@ pub fn mounted_relational<A: AstAdapter + 'static>(
             .with_string_reader(string_reader(&SourceCtx::default())),
     );
     let r = a.clone();
-    Mounted::of(
-        a,
+    let mut m = Mounted::of(
+        a.clone(),
         Box::new(move |n| r.locator(n, |o| outer_loc(r.outer(), o))),
-    )
+    );
+    m.statements = stand(ladder::Held::Composed(a), graft.json);
+    m
 }
 
 /// What opening a target consults — the subset of the CLI's flags
@@ -2945,6 +3571,186 @@ pub fn open_target(target: &str, opts: &OpenOpts) -> anyhow::Result<Mounted> {
     open_mount(Path::new(target), opts)
 }
 
+/// An error's chain in one line: the words of each link with a colon
+/// and a space between them, as `{e:#}` writes them, with two mends
+/// (lang's use of the fourth working pin, 2026-12-23). A link that
+/// says again what the link before it ended with is left out: a
+/// reader's error that prints its cause, over the cause itself, read
+/// "ill-formed document: expected X: expected X", and SQLite's
+/// "unable to open database file" three times. And a link of several
+/// lines is one line, its lines joined by a space.
+pub fn chain_words(e: &anyhow::Error) -> String {
+    let mut links: Vec<String> = Vec::new();
+    for cause in e.chain() {
+        let mut text = cause.to_string();
+        if text.contains('\n') {
+            text = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        if text.is_empty() || links.last().is_some_and(|before| before.ends_with(&text)) {
+            continue;
+        }
+        links.push(text);
+    }
+    links.join(": ")
+}
+
+/// A source that did not open, as the error a host tells under its
+/// code (the user's ruling of 2026-12-22, L110: "agreed, (a)"):
+/// `error SOURCE_NOT_OPENED (mount): mount 'lib=nosuch.xlsx':
+/// opening workbook nosuch.xlsx: …`. The message names the mount as
+/// it is written (`written`: its name, where it has one, and its
+/// target) and gives the reader's own words after it, each cause in
+/// its order. This is the one conversion of what the OPENING shows:
+/// a file that is not there, one that cannot be read, one that is
+/// not what its name or its reading says, a target pointed at the
+/// reading that reads it, a `root=` that names nothing in the
+/// source, a driver's own refusal. A host lays it over
+/// [`open_mount`] where it knows what the mount was written as, and
+/// no `context` of the readers is touched. Through 0.79 the failure
+/// printed with no code, as the runtime prints an error, `Error:`
+/// and its causes (lang's use case of 2026-12-22: a wrong path in a
+/// model of five mounts).
+///
+/// What the mount string alone shows wrong is raised where it is
+/// found, under its own code ([`mount_string_fault`]: `SYNTAX` at
+/// the mount), and what has a code keeps it. The offline switch's
+/// refusal stays as it is ([`offline::Refused`]). A store refuses
+/// an option that its target does not take in its own error type,
+/// in the engine's words ([`quarb::target::unknown_option`]): that
+/// is a fault of the mount string too, and it is told as one here.
+///
+/// The words name the target once: where the reader's open with it
+/// (`notes.doc: a .doc file reads through …`), the mount has named
+/// it already and the repeat is left out
+/// ([`without_the_target`]).
+pub fn not_opened(written: &str, e: anyhow::Error) -> anyhow::Error {
+    if e.chain()
+        .any(|cause| cause.is::<quarb::QuarbError>() || cause.is::<offline::Refused>())
+    {
+        return e;
+    }
+    let words = chain_words(&e);
+    let mut said = format!(
+        "mount '{}': {}",
+        quarb::target::redact(written),
+        without_the_target(&words, written)
+    );
+    if let Some(pointer) = file_with_a_sign(written) {
+        said.push_str(&pointer);
+    }
+    if let Some(pointer) = name_with_a_slash(written) {
+        said.push_str(&pointer);
+    }
+    if store_refuses_an_option(&e) {
+        return quarb::QuarbError::parse(said).with_site("mount").into();
+    }
+    quarb::QuarbError::told(quarb::diagnostic::SOURCE_NOT_OPENED, "mount", said).into()
+}
+
+/// The pointer for a mount string that read as a name and its
+/// target and is a file's or a directory's own path, one that holds
+/// an equals sign: `year=1615/shelf.json` is the mount `year` of
+/// `1615/shelf.json`, which is not there, and the refusal said so
+/// with nothing that points at the spelling which reads the file,
+/// `./year=1615/shelf.json` (lang's note of 2026-12-22). Said where
+/// the whole string, as it is written, names what is there. A
+/// string with a colon has such a pointer where it is read.
+fn file_with_a_sign(written: &str) -> Option<String> {
+    let whole = Path::new(written);
+    split_alias(whole)?;
+    if whole.is_absolute() || written.starts_with("./") || !whole.exists() {
+        return None;
+    }
+    Some(format!(
+        "; '{written}' names a file or a directory that is there, and a path that holds '=' \
+         is written with './' in front, './{written}'"
+    ))
+}
+
+/// The pointer for a mount string that opens with a slash and then
+/// reads as a name and its target, `/data=authors.csv`. A string
+/// that opens with a slash is a path whole (spec: Mount Strings,
+/// "Text before the first = that is no such word is no name"), so
+/// the file of that name is asked for, which is not there: a model's
+/// `mount /data=authors.csv;` failed with nothing that points at the
+/// string to write (lang's note of 2026-12-22, the backlog's WI71).
+/// Said for a bare name alone, where the path is not there: a path
+/// with steps of its own before the sign is a path.
+fn name_with_a_slash(written: &str) -> Option<String> {
+    let (name, target) = written.strip_prefix('/')?.split_once('=')?;
+    let bare = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-');
+    if !bare || target.is_empty() || Path::new(written).exists() {
+        return None;
+    }
+    Some(format!(
+        "; a mount's name takes no slash, and a string that opens with one is a path: '{}' \
+         mounts the source under the name '{name}'",
+        quarb::target::redact(&written[1..])
+    ))
+}
+
+/// A reader's words without the target at their head, where they
+/// open with it: the mount as it is written, its target (what
+/// follows `NAME=`), or the target's path without its options, each
+/// before a colon and a space. Anywhere else in the words the
+/// target stays.
+fn without_the_target<'w>(words: &'w str, written: &str) -> &'w str {
+    let target = match split_alias(Path::new(written)) {
+        Some((_, target)) => target.display().to_string(),
+        None => written.to_string(),
+    };
+    let path = target_options(&target).map_or(target.as_str(), |(path, _)| path);
+    let heads = [
+        written.to_string(),
+        target.clone(),
+        path.to_string(),
+        own_path(path).into_owned(),
+    ];
+    heads
+        .iter()
+        .find_map(|head| words.strip_prefix(&format!("{head}: ")))
+        .unwrap_or(words)
+}
+
+/// The document on standard input that could not be read, as the
+/// error a host tells under the same code (the documents' session's
+/// ruling of 2026-12-23; the row names standard input): `error
+/// SOURCE_NOT_OPENED (mount): standard input: parsing YAML: …`, the
+/// reader's own words, and "standard input" before them where they
+/// do not say it. An error that has its code keeps it.
+pub fn stdin_not_read(e: anyhow::Error) -> anyhow::Error {
+    if e.chain().any(|cause| cause.is::<quarb::QuarbError>()) {
+        return e;
+    }
+    let words = chain_words(&e);
+    let said = if words.contains("standard input") {
+        words
+    } else {
+        format!("standard input: {words}")
+    };
+    quarb::QuarbError::told(quarb::diagnostic::SOURCE_NOT_OPENED, "mount", said).into()
+}
+
+/// Whether an opener's failure is a store's refusal of an option
+/// that its target does not take. Every store words it with
+/// [`quarb::target::unknown_option`] and raises it in an error of
+/// its own, so it is known here by those words: `unknown option
+/// 'NAME=': the target takes …`, or the same of an option whose name
+/// is no name.
+fn store_refuses_an_option(e: &anyhow::Error) -> bool {
+    let said = e.root_cause().to_string();
+    said.contains(": the target takes ")
+        && (said.contains("unknown option '") || said.contains("an option whose name is no name"))
+}
+
 /// Mount kaiv text in the form its first line declares: `.!kaiv` is
 /// a document as it is written (compile + denormalize), `.!daiv`
 /// the canonical form, `.!raiv` the relational one (denormalize).
@@ -3014,12 +3820,12 @@ fn private_dir() -> std::io::Result<PathBuf> {
 
 /// A mounted adapter with what it reads from kept beside it.
 struct Kept {
-    inner: Box<dyn AstAdapter>,
+    inner: Box<dyn ArborAdapter>,
     _keep: Unpacked,
 }
 
-impl AstAdapter for Kept {
-    quarb::forward_ast_adapter!(inner);
+impl ArborAdapter for Kept {
+    quarb::forward_arbor_adapter!(inner);
 }
 
 /// A compressed file that holds one file and no tar (`notes.json.gz`;
@@ -3125,6 +3931,7 @@ pub fn open_mount(p: &Path, cli: &OpenOpts) -> anyhow::Result<Mounted> {
         }),
         render: m.render,
         family: m.family,
+        statements: None,
     })
 }
 
@@ -3143,6 +3950,10 @@ fn open_mount_as_written(p: &Path, cli: &OpenOpts) -> anyhow::Result<Mounted> {
     // is, and every table the mount builds is read scientifically
     let (p, sci) = take_sci_option(&p)?;
     let ctx = &SourceCtx::default();
+    // (the root's first step, for a reader that opens one part of
+    // its source under the mount's options: a workbook's one sheet
+    // under `?headerrow=`)
+    ctx.set_root(root.as_deref());
     let p = take_encoding_option(&p, ctx)?;
     let _ = ctx.take_record();
     let m = open_mount_inner(&p, cli, ctx)?;
@@ -3150,7 +3961,7 @@ fn open_mount_as_written(p: &Path, cli: &OpenOpts) -> anyhow::Result<Mounted> {
         return Err(refuse_untaken_graft(&p));
     }
     if ctx.crosslinks_untaken() {
-        anyhow::bail!(
+        bail_mount!(
             "{}: crosslinks= holds the named references of a database in memory; this \
              source declares none",
             p.display()
@@ -3162,11 +3973,17 @@ fn open_mount_as_written(p: &Path, cli: &OpenOpts) -> anyhow::Result<Mounted> {
     if ctx.include_untaken() {
         return Err(refuse_untaken_include(&p.display().to_string()));
     }
+    if ctx.header_row_untaken() {
+        return Err(SourceCtx::refuse_untaken_header_row(
+            &p.display().to_string(),
+        ));
+    }
     let m = if sci {
         Mounted {
             adapter: Box::new(quarb::Scientific { inner: m.adapter }),
             render: m.render,
             family: m.family,
+            statements: None,
         }
     } else {
         m
@@ -3203,6 +4020,7 @@ fn open_mount_as_written(p: &Path, cli: &OpenOpts) -> anyhow::Result<Mounted> {
             }),
             render: m.render,
             family: m.family,
+            statements: None,
         },
         None => m,
     };
@@ -3224,6 +4042,7 @@ fn open_mount_as_written(p: &Path, cli: &OpenOpts) -> anyhow::Result<Mounted> {
         adapter: Box::new(adapter),
         render,
         family: m.family,
+        statements: None,
     })
 }
 
@@ -3247,7 +4066,7 @@ fn take_units_option(
     };
     let (suffixes, slugs, units, rest) =
         quarb::autounits::take_options_with_units(option_pairs(query))
-            .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+            .map_err(|e| mount_string_fault(format!("{path}: {e}")))?;
     if suffixes.is_none() && slugs.is_none() && units.is_empty() {
         return Ok((p.to_path_buf(), None, None, Vec::new()));
     }
@@ -3275,7 +4094,7 @@ fn take_sci_option(p: &Path) -> anyhow::Result<(PathBuf, bool)> {
         match pair.split_once('=') {
             None if pair == "sci" => sci = true,
             Some(("sci", v)) => {
-                anyhow::bail!(
+                bail_mount!(
                     "{path}: sci={v}: sci takes no value (it reads the tables scientifically: \
                      a superscript digit after a number an exponent, K the kelvin)"
                 );
@@ -3424,8 +4243,8 @@ fn documents_at(
         }
         let allow_shell = cli.allow_shell;
         let ctx_owned = ctx.clone();
-        let reader: quarb_compose::DocumentNodes<Box<dyn AstAdapter>> =
-            Rc::new(move |a: &Box<dyn AstAdapter>, n: NodeId| {
+        let reader: quarb_compose::DocumentNodes<Box<dyn ArborAdapter>> =
+            Rc::new(move |a: &Box<dyn ArborAdapter>, n: NodeId| {
                 if !leaves.contains(&n) {
                     return None;
                 }
@@ -3509,11 +4328,11 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
     // no boundary of this run opens, and the mount is refused with
     // both named.
     if cli.no_graft && ctx.grafted() {
-        anyhow::bail!(
+        return Err(run_refuses_mount(format!(
             "{}: the mount string asks for its documents to be grafted ('?graft'), and \
              --no-graft holds every boundary of this run closed; drop one of the two",
             p.display()
-        );
+        )));
     }
     if p.is_dir() {
         let opts = FsOptions {
@@ -3532,7 +4351,8 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         if cli.graft || ctx.format().is_some() || ctx.grafted() {
             let a = Rc::new(
                 ComposeAdapter::with_source_paths(
-                    FsAdapter::with_include(p, opts, include.as_deref())?,
+                    FsAdapter::with_include(p, opts, include.as_deref())?
+                        .with_decoding(current_decoding(ctx)?),
                     |fs, n| Some(fs.path(n)),
                 )
                 .with_told_paths(|fs, n| Some(fs.written_path(n)))
@@ -3547,7 +4367,10 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
                 Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
             ));
         }
-        let a = Rc::new(FsAdapter::with_include(p, opts, include.as_deref())?);
+        let a = Rc::new(
+            FsAdapter::with_include(p, opts, include.as_deref())?
+                .with_decoding(current_decoding(ctx)?),
+        );
         let r = a.clone();
         return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
     }
@@ -3571,13 +4394,23 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         if cli.stream_rows
             && target.is_file()
             && ctx.encoding().is_none()
+            && !has_wide_bom(target)
             && std::fs::metadata(target)
                 .map(|m| m.len() >= 256 * 1024)
                 .unwrap_or(false)
         {
-            let a = Rc::new(quarb_lines::LinesStream::open(target).context("reading the lines")?);
-            let r = a.clone();
-            return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
+            match quarb_lines::LinesStream::open(target) {
+                Ok(stream) => {
+                    let a = Rc::new(stream);
+                    let r = a.clone();
+                    return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
+                }
+                // bytes that are no UTF-8: the whole door reads the
+                // file by what it declares or refuses it, as it does
+                // a smaller file with the same bytes
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+                Err(e) => return Err(e).context("reading the lines"),
+            }
         }
         let text = read_prose(target, ctx)?;
         let a = Rc::new(quarb_lines::LinesAdapter::parse(&text));
@@ -3644,10 +4477,26 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
                 Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
             ));
         }
-        anyhow::ensure!(
-            !writes_include(rest),
-            refuse_untaken_include(&format!("lit:{rest}"))
-        );
+        if writes_include(rest) {
+            return Err(refuse_untaken_include(&format!("lit:{rest}")));
+        }
+        // An archive of editions: its members read as a directory's
+        // files are (the user's ruling of 2026-12-21, L26 (a)), the
+        // options riding to every member the reading takes.
+        if let Some((file, opts)) = document_archive(rest) {
+            let archive = ArchiveAdapter::open_with_decoding(&file, current_decoding(ctx)?)
+                .context("opening archive")?;
+            let a = Rc::new(archive_of_documents(
+                archive,
+                archive_member_reader("lit", opts, cli.allow_shell, ctx),
+                ctx,
+            )?);
+            let r = a.clone();
+            return Ok(Mounted::of(
+                a,
+                Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
+            ));
+        }
         let a = Rc::new(lit_level(rest, cli.allow_shell, ctx)?);
         let r = a.clone();
         return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
@@ -3701,10 +4550,48 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
                 Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
             ));
         }
-        anyhow::ensure!(
-            !writes_include(rest),
-            refuse_untaken_include(&format!("corpus:{rest}"))
-        );
+        if writes_include(rest) {
+            return Err(refuse_untaken_include(&format!("corpus:{rest}")));
+        }
+        // An archive of documents: its members read as a directory's
+        // files are (the user's ruling of 2026-12-21, L26 (a)), the
+        // options riding to every member the reading takes.
+        if let Some((file, opts)) = document_archive(rest) {
+            let archive = ArchiveAdapter::open_with_decoding(&file, current_decoding(ctx)?)
+                .context("opening archive")?;
+            // An archive that holds a treebank reads as the treebank,
+            // one corpus with a section per file, as a directory that
+            // holds one does: its treebank files are written out at
+            // their own paths and the directory's reading reads them
+            // there, under the same options.
+            let treebank = treebank_members(&archive);
+            if !treebank.is_empty() {
+                // the archive as the target writes it
+                let written = target_options(rest).map_or(rest, |(path, _)| path);
+                let keep = unpack_treebank(&archive, &treebank)
+                    .with_context(|| format!("corpus: reading the treebank in {written}"))?;
+                let spec = match &opts {
+                    Some(q) => format!("{}?{q}", keep.0.display()),
+                    None => keep.0.display().to_string(),
+                };
+                let mut model = corpus_level(&spec, cli.allow_shell, ctx)
+                    .map_err(|e| told_of(e, &keep.0, written))?;
+                model.set_document_path(written);
+                let a = Rc::new(model);
+                let r = a.clone();
+                return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
+            }
+            let a = Rc::new(archive_of_documents(
+                archive,
+                archive_member_reader("corpus", opts, cli.allow_shell, ctx),
+                ctx,
+            )?);
+            let r = a.clone();
+            return Ok(Mounted::of(
+                a,
+                Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
+            ));
+        }
         let a = Rc::new(corpus_level(rest, cli.allow_shell, ctx)?);
         let r = a.clone();
         return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
@@ -3756,20 +4643,36 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
             return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
         }
         // An archive at the text level, as on the single flow:
-        // every marked-up member grafts as the reader's model.
+        // every marked-up member grafts as the reader's model. A
+        // member the reading takes of a directory is read as the
+        // file there is (the user's ruling of 2026-12-21, L26 (a)):
+        // a Word, OpenDocument or RTF member, a LaTeX one, an
+        // edition, each of which was left an empty leaf with nothing
+        // said, and the mount's options reach the Markdown, HTML and
+        // plain members as they reach a directory's.
         if is_archive(target) && binary_text_kind(target).is_none() {
-            let a = Rc::new(
-                ComposeAdapter::new(
-                    ArchiveAdapter::open_with_decoding(target, current_decoding(ctx)?)
-                        .context("opening archive")?,
-                )
-                .with_source_bytes(quarb_compose::archive_member_bytes)
-                .with_decoding(current_decoding(ctx)?)
-                .with_csv_options(ctx.csv())
-                .with_data_graft(ctx.data_graft())
-                .with_document_graft(DocumentGraft::Text)
-                .with_string_reader(string_reader(ctx)),
-            );
+            let archive = ArchiveAdapter::open_with_decoding(target, current_decoding(ctx)?)
+                .context("opening archive")?;
+            // An archive that holds a treebank: one document, a
+            // section per file, as a directory that holds one reads
+            // (its members were mounted, the treebank files leaves).
+            let treebank = treebank_members(&archive);
+            if !treebank.is_empty() {
+                let written = target.display().to_string();
+                let keep = unpack_treebank(&archive, &treebank)
+                    .with_context(|| format!("text: reading the treebank in {written}"))?;
+                let mut model =
+                    conllu_dir_text(&keep.0, ctx).map_err(|e| told_of(e, &keep.0, &written))?;
+                model.set_document_path(&written);
+                let a = Rc::new(model);
+                let r = a.clone();
+                return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
+            }
+            let a = Rc::new(archive_of_documents(
+                archive,
+                archive_member_reader("text", None, cli.allow_shell, ctx),
+                ctx,
+            )?);
             let r = a.clone();
             return Ok(Mounted::of(
                 a,
@@ -3861,24 +4764,29 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
             let r = a.clone();
             return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
         }
-        let a = Rc::new(text_level(&text, Some(target), ctx)?);
+        let a = Rc::new(text_level(
+            &text,
+            Some(&named_for_text_level(target, ctx)),
+            ctx,
+        )?);
         let r = a.clone();
         return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
     }
     // A `code:` prefix forces the code-level reading, matching
-    // the single-input flow; a directory mounts the composed,
-    // grafted view with source leaves grafted at the code
-    // level.
+    // the single-input flow; a directory, and an archive of one,
+    // mounts the composed, grafted view with source leaves grafted
+    // at the code level.
     if let Some(s) = p.to_str()
         && let Some(rest) = s.strip_prefix("code:")
         && !rest.is_empty()
     {
         let rest = &take_reader_encoding(rest, ctx)?;
         if cli.no_graft {
-            anyhow::bail!(
-                "--no-graft refuses the code: prefix: the prefix's whole \
-                 meaning is the grafted code-level view"
-            );
+            return Err(run_refuses_mount(
+                "--no-graft refuses the code: prefix: the prefix's whole meaning is the grafted \
+                 code-level view"
+                    .to_string(),
+            ));
         }
         let target = &disk(rest);
         if target.is_dir() {
@@ -3888,10 +4796,35 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
             };
             let a = Rc::new(
                 ComposeAdapter::with_source_paths(
-                    FsAdapter::with_include(target, opts, ctx.include().as_deref())?,
+                    FsAdapter::with_include(target, opts, ctx.include().as_deref())?
+                        .with_decoding(current_decoding(ctx)?),
                     |fs, n| Some(fs.path(n)),
                 )
                 .with_told_paths(|fs, n| Some(fs.written_path(n)))
+                .with_source_graft(SourceGraft::Code)
+                .with_decoding(current_decoding(ctx)?)
+                .with_csv_options(ctx.csv())
+                .with_data_graft(ctx.data_graft()),
+            );
+            let r = a.clone();
+            return Ok(Mounted::of(
+                a,
+                Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
+            ));
+        }
+        // An archive of source files: the composed view over its
+        // members, the source ones grafted at the code level as a
+        // directory's are (the user's ruling of 2026-12-21, L26 (a)).
+        // A member arrives as its text. The archive was taken for one
+        // source file, and refused in words about its encoding.
+        if is_archive(target) && binary_text_kind(target).is_none() {
+            let a = Rc::new(
+                ComposeAdapter::new(
+                    ArchiveAdapter::open_with_decoding(target, current_decoding(ctx)?)
+                        .context("opening archive")?,
+                )
+                .with_source_bytes(quarb_compose::archive_member_bytes)
+                .with_source_unread(quarb_compose::archive_member_unread)
                 .with_source_graft(SourceGraft::Code)
                 .with_decoding(current_decoding(ctx)?)
                 .with_csv_options(ctx.csv())
@@ -3931,11 +4864,12 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         let mut a = MssqlAdapter::connect(s).context("connecting to SQL Server")?;
         a.hold_crosslinks(&ctx.crosslinks())
             .map_err(|e| anyhow::anyhow!("the database: {e}"))?;
-        return Ok(mounted_relational(
+        return Ok(mounted_stated(
             cli.no_graft,
             ctx.data_graft(),
             a,
             |a, n| a.locator(n),
+            |held, json2| Some(ladder::stand_mssql(s, held, json2)),
         ));
     }
     #[cfg(feature = "heavy")]
@@ -3945,11 +4879,12 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         let mut a = OracleAdapter::connect(s).context("connecting to Oracle")?;
         a.hold_crosslinks(&ctx.crosslinks())
             .map_err(|e| anyhow::anyhow!("the database: {e}"))?;
-        return Ok(mounted_relational(
+        return Ok(mounted_stated(
             cli.no_graft,
             ctx.data_graft(),
             a,
             |a, n| a.locator(n),
+            |held, json2| Some(ladder::stand_oracle(s, held, json2)),
         ));
     }
     if let Some(s) = p.to_str()
@@ -4137,6 +5072,31 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         && let Some(repo) = s.strip_prefix("git:")
     {
         let repo = take_encoding_alone(repo, "git", ctx)?;
+        // `--graft` opens the blobs by what their names declare, as it
+        // opens the files of a directory (the user's ruling of
+        // 2026-12-22, IM109: a blob "opens under `--graft`"). A blob
+        // arrives as its text, and an archive stored in a tree as its
+        // bytes. Without the option the mount grafts on demand only,
+        // as before. (The option opened nothing here and said
+        // nothing.)
+        if cli.graft {
+            let a = Rc::new(
+                ComposeAdapter::new(
+                    GitAdapter::open_with_decoding(&disk(&repo), current_decoding(ctx)?)
+                        .context("opening git repository")?,
+                )
+                .with_source_bytes(|git, n| git.blob_octets(n))
+                .with_source_unread(|git, n| git.blob_unread(n).map(quarb_compose::Unread::Why))
+                .with_decoding(current_decoding(ctx)?)
+                .with_csv_options(ctx.csv())
+                .with_data_graft(ctx.data_graft()),
+            );
+            let r = a.clone();
+            return Ok(Mounted::of(
+                a,
+                Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
+            ));
+        }
         let a = Rc::new(
             GitAdapter::open_with_decoding(&disk(&repo), current_decoding(ctx)?)
                 .context("opening git repository")?,
@@ -4206,11 +5166,12 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         let mut a = MysqlAdapter::connect(s).context("connecting to MySQL")?;
         a.hold_crosslinks(&ctx.crosslinks())
             .map_err(|e| anyhow::anyhow!("the database: {e}"))?;
-        return Ok(mounted_relational(
+        return Ok(mounted_stated(
             cli.no_graft,
             ctx.data_graft(),
             a,
             |a, n| a.locator(n),
+            |held, json2| Some(ladder::stand_mysql(s, held, json2)),
         ));
     }
     if let Some(s) = p.to_str()
@@ -4219,11 +5180,12 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         let mut a = PostgresAdapter::connect(s).context("connecting to PostgreSQL")?;
         a.hold_crosslinks(&ctx.crosslinks())
             .map_err(|e| anyhow::anyhow!("the database: {e}"))?;
-        return Ok(mounted_relational(
+        return Ok(mounted_stated(
             cli.no_graft,
             ctx.data_graft(),
             a,
             |a, n| a.locator(n),
+            |held, json2| Some(ladder::stand_postgres(s, held, json2)),
         ));
     }
     if let Some(t) = p.to_str()
@@ -4281,7 +5243,10 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         .and_then(|e| e.to_str())
         .is_some_and(|e| quarb_tree_sitter::supported(&e.to_ascii_lowercase()))
     {
-        let a = Rc::new(TreeSitterAdapter::open(p).context("parsing source file")?);
+        let a = Rc::new(
+            TreeSitterAdapter::open(p)
+                .with_context(|| format!("parsing source file {}", p.display()))?,
+        );
         let r = a.clone();
         return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
     }
@@ -4290,12 +5255,32 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
     // The macro-enabled, binary and add-in workbooks (.xlsm, .xlsb,
     // .xlam) are workbooks too: they once fell to the archive check.
     if let Some(ext) = p.extension().and_then(|e| e.to_str())
-        && matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "xlsx" | "xls" | "ods" | "xlsm" | "xlsb" | "xlam"
-        )
+        && workbook_extension(&ext.to_ascii_lowercase())
     {
-        let a = Rc::new(XlsxAdapter::open(p).context("opening workbook")?);
+        // (the file is named: under a model's mount the chain said
+        // "opening workbook" and the library's "I/O error", neither
+        // the file nor the mount, where a JSON or a CSV file that is
+        // not there is named. Lang's use case of 2026-12-22.)
+        // Where the mount names one sheet as its root and a header's
+        // row, the row is that sheet's alone (spec: Mounts, "where
+        // the mount names one sheet as its root (`?root=`) it is that
+        // sheet's alone"): the reader builds that sheet and looks at
+        // no other. `titled.xlsx?root=scrolls&headerrow=5` was
+        // refused for the sheet `loans`, which has four rows. A root
+        // that names no sheet leaves the workbook with none, and is
+        // refused where the root is resolved, as before. Without a
+        // root the option holds for every sheet.
+        // And the mount holds that sheet alone whether or not it names
+        // a row: what the reader tells of a sheet at the mount, a
+        // column it renamed, a sheet it could not read, is told of the
+        // sheet that is mounted (`titled.xlsx?root=loans` warned of
+        // the columns of `scrolls`; lang's use case of 2026-12-23).
+        let header_row = ctx.header_row();
+        let opened = match ctx.root_step() {
+            Some(sheet) => XlsxAdapter::open_sheet_at(p, header_row, &sheet),
+            None => XlsxAdapter::open_at(p, header_row),
+        };
+        let a = Rc::new(opened.with_context(|| format!("opening workbook {}", p.display()))?);
         let r = a.clone();
         return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
     }
@@ -4305,15 +5290,17 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("duckdb") || e.eq_ignore_ascii_case("ddb"))
     {
-        let mut a = DuckdbAdapter::open_in(p, ctx.schema().as_deref())
-            .context("opening DuckDB database")?;
+        let schema = ctx.schema();
+        let mut a =
+            DuckdbAdapter::open_in(p, schema.as_deref()).context("opening DuckDB database")?;
         a.hold_crosslinks(&ctx.crosslinks())
             .map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
-        return Ok(mounted_relational(
+        return Ok(mounted_stated(
             cli.no_graft,
             ctx.data_graft(),
             a,
             |a, n| a.locator(n),
+            |held, json2| Some(ladder::stand_duckdb(p, schema, held, json2)),
         ));
     }
     if is_djvu(p) {
@@ -4331,10 +5318,10 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
     // `?format=` says what the bytes are and is taken at its word.
     if ctx.format().is_none()
         && p.is_file()
-        && let Some(what) = text_only_kind(p)
+        && let Some((what, model, reading)) = text_only_kind(p)
     {
         anyhow::bail!(
-            "{}: {what} reads through the text model — text:{}",
+            "{}: {what} reads through {model} — {reading}:{}",
             p.display(),
             p.display()
         );
@@ -4366,6 +5353,7 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
                     .context("opening archive")?,
             )
             .with_source_bytes(quarb_compose::archive_member_bytes)
+            .with_source_unread(quarb_compose::archive_member_unread)
             .with_decoding(current_decoding(ctx)?)
             .with_csv_options(ctx.csv())
             .with_data_graft(ctx.data_graft())
@@ -4396,11 +5384,12 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         let mut a = SqliteAdapter::open_with_refs(p, &refs).context("opening SQLite database")?;
         a.hold_crosslinks(&ctx.crosslinks())
             .map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
-        return Ok(mounted_relational(
+        return Ok(mounted_stated(
             cli.no_graft,
             ctx.data_graft(),
             a,
             |a, n| a.locator(n),
+            |held, json2| Some(ladder::stand_sqlite(p, &cli.refs, held, json2)),
         ));
     }
     // A CSV streamed (ruling 2026-11-05): the file not held, the
@@ -4657,7 +5646,7 @@ fn open_text_as(written: &str, text: &str, ctx: &SourceCtx) -> anyhow::Result<Mo
         // a source language: its reader goes by the file's name
         // (the word as it was written: a long name was told back as
         // its extension)
-        _ => anyhow::bail!(
+        _ => bail_mount!(
             "format={written} names a source language, which a file is read as by its \
              extension; format= on a file takes one of {}",
             quarb_compose::NOTATIONS.join(", ")
@@ -4731,6 +5720,61 @@ mod private_dir_tests {
                 assert_eq!(mode & 0o777, 0o700, "{name}");
             }
             std::fs::remove_dir(dir).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_by_extension_tests {
+    use super::read_by_extension;
+    use std::path::Path;
+
+    /// The extensions that say a format this build reads, in any
+    /// case: a text format's, a workbook's, a document's, a source
+    /// file's, an archive's. A database's own, one that no reader
+    /// keys on, and a name with none answer false; a dot that opens
+    /// the name begins no extension.
+    #[test]
+    fn a_name_says_a_format_by_its_extension() {
+        for name in [
+            "out.json",
+            "out.csv",
+            "out.txt",
+            "out.yaml",
+            "out.yml",
+            "out.xml",
+            "out.md",
+            "out.jsonl",
+            "out.xlsx",
+            "OUT.XLSX",
+            "out.ods",
+            "out.duckdb",
+            "out.docx",
+            "out.rtf",
+            "out.pdf",
+            "out.djvu",
+            "out.cbor",
+            "out.usfm",
+            "out.kaiv",
+            "out.py",
+            "out.rs",
+            "out.zip",
+            "out.7z",
+            "out.gz",
+            "dir/out.epub",
+        ] {
+            assert!(read_by_extension(Path::new(name)), "{name}");
+        }
+        for name in [
+            "out",
+            "out.db",
+            "out.sqlite",
+            "out.sqlite3",
+            "o.xyz",
+            "out.prov",
+            ".json",
+        ] {
+            assert!(!read_by_extension(Path::new(name)), "{name}");
         }
     }
 }

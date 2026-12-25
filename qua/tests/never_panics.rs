@@ -230,6 +230,26 @@ fn qua_in(dir: &std::path::Path, args: &[&str]) -> (Option<i32>, String, String)
     )
 }
 
+/// A chain nested in a chain is a tree as deep as their product,
+/// which neither bound holds alone. Two walks of the parser's asked
+/// for no room on the stack: the first ended this build at two
+/// levels of 4,900 operands, and the release build, in a session,
+/// at ten. They grow their stack. (The lead the review of
+/// 2026-12-17 left under syntax B6. A tree deeper than these is
+/// still met by walks that grow none: the ledger's fix F14.)
+#[test]
+fn a_chain_nested_in_chains() {
+    let nest = |levels: usize, chain: usize| {
+        let mut inner = "1".to_string();
+        for _ in 0..levels {
+            inner = format!("({inner}{})", " + 1".repeat(chain));
+        }
+        format!("= {inner}")
+    };
+    answers(&nest(2, 4900), "9801");
+    answers(&nest(4, 2400), "9601");
+}
+
 /// A title is data. The levels of a header nested a frame per colon,
 /// and a title of 20,000 colons overflowed the stack. A title is one
 /// name now, colons and all (ruling 2026-11-10); a header written

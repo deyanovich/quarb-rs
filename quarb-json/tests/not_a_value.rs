@@ -165,9 +165,31 @@ fn a_command_that_reads_the_node_is_told_nothing() {
         assert_eq!(values.first().map(String::as_str), Some(first), "{q}");
         assert!(diagnostics.is_empty(), "{q}: {diagnostics:?}");
     }
-    // the threads as they are, nodes among them
+}
+
+/// A reshape after the aggregation pipe reads the topics of the
+/// context, and a thread standing on a node has none: the gathered
+/// list of nulls stays as it was, and the run tells it. A container's
+/// bare projection is null as well, so the warning names the record
+/// of each node first. (Through 0.79 the gathering was told nothing,
+/// "the threads as they are, nodes among them"; lang's reading of
+/// 2026-12-18, fix F29 of the review of 2026-12-17.)
+#[test]
+fn a_gather_of_bare_nodes_warns_and_names_the_record() {
     let (values, diagnostics) = outcome("/books/*/price @| @");
     assert_eq!(values, ["@(null; null; null; null)"]);
+    assert_eq!(
+        diagnostics,
+        [
+            "warning NOT_A_VALUE (pipeline): '@' reads a value: 4 threads stand on a node \
+             with nothing projected (the first: /books/1/price) and are read as null; read \
+             each node as its record first: '| % @| @'; else project the value first: ':: @| \
+             @'. Spell it another way: qua man NOT_A_VALUE"
+        ]
+    );
+    // projected, the list of the values and no word
+    let (values, diagnostics) = outcome("/books/*/price:: @| @");
+    assert_eq!(values, ["@(12; 15; 20; 8)"]);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 

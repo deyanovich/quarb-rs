@@ -19,7 +19,7 @@
 
 use crate::db::{Dialect, Param};
 use quarb::reflect::QueryArbor;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rung {
@@ -287,12 +287,23 @@ fn column(key: &str) -> Option<(&'static str, bool)> {
         "name" => ("p.name", false),
         "category" => ("p.category", false),
         "description" => ("p.description", false),
-        "depth" => ("p.depth", true),
-        "in_degree" | "in-degree" => ("p.in_degree", true),
-        "out_degree" | "out-degree" => ("p.out_degree", true),
-        "mutual_degree" | "mutual-degree" => ("p.mutual_degree", true),
+        _ => return None,
+    })
+}
+
+/// The column an annotation of a page maps to, each a number: what
+/// the level computes of the page, read at `:::` (L116). A read of
+/// one at `::` names no property any more and is the engine's to
+/// answer, null and told.
+fn measure_column(key: &str) -> Option<(&'static str, bool)> {
+    Some(match key {
+        "in-degree" => ("p.in_degree", true),
+        "out-degree" => ("p.out_degree", true),
+        "mutual-degree" => ("p.mutual_degree", true),
         "pagerank" => ("p.pagerank", true),
         "redlinks" => ("p.redlinks", true),
+        // (a page's depth in its site, L120)
+        "site-depth" => ("p.depth", true),
         _ => return None,
     })
 }
@@ -497,13 +508,14 @@ fn lhs_of(q: &Q, path: NodeId) -> Option<Lhs> {
     let steps = q.kids_named(path, "step");
     let proj = q.kids_named(path, "projection");
     if steps.is_empty() {
-        // `::key` on the page itself.
+        // `::key` on the page itself, or `:::key`, a measure.
         let p = *proj.first()?;
-        if q.text(p, "kind").as_deref() != Some("property") {
-            return None;
-        }
         let key = q.text(p, "key")?;
-        let (col, num) = column(&key)?;
+        let (col, num) = match q.text(p, "kind").as_deref() {
+            Some("property") => column(&key)?,
+            Some("adapter") => measure_column(&key)?,
+            _ => return None,
+        };
         return Some(Lhs(col, num));
     }
     None

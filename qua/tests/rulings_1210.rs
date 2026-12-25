@@ -208,6 +208,57 @@ null
     );
 }
 
+/// The threads beside a null stay the threads they are of their context: each keeps its number, and the context the command reads holds the nulls too (spec: "`$THREAD` is the thread's ordinal in the current context, counted from one", and of `$NTHREADS`, "the number of threads in the context"). The command was run on them as a context of their own, numbered from one (the review of 2026-12-17, commands B1): `first($THREAD)` took one item of the second thread where a null stood first.
+#[test]
+fn the_threads_beside_a_null_keep_their_numbers() {
+    let lists = "@(null; @(10; 20; 30); @(40; 50; 60))";
+    for (command, answer_of) in [
+        ("first($THREAD)", "null\n@(10; 20)\n@(40; 50; 60)"),
+        ("first($NTHREADS)", "null\n@(10; 20; 30)\n@(40; 50; 60)"),
+        ("first(@_ | count)", "null\n@(10; 20; 30)\n@(40; 50; 60)"),
+        ("percentile($THREAD * 25)", "null\n20\n55.0"),
+        ("top($THREAD; $_)", "null\n@(30; 20)\n@(60; 50; 40)"),
+        ("sample($THREAD; --seed=7) | count", "null\n2\n3"),
+    ] {
+        assert_eq!(
+            answer(&format!("= {lists} | ... | {command}")),
+            answer_of,
+            "{command}"
+        );
+    }
+    // a null between two, and at the end
+    assert_eq!(
+        answer("= @(null; @(10; 20; 30); null; @(40; 50; 60); null) | ... | first($THREAD - 1)"),
+        "null\n@(10)\nnull\n@(40; 50; 60)\nnull"
+    );
+    // a table's or a record's command (AS244)
+    assert_eq!(
+        answer("= @(null; %(a = 1; b = 2); %(c = 3; d = 4; e = 5)) | ... | keys | first($THREAD)"),
+        "null\n@(\"a\"; \"b\")\n@(\"c\"; \"d\"; \"e\")"
+    );
+    // an item's ordinal under the map pipe, one level down too
+    assert_eq!(
+        answer(&format!("= {lists} $| first($ord)")),
+        "@(null; @(10; 20); @(40; 50; 60))"
+    );
+    assert_eq!(
+        answer("= @(@(@(1; 2; 3); null; @(4; 5; 6)); @(null; @(7; 8; 9))) $| ($_ $| first($ord))"),
+        "@(@(@(1); null; @(4; 5; 6)); @(null; @(7; 8)))"
+    );
+    // with no null the numbers are the same ones
+    assert_eq!(
+        answer("= @(@(10; 20; 30); @(1; 2; 3); @(40; 50; 60)) | ... | first($THREAD)"),
+        "@(10)\n@(1; 2)\n@(40; 50; 60)"
+    );
+    // and the same command in a field, which was right
+    assert_eq!(
+        answer(&format!(
+            "= {lists} | ... | %(t = $THREAD; f = first($THREAD))"
+        )),
+        "%(t = 1; f = null)\n%(t = 2; f = @(10; 20))\n%(t = 3; f = @(40; 50; 60))"
+    );
+}
+
 /// What the ruling leaves as it was.
 #[test]
 fn another_kind_is_refused_by_kind_and_the_aggregation_pipe_is_untouched() {
@@ -221,7 +272,7 @@ fn another_kind_is_refused_by_kind_and_the_aggregation_pipe_is_untouched() {
     );
     assert_eq!(
         refusal(r#"= @(1; 2) | transpose"#),
-        r#"error REFUSED (query): refused: transpose: row 1 is a number, not a list; transpose takes an array or a list of lists"#
+        r#"error REFUSED (query): refused: transpose: row 1 is a number and no list; transpose takes a table or a list of lists"#
     );
     assert_eq!(
         refusal(r#"= 5 | pivot(:a; :b; :c)"#),
@@ -262,10 +313,7 @@ fn a_yaml_key_written_twice_refuses_the_file() {
 shelf: lyric
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the key 'shelf' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'plain.yaml': parsing YAML: the key 'shelf' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -276,10 +324,7 @@ shelf: epic
 shelf: lyric
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the key 'shelf' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'tagged.yaml': parsing YAML: the key 'shelf' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -290,10 +335,7 @@ shelf: epic
 shelf: lyric
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the key 'shelf' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'intkey.yaml': parsing YAML: the key 'shelf' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -304,10 +346,7 @@ shelf: epic
 shelf: lyric
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the key 'shelf' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'coretag.yaml': parsing YAML: the key 'shelf' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -322,10 +361,7 @@ shelf: epic
 shelf: lyric
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the key 'shelf' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'merged.yaml': parsing YAML: the key 'shelf' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -339,10 +375,7 @@ epic:
   room: north
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the key 'room' is written twice in the mapping at /epic (it begins at line 4 column 3): a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'inside.yaml': parsing YAML: the key 'room' is written twice in the mapping at /epic (it begins at line 4 column 3): a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -354,10 +387,7 @@ Caused by:
     room: north
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the key 'room' is written twice in the mapping at /shelves/2 (it begins at line 3 column 5): a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'item.yaml': parsing YAML: the key 'room' is written twice in the mapping at /shelves/2 (it begins at line 3 column 5): a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -370,10 +400,7 @@ shelf: lyric
 shelf: a
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the key 'shelf' is written twice in the mapping at /1 (it begins at line 2 column 1): a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'first.yaml': parsing YAML: the key 'shelf' is written twice in the mapping at /1 (it begins at line 2 column 1): a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -385,10 +412,7 @@ shelf: epic
 shelf: lyric
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the key 'shelf' is written twice in the mapping at /2 (it begins at line 3 column 1): a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'second.yaml': parsing YAML: the key 'shelf' is written twice in the mapping at /2 (it begins at line 3 column 1): a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -398,10 +422,7 @@ Caused by:
 shelf: lyric
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the key 'shelf' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'yaml2:plain.yaml': parsing YAML: the key 'shelf' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
 }
 
@@ -416,10 +437,7 @@ fn keys_are_equal_as_yaml_has_them_equal() {
 31: b
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the keys '0x1F' and '31' of the mapping at the root (it begins at line 1 column 1) are one key in YAML, written twice: a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'hexdec.yaml': parsing YAML: the keys '0x1F' and '31' of the mapping at the root (it begins at line 1 column 1) are one key in YAML, written twice: a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -429,10 +447,7 @@ Caused by:
 1.00: b
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the keys '1.0' and '1.00' of the mapping at the root (it begins at line 1 column 1) are one key in YAML, written twice: a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'floats.yaml': parsing YAML: the keys '1.0' and '1.00' of the mapping at the root (it begins at line 1 column 1) are one key in YAML, written twice: a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -442,10 +457,7 @@ Caused by:
 True: b
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the keys 'true' and 'True' of the mapping at the root (it begins at line 1 column 1) are one key in YAML, written twice: a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'bools.yaml': parsing YAML: the keys 'true' and 'True' of the mapping at the root (it begins at line 1 column 1) are one key in YAML, written twice: a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -455,10 +467,7 @@ Caused by:
 null: b
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the keys '~' and 'null' of the mapping at the root (it begins at line 1 column 1) are one key in YAML, written twice: a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'nulls.yaml': parsing YAML: the keys '~' and 'null' of the mapping at the root (it begins at line 1 column 1) are one key in YAML, written twice: a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -468,10 +477,7 @@ Caused by:
 31: b
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the key '31' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'number.yaml': parsing YAML: the key '31' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -481,10 +487,7 @@ Caused by:
 "31": b
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the key '31' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'quoted.yaml': parsing YAML: the key '31' is written twice in the mapping at the root (it begins at line 1 column 1): a YAML mapping's keys are unique. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         answer_on(
@@ -509,10 +512,7 @@ fn a_text_key_beside_the_same_plain_key_is_refused_in_its_own_words() {
 31: b
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the keys "31" and 31 of the mapping at the root are two keys in YAML, a text and the number it spells, and one name here: the file is refused; rename one of the two"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'text-number.yaml': parsing YAML: the keys "31" and 31 of the mapping at the root are two keys in YAML, a text and the number it spells, and one name here: the file is refused; rename one of the two. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -522,10 +522,7 @@ Caused by:
 true: b
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the keys "true" and true of the mapping at the root are two keys in YAML, a text and the boolean it spells, and one name here: the file is refused; rename one of the two"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'text-boolean.yaml': parsing YAML: the keys "true" and true of the mapping at the root are two keys in YAML, a text and the boolean it spells, and one name here: the file is refused; rename one of the two. Check the source: qua man SOURCE_NOT_OPENED"#
     );
     assert_eq!(
         refusal_on(
@@ -535,14 +532,11 @@ Caused by:
 null: b
 "#
         ),
-        r#"Error: parsing YAML
-
-Caused by:
-    the keys "null" and null of the mapping at the root are two keys in YAML, a text and null, and one name here: the file is refused; rename one of the two"#
+        r#"error SOURCE_NOT_OPENED (mount): mount 'text-null.yaml': parsing YAML: the keys "null" and null of the mapping at the root are two keys in YAML, a text and null, and one name here: the file is refused; rename one of the two. Check the source: qua man SOURCE_NOT_OPENED"#
     );
 }
 
-/// A tag of the file's own no longer renames the keys beside it (`0x1F` read `31`, `True` `true`, `~` `null`); a file with a key that is a list keeps the reading it had.
+/// A tag of the file's own no longer renames the keys beside it (`0x1F` read `31`, `True` `true`, `~` `null`), and neither does a key that is a list (the review of 2026-12-17, values W3 and R3: that file kept the reading by type until 0.80).
 #[test]
 fn a_key_is_named_as_it_is_written_whatever_else_the_file_holds() {
     assert_eq!(
@@ -595,7 +589,7 @@ True: b
 True: b
 "#
         ),
-        r#"{"- 1\n- 2": "pair", "31": "a", "true": "b"}"#
+        r#"{"- 1\n- 2": "pair", "0x1F": "a", "True": "b"}"#
     );
     assert_eq!(
         answer_on(
@@ -681,15 +675,15 @@ fn decode_reads_through_the_same_reader() {
 fn a_record_literal_names_a_number_key_once() {
     assert_eq!(
         refusal(r#"= %(1 = "a"; 1 = "b")"#),
-        r#"error SYNTAX (query): parse error: record names the field 1 twice: a key names one field"#
+        r#"error SYNTAX (query): parse error: record names the field 1 twice: a key names one field (at character 21)"#
     );
     assert_eq!(
         refusal(r#"= %(1.5 = 1; 1.5 = 2)"#),
-        r#"error SYNTAX (query): parse error: record names the field 1.5 twice: a key names one field"#
+        r#"error SYNTAX (query): parse error: record names the field 1.5 twice: a key names one field (at character 21)"#
     );
     assert_eq!(
         refusal(r#"= %(a = 1; a = 2)"#),
-        r#"error SYNTAX (query): parse error: record names the field 'a' twice — name one explicitly: other-a = …"#
+        r#"error SYNTAX (query): parse error: record names the field 'a' twice — name one explicitly: other-a = … (at character 17)"#
     );
     assert_eq!(
         answer(r#"= %(1 = "a"; "1" = "b")"#),

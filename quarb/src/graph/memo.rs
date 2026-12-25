@@ -55,11 +55,11 @@ pub(crate) type LastLinks = Option<(
 
 /// The outgoing links of `node`: all of them, or under `label`, the
 /// one label a step names (`->customer`), what a step by that label
-/// can take ([`AstAdapter::link_rows_by`]: a source that reads its
+/// can take ([`ArborAdapter::link_rows_by`]: a source that reads its
 /// links when asked reads the one reference, not every reference of
 /// the node).
 pub(crate) fn links_of(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     label: Option<&str>,
 ) -> std::rc::Rc<Vec<(String, NodeId, Option<NodeId>)>> {
@@ -81,7 +81,7 @@ pub(crate) fn links_of(
 
 /// The incoming links of `node`, as [`links_of`].
 pub(crate) fn backlinks_of(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     label: Option<&str>,
 ) -> std::rc::Rc<Vec<(String, NodeId, Option<NodeId>)>> {
@@ -108,7 +108,7 @@ pub(crate) fn backlinks_of(
 /// `label` the one label the step names, if it names exactly one.
 /// Records the refusal; the caller answers nothing.
 pub(crate) fn backward_refused(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     op: &str,
     label: Option<&str>,
@@ -167,7 +167,7 @@ pub(crate) fn scope_is_static(text: &str) -> bool {
 
 /// The memo of a scope, its nodes found by `nodes` on first use.
 pub(crate) fn scope_memo(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     key: &str,
     nodes: impl FnOnce() -> Vec<NodeId>,
 ) -> std::rc::Rc<ScopeMemo> {
@@ -191,7 +191,7 @@ pub(crate) fn scope_memo(
 }
 
 /// Every node of the arbor: the tree and the nodes outside it.
-pub(crate) fn whole_arbor(adapter: &impl AstAdapter) -> Vec<NodeId> {
+pub(crate) fn whole_arbor(adapter: &impl ArborAdapter) -> Vec<NodeId> {
     let mut all = Vec::new();
     collect_subtree(adapter, adapter.root(), &mut all);
     // (each node outside the tree, and what stands beneath it)
@@ -209,7 +209,7 @@ pub(crate) fn whole_arbor(adapter: &impl AstAdapter) -> Vec<NodeId> {
 /// scoped node is resolved once a run per label; the caller still
 /// tests what this names.
 pub(crate) fn memo_referrers(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     memo: &ScopeMemo,
     property: &str,
     properties_of: impl Fn(NodeId) -> Vec<String>,
@@ -260,7 +260,7 @@ pub(crate) fn memo_referrers(
 /// under its equality key and those that must be tested every
 /// time, in scope order. A value with no key is tested against all.
 pub(crate) fn memo_holders(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     memo: &ScopeMemo,
     property: &str,
     value: &Value,

@@ -32,6 +32,9 @@ pub struct CalNames {
     pub eras: &'static [(&'static str, &'static str)],
     /// The CLDR medium date and time form in this calendar.
     pub medium: &'static str,
+    /// The CLDR medium date form alone, for an instant that
+    /// prints at the day.
+    pub medium_date: &'static str,
     /// The sexagenary cycle's sixty year names, where the calendar
     /// counts by them.
     pub cyclic_years: &'static [&'static str],
@@ -59,6 +62,7 @@ static EN_HEBREW: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%-d %b %Y, %-I:%M:%S %p",
+    medium_date: "%-d %b %Y",
     cyclic_years: &[],
 };
 
@@ -83,6 +87,7 @@ static EN_ISLAMIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%b %-d, %Y %EC, %-I:%M:%S %p",
+    medium_date: "%b %-d, %Y %EC",
     cyclic_years: &[],
 };
 
@@ -107,6 +112,7 @@ static EN_ISLAMICTABULAR: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%b %-d, %Y %EC, %-I:%M:%S %p",
+    medium_date: "%b %-d, %Y %EC",
     cyclic_years: &[],
 };
 
@@ -131,6 +137,7 @@ static EN_PERSIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ap", "AP")],
     medium: "%b %-d, %Y %EC, %-I:%M:%S %p",
+    medium_date: "%b %-d, %Y %EC",
     cyclic_years: &[],
 };
 
@@ -156,6 +163,7 @@ static EN_COPTIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%b %-d, %Y %EC, %-I:%M:%S %p",
+    medium_date: "%b %-d, %Y %EC",
     cyclic_years: &[],
 };
 
@@ -181,6 +189,7 @@ static EN_ETHIOPIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM"), ("incar", "AM"), ("aa", "AA"), ("mundi", "AA")],
     medium: "%b %-d, %Y %EC, %-I:%M:%S %p",
+    medium_date: "%b %-d, %Y %EC",
     cyclic_years: &[],
 };
 
@@ -205,6 +214,7 @@ static EN_BUDDHIST: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("be", "BE")],
     medium: "%b %-d, %Y %EC, %-I:%M:%S %p",
+    medium_date: "%b %-d, %Y %EC",
     cyclic_years: &[],
 };
 
@@ -229,6 +239,7 @@ static EN_INDIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("shaka", "Śaka")],
     medium: "%b %-d, %Y %EC, %-I:%M:%S %p",
+    medium_date: "%b %-d, %Y %EC",
     cyclic_years: &[],
 };
 
@@ -253,6 +264,7 @@ static EN_ROC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("roc", "Minguo"), ("broc", "B.R.O.C.")],
     medium: "%b %-d, %Y %EC, %-I:%M:%S %p",
+    medium_date: "%b %-d, %Y %EC",
     cyclic_years: &[],
 };
 
@@ -285,6 +297,7 @@ static EN_JAPANESE: CalNames = CalNames {
         ("bce", "BC"),
     ],
     medium: "%b %-d, %Y %EC, %-I:%M:%S %p",
+    medium_date: "%b %-d, %Y %EC",
     cyclic_years: &[],
 };
 
@@ -309,6 +322,7 @@ static EN_CHINESE: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%b %-d, %Er, %-I:%M:%S %p",
+    medium_date: "%b %-d, %Er",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -394,6 +408,7 @@ static EN_DANGI: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%b %-d, %Er, %-I:%M:%S %p",
+    medium_date: "%b %-d, %Er",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -480,6 +495,7 @@ static ZH_HEBREW: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "希伯来历")],
     medium: "%EC%Y年%-m月%-d日 %H:%M:%S",
+    medium_date: "%EC%Y年%-m月%-d日",
     cyclic_years: &[],
 };
 
@@ -504,6 +520,7 @@ static ZH_ISLAMIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "伊斯兰历"), ("bh", "BH")],
     medium: "%EC%Y年%-m月%-d日 %H:%M:%S",
+    medium_date: "%EC%Y年%-m月%-d日",
     cyclic_years: &[],
 };
 
@@ -528,6 +545,7 @@ static ZH_ISLAMICTABULAR: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "伊斯兰历"), ("bh", "BH")],
     medium: "%EC%Y年%-m月%-d日 %H:%M:%S",
+    medium_date: "%EC%Y年%-m月%-d日",
     cyclic_years: &[],
 };
 
@@ -552,6 +570,7 @@ static ZH_PERSIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ap", "波斯历")],
     medium: "%EC%Y年%-m月%-d日 %H:%M:%S",
+    medium_date: "%EC%Y年%-m月%-d日",
     cyclic_years: &[],
 };
 
@@ -577,6 +596,7 @@ static ZH_COPTIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "科普特历")],
     medium: "%EC%Y年%-m月%-d日 %H:%M:%S",
+    medium_date: "%EC%Y年%-m月%-d日",
     cyclic_years: &[],
 };
 
@@ -602,6 +622,7 @@ static ZH_ETHIOPIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM"), ("incar", "AM"), ("aa", "AA"), ("mundi", "AA")],
     medium: "%EC%Y年%-m月%-d日 %H:%M:%S",
+    medium_date: "%EC%Y年%-m月%-d日",
     cyclic_years: &[],
 };
 
@@ -626,6 +647,7 @@ static ZH_BUDDHIST: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("be", "佛历")],
     medium: "%EC%Y年%-m月%-d日 %H:%M:%S",
+    medium_date: "%EC%Y年%-m月%-d日",
     cyclic_years: &[],
 };
 
@@ -650,6 +672,7 @@ static ZH_INDIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("shaka", "印度历")],
     medium: "%EC%Y年%m月%-d日 %H:%M:%S",
+    medium_date: "%EC%Y年%m月%-d日",
     cyclic_years: &[],
 };
 
@@ -674,6 +697,7 @@ static ZH_ROC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("roc", "民国"), ("broc", "民国前")],
     medium: "%EC%Y年%-m月%-d日 %H:%M:%S",
+    medium_date: "%EC%Y年%-m月%-d日",
     cyclic_years: &[],
 };
 
@@ -706,6 +730,7 @@ static ZH_JAPANESE: CalNames = CalNames {
         ("bce", "公元前"),
     ],
     medium: "%EC%Y年%-m月%-d日 %H:%M:%S",
+    medium_date: "%EC%Y年%-m月%-d日",
     cyclic_years: &[],
 };
 
@@ -730,6 +755,7 @@ static ZH_CHINESE: CalNames = CalNames {
     leap_pattern: Some(("闰{0}", "闰{0}")),
     eras: &[],
     medium: "%Er年%b%-d %H:%M:%S",
+    medium_date: "%Er年%b%-d",
     cyclic_years: &[
         "甲子", "乙丑", "丙寅", "丁卯", "戊辰", "己巳", "庚午", "辛未", "壬申", "癸酉", "甲戌",
         "乙亥", "丙子", "丁丑", "戊寅", "己卯", "庚辰", "辛巳", "壬午", "癸未", "甲申", "乙酉",
@@ -761,6 +787,7 @@ static ZH_DANGI: CalNames = CalNames {
     leap_pattern: Some(("闰{0}", "闰{0}")),
     eras: &[],
     medium: "%Er年%b%-d %H:%M:%S",
+    medium_date: "%Er年%b%-d",
     cyclic_years: &[
         "甲子", "乙丑", "丙寅", "丁卯", "戊辰", "己巳", "庚午", "辛未", "壬申", "癸酉", "甲戌",
         "乙亥", "丙子", "丁丑", "戊寅", "己卯", "庚辰", "辛巳", "壬午", "癸未", "甲申", "乙酉",
@@ -793,6 +820,7 @@ static ES_HEBREW: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%-d de %b de %Y %EC, %-H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -817,6 +845,7 @@ static ES_ISLAMIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%-d de %b de %Y %EC, %-H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -841,6 +870,7 @@ static ES_ISLAMICTABULAR: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%-d de %b de %Y %EC, %-H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -865,6 +895,7 @@ static ES_PERSIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ap", "AP")],
     medium: "%-d de %b de %Y %EC, %-H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -890,6 +921,7 @@ static ES_COPTIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%-d de %b de %Y %EC, %-H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -915,6 +947,7 @@ static ES_ETHIOPIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM"), ("incar", "AM"), ("aa", "AA"), ("mundi", "AA")],
     medium: "%-d de %b de %Y %EC, %-H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -939,6 +972,7 @@ static ES_BUDDHIST: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("be", "BE")],
     medium: "%-d de %b de %Y %EC, %-H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -963,6 +997,7 @@ static ES_INDIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("shaka", "saka")],
     medium: "%-d de %b de %Y %EC, %-H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -987,6 +1022,7 @@ static ES_ROC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("roc", "minguo"), ("broc", "antes de RDC")],
     medium: "%-d de %b de %Y %EC, %-H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -1019,6 +1055,7 @@ static ES_JAPANESE: CalNames = CalNames {
         ("bce", "a. C."),
     ],
     medium: "%d/%m/%Y %EC, %-H:%M:%S",
+    medium_date: "%d/%m/%Y %EC",
     cyclic_years: &[],
 };
 
@@ -1043,6 +1080,7 @@ static ES_CHINESE: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%-d-%-m-%Er %-H:%M:%S",
+    medium_date: "%-d-%-m-%Er",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -1128,6 +1166,7 @@ static ES_DANGI: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%-d-%-m-%Er %-H:%M:%S",
+    medium_date: "%-d-%-m-%Er",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -1214,6 +1253,7 @@ static AR_HEBREW: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "ص")],
     medium: "%d\u{200f}/%m\u{200f}/%Y %EC\u{60c} %-I:%M:%S %p",
+    medium_date: "%d\u{200f}/%m\u{200f}/%Y %EC",
     cyclic_years: &[],
 };
 
@@ -1238,6 +1278,7 @@ static AR_ISLAMIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "هـ"), ("bh", "BH")],
     medium: "%-d %b %Y %EC\u{60c} %-I:%M:%S %p",
+    medium_date: "%-d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -1262,6 +1303,7 @@ static AR_ISLAMICTABULAR: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "هـ"), ("bh", "BH")],
     medium: "%-d %b %Y %EC\u{60c} %-I:%M:%S %p",
+    medium_date: "%-d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -1286,6 +1328,7 @@ static AR_PERSIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ap", "ه‍.ش")],
     medium: "%d\u{200f}/%m\u{200f}/%Y %EC\u{60c} %-I:%M:%S %p",
+    medium_date: "%d\u{200f}/%m\u{200f}/%Y %EC",
     cyclic_years: &[],
 };
 
@@ -1311,6 +1354,7 @@ static AR_COPTIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%d\u{200f}/%m\u{200f}/%Y %EC\u{60c} %-I:%M:%S %p",
+    medium_date: "%d\u{200f}/%m\u{200f}/%Y %EC",
     cyclic_years: &[],
 };
 
@@ -1336,6 +1380,7 @@ static AR_ETHIOPIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM"), ("incar", "AM"), ("aa", "AA"), ("mundi", "AA")],
     medium: "%d\u{200f}/%m\u{200f}/%Y %EC\u{60c} %-I:%M:%S %p",
+    medium_date: "%d\u{200f}/%m\u{200f}/%Y %EC",
     cyclic_years: &[],
 };
 
@@ -1360,6 +1405,7 @@ static AR_BUDDHIST: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("be", "BE")],
     medium: "%d\u{200f}/%m\u{200f}/%Y %EC\u{60c} %-I:%M:%S %p",
+    medium_date: "%d\u{200f}/%m\u{200f}/%Y %EC",
     cyclic_years: &[],
 };
 
@@ -1384,6 +1430,7 @@ static AR_INDIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("shaka", "Śaka")],
     medium: "%d\u{200f}/%m\u{200f}/%Y %EC\u{60c} %-I:%M:%S %p",
+    medium_date: "%d\u{200f}/%m\u{200f}/%Y %EC",
     cyclic_years: &[],
 };
 
@@ -1408,6 +1455,7 @@ static AR_ROC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("roc", "جمهورية الصي"), ("broc", "BROC")],
     medium: "%d\u{200f}/%m\u{200f}/%Y %EC\u{60c} %-I:%M:%S %p",
+    medium_date: "%d\u{200f}/%m\u{200f}/%Y %EC",
     cyclic_years: &[],
 };
 
@@ -1440,6 +1488,7 @@ static AR_JAPANESE: CalNames = CalNames {
         ("bce", "ق.م"),
     ],
     medium: "%d\u{200f}/%m\u{200f}/%Y %EC\u{60c} %-I:%M:%S %p",
+    medium_date: "%d\u{200f}/%m\u{200f}/%Y %EC",
     cyclic_years: &[],
 };
 
@@ -1464,6 +1513,7 @@ static AR_CHINESE: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%Er %b %-d %-I:%M:%S %p",
+    medium_date: "%Er %b %-d",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -1549,6 +1599,7 @@ static AR_DANGI: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%Er %b %-d %-I:%M:%S %p",
+    medium_date: "%Er %b %-d",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -1635,6 +1686,7 @@ static PT_HEBREW: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%-d de %b de %Y %EC %H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -1659,6 +1711,7 @@ static PT_ISLAMIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%-d de %b de %Y %EC %H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -1683,6 +1736,7 @@ static PT_ISLAMICTABULAR: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%-d de %b de %Y %EC %H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -1707,6 +1761,7 @@ static PT_PERSIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ap", "AP")],
     medium: "%-d de %b de %Y %EC %H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -1732,6 +1787,7 @@ static PT_COPTIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%-d de %b de %Y %EC %H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -1757,6 +1813,7 @@ static PT_ETHIOPIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM"), ("incar", "AM"), ("aa", "AA"), ("mundi", "AA")],
     medium: "%-d de %b de %Y %EC %H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -1781,6 +1838,7 @@ static PT_BUDDHIST: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("be", "BE")],
     medium: "%-d de %b de %Y %EC %H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -1805,6 +1863,7 @@ static PT_INDIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("shaka", "Śaka")],
     medium: "%-d de %b de %Y %EC %H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -1829,6 +1888,7 @@ static PT_ROC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("roc", "Minguo"), ("broc", "Antes da R.C.")],
     medium: "%-d de %b de %Y %EC %H:%M:%S",
+    medium_date: "%-d de %b de %Y %EC",
     cyclic_years: &[],
 };
 
@@ -1861,6 +1921,7 @@ static PT_JAPANESE: CalNames = CalNames {
         ("bce", "a.C."),
     ],
     medium: "%d/%m/%Y %EC %H:%M:%S",
+    medium_date: "%d/%m/%Y %EC",
     cyclic_years: &[],
 };
 
@@ -1885,6 +1946,7 @@ static PT_CHINESE: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%d/%m %EU %H:%M:%S",
+    medium_date: "%d/%m %EU",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -1970,6 +2032,7 @@ static PT_DANGI: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%d/%m %EU %H:%M:%S",
+    medium_date: "%d/%m %EU",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -2056,6 +2119,7 @@ static RU_HEBREW: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%-d %b %Y г. %EC, %H:%M:%S",
+    medium_date: "%-d %b %Y г. %EC",
     cyclic_years: &[],
 };
 
@@ -2080,6 +2144,7 @@ static RU_ISLAMIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%-d %b %Y г. %EC, %H:%M:%S",
+    medium_date: "%-d %b %Y г. %EC",
     cyclic_years: &[],
 };
 
@@ -2104,6 +2169,7 @@ static RU_ISLAMICTABULAR: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%-d %b %Y г. %EC, %H:%M:%S",
+    medium_date: "%-d %b %Y г. %EC",
     cyclic_years: &[],
 };
 
@@ -2128,6 +2194,7 @@ static RU_PERSIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ap", "перс. год")],
     medium: "%-d %b %Y г. %EC, %H:%M:%S",
+    medium_date: "%-d %b %Y г. %EC",
     cyclic_years: &[],
 };
 
@@ -2153,6 +2220,7 @@ static RU_COPTIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "от Диокл.")],
     medium: "%-d %b %Y г. %EC, %H:%M:%S",
+    medium_date: "%-d %b %Y г. %EC",
     cyclic_years: &[],
 };
 
@@ -2178,6 +2246,7 @@ static RU_ETHIOPIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM"), ("incar", "AM"), ("aa", "AA"), ("mundi", "AA")],
     medium: "%-d %b %Y г. %EC, %H:%M:%S",
+    medium_date: "%-d %b %Y г. %EC",
     cyclic_years: &[],
 };
 
@@ -2202,6 +2271,7 @@ static RU_BUDDHIST: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("be", "BE")],
     medium: "%-d %b %Y г. %EC, %H:%M:%S",
+    medium_date: "%-d %b %Y г. %EC",
     cyclic_years: &[],
 };
 
@@ -2226,6 +2296,7 @@ static RU_INDIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("shaka", "Сака")],
     medium: "%-d %b %Y г. %EC, %H:%M:%S",
+    medium_date: "%-d %b %Y г. %EC",
     cyclic_years: &[],
 };
 
@@ -2250,6 +2321,7 @@ static RU_ROC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("roc", "Minguo"), ("broc", "BROC")],
     medium: "%-d %b %Y г. %EC, %H:%M:%S",
+    medium_date: "%-d %b %Y г. %EC",
     cyclic_years: &[],
 };
 
@@ -2282,6 +2354,7 @@ static RU_JAPANESE: CalNames = CalNames {
         ("bce", "до н. э."),
     ],
     medium: "%-d %b %Y г. %EC, %H:%M:%S",
+    medium_date: "%-d %b %Y г. %EC",
     cyclic_years: &[],
 };
 
@@ -2306,6 +2379,7 @@ static RU_CHINESE: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%d.%m %EU %H:%M:%S",
+    medium_date: "%d.%m %EU",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -2391,6 +2465,7 @@ static RU_DANGI: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%d.%m %EU %H:%M:%S",
+    medium_date: "%d.%m %EU",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -2477,6 +2552,7 @@ static JA_HEBREW: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%EC%Y/%m/%d %-H:%M:%S",
+    medium_date: "%EC%Y/%m/%d",
     cyclic_years: &[],
 };
 
@@ -2501,6 +2577,7 @@ static JA_ISLAMIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%EC%Y/%m/%d %-H:%M:%S",
+    medium_date: "%EC%Y/%m/%d",
     cyclic_years: &[],
 };
 
@@ -2525,6 +2602,7 @@ static JA_ISLAMICTABULAR: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%EC%Y/%m/%d %-H:%M:%S",
+    medium_date: "%EC%Y/%m/%d",
     cyclic_years: &[],
 };
 
@@ -2549,6 +2627,7 @@ static JA_PERSIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ap", "AP")],
     medium: "%EC%Y/%m/%d %-H:%M:%S",
+    medium_date: "%EC%Y/%m/%d",
     cyclic_years: &[],
 };
 
@@ -2574,6 +2653,7 @@ static JA_COPTIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%EC%Y/%m/%d %-H:%M:%S",
+    medium_date: "%EC%Y/%m/%d",
     cyclic_years: &[],
 };
 
@@ -2599,6 +2679,7 @@ static JA_ETHIOPIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM"), ("incar", "AM"), ("aa", "AA"), ("mundi", "AA")],
     medium: "%EC%Y/%m/%d %-H:%M:%S",
+    medium_date: "%EC%Y/%m/%d",
     cyclic_years: &[],
 };
 
@@ -2623,6 +2704,7 @@ static JA_BUDDHIST: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("be", "BE")],
     medium: "%EC%Y/%m/%d %-H:%M:%S",
+    medium_date: "%EC%Y/%m/%d",
     cyclic_years: &[],
 };
 
@@ -2647,6 +2729,7 @@ static JA_INDIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("shaka", "サカ")],
     medium: "%EC%Y/%m/%d %-H:%M:%S",
+    medium_date: "%EC%Y/%m/%d",
     cyclic_years: &[],
 };
 
@@ -2671,6 +2754,7 @@ static JA_ROC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("roc", "民国"), ("broc", "民国前")],
     medium: "%EC%Y/%m/%d %-H:%M:%S",
+    medium_date: "%EC%Y/%m/%d",
     cyclic_years: &[],
 };
 
@@ -2703,6 +2787,7 @@ static JA_JAPANESE: CalNames = CalNames {
         ("bce", "紀元前"),
     ],
     medium: "%EC%Y年%-m月%-d日 %-H:%M:%S",
+    medium_date: "%EC%Y年%-m月%-d日",
     cyclic_years: &[],
 };
 
@@ -2727,6 +2812,7 @@ static JA_CHINESE: CalNames = CalNames {
     leap_pattern: Some(("閏{0}", "閏{0}")),
     eras: &[],
     medium: "%EU年%b%-d日 %-H:%M:%S",
+    medium_date: "%EU年%b%-d日",
     cyclic_years: &[
         "甲子", "乙丑", "丙寅", "丁卯", "戊辰", "己巳", "庚午", "辛未", "壬申", "癸酉", "甲戌",
         "乙亥", "丙子", "丁丑", "戊寅", "己卯", "庚辰", "辛巳", "壬午", "癸未", "甲申", "乙酉",
@@ -2758,6 +2844,7 @@ static JA_DANGI: CalNames = CalNames {
     leap_pattern: Some(("閏{0}", "閏{0}")),
     eras: &[],
     medium: "%EU年%b%-d日 %-H:%M:%S",
+    medium_date: "%EU年%b%-d日",
     cyclic_years: &[
         "甲子", "乙丑", "丙寅", "丁卯", "戊辰", "己巳", "庚午", "辛未", "壬申", "癸酉", "甲戌",
         "乙亥", "丙子", "丁丑", "戊寅", "己卯", "庚辰", "辛巳", "壬午", "癸未", "甲申", "乙酉",
@@ -2790,6 +2877,7 @@ static DE_HEBREW: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%d.%m.%Y %EC, %H:%M:%S",
+    medium_date: "%d.%m.%Y %EC",
     cyclic_years: &[],
 };
 
@@ -2814,6 +2902,7 @@ static DE_ISLAMIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%d.%m.%Y %EC, %H:%M:%S",
+    medium_date: "%d.%m.%Y %EC",
     cyclic_years: &[],
 };
 
@@ -2838,6 +2927,7 @@ static DE_ISLAMICTABULAR: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%d.%m.%Y %EC, %H:%M:%S",
+    medium_date: "%d.%m.%Y %EC",
     cyclic_years: &[],
 };
 
@@ -2862,6 +2952,7 @@ static DE_PERSIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ap", "AP")],
     medium: "%d.%m.%Y %EC, %H:%M:%S",
+    medium_date: "%d.%m.%Y %EC",
     cyclic_years: &[],
 };
 
@@ -2887,6 +2978,7 @@ static DE_COPTIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%d.%m.%Y %EC, %H:%M:%S",
+    medium_date: "%d.%m.%Y %EC",
     cyclic_years: &[],
 };
 
@@ -2912,6 +3004,7 @@ static DE_ETHIOPIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM"), ("incar", "AM"), ("aa", "AA"), ("mundi", "AA")],
     medium: "%d.%m.%Y %EC, %H:%M:%S",
+    medium_date: "%d.%m.%Y %EC",
     cyclic_years: &[],
 };
 
@@ -2936,6 +3029,7 @@ static DE_BUDDHIST: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("be", "BE")],
     medium: "%d.%m.%Y %EC, %H:%M:%S",
+    medium_date: "%d.%m.%Y %EC",
     cyclic_years: &[],
 };
 
@@ -2960,6 +3054,7 @@ static DE_INDIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("shaka", "Śaka")],
     medium: "%d.%m.%Y %EC, %H:%M:%S",
+    medium_date: "%d.%m.%Y %EC",
     cyclic_years: &[],
 };
 
@@ -2984,6 +3079,7 @@ static DE_ROC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("roc", "Minguo"), ("broc", "BROC")],
     medium: "%d.%m.%Y %EC, %H:%M:%S",
+    medium_date: "%d.%m.%Y %EC",
     cyclic_years: &[],
 };
 
@@ -3016,6 +3112,7 @@ static DE_JAPANESE: CalNames = CalNames {
         ("bce", "v. Chr."),
     ],
     medium: "%d.%m.%Y %EC, %H:%M:%S",
+    medium_date: "%d.%m.%Y %EC",
     cyclic_years: &[],
 };
 
@@ -3040,6 +3137,7 @@ static DE_CHINESE: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%d.%m %EU %H:%M:%S",
+    medium_date: "%d.%m %EU",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -3125,6 +3223,7 @@ static DE_DANGI: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%d.%m %EU %H:%M:%S",
+    medium_date: "%d.%m %EU",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -3211,6 +3310,7 @@ static FR_HEBREW: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "A. M.")],
     medium: "%-d %b %Y %EC %H:%M:%S",
+    medium_date: "%-d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -3235,6 +3335,7 @@ static FR_ISLAMIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%-d %b %Y %EC %H:%M:%S",
+    medium_date: "%-d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -3259,6 +3360,7 @@ static FR_ISLAMICTABULAR: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%-d %b %Y %EC %H:%M:%S",
+    medium_date: "%-d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -3283,6 +3385,7 @@ static FR_PERSIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ap", "A. P.")],
     medium: "%-d %b %Y %EC %H:%M:%S",
+    medium_date: "%-d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -3308,6 +3411,7 @@ static FR_COPTIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "ap. D.")],
     medium: "%-d %b %Y %EC %H:%M:%S",
+    medium_date: "%-d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -3333,6 +3437,7 @@ static FR_ETHIOPIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM"), ("incar", "AM"), ("aa", "AA"), ("mundi", "AA")],
     medium: "%-d %b %Y %EC %H:%M:%S",
+    medium_date: "%-d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -3357,6 +3462,7 @@ static FR_BUDDHIST: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("be", "E. B.")],
     medium: "%-d %b %Y %EC %H:%M:%S",
+    medium_date: "%-d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -3381,6 +3487,7 @@ static FR_INDIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("shaka", "Śaka")],
     medium: "%-d %b %Y %EC %H:%M:%S",
+    medium_date: "%-d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -3405,6 +3512,7 @@ static FR_ROC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("roc", "RdC"), ("broc", "av. RdC")],
     medium: "%-d %b %Y %EC %H:%M:%S",
+    medium_date: "%-d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -3437,6 +3545,7 @@ static FR_JAPANESE: CalNames = CalNames {
         ("bce", "av. J.-C."),
     ],
     medium: "%-d %b %Y %EC %H:%M:%S",
+    medium_date: "%-d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -3461,6 +3570,7 @@ static FR_CHINESE: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%-d %b %EU %H:%M:%S",
+    medium_date: "%-d %b %EU",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -3546,6 +3656,7 @@ static FR_DANGI: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%-d %b %EU %H:%M:%S",
+    medium_date: "%-d %b %EU",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -3632,6 +3743,7 @@ static TR_HEBREW: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%EC %-d %b %Y %H:%M:%S",
+    medium_date: "%EC %-d %b %Y",
     cyclic_years: &[],
 };
 
@@ -3656,6 +3768,7 @@ static TR_ISLAMIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "Hicri"), ("bh", "BH")],
     medium: "%EC %-d %b %Y %H:%M:%S",
+    medium_date: "%EC %-d %b %Y",
     cyclic_years: &[],
 };
 
@@ -3680,6 +3793,7 @@ static TR_ISLAMICTABULAR: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "Hicri"), ("bh", "BH")],
     medium: "%EC %-d %b %Y %H:%M:%S",
+    medium_date: "%EC %-d %b %Y",
     cyclic_years: &[],
 };
 
@@ -3704,6 +3818,7 @@ static TR_PERSIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ap", "AP")],
     medium: "%EC %-d %b %Y %H:%M:%S",
+    medium_date: "%EC %-d %b %Y",
     cyclic_years: &[],
 };
 
@@ -3729,6 +3844,7 @@ static TR_COPTIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%EC %-d %b %Y %H:%M:%S",
+    medium_date: "%EC %-d %b %Y",
     cyclic_years: &[],
 };
 
@@ -3754,6 +3870,7 @@ static TR_ETHIOPIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM"), ("incar", "AM"), ("aa", "AA"), ("mundi", "AA")],
     medium: "%EC %-d %b %Y %H:%M:%S",
+    medium_date: "%EC %-d %b %Y",
     cyclic_years: &[],
 };
 
@@ -3778,6 +3895,7 @@ static TR_BUDDHIST: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("be", "BE")],
     medium: "%EC %-d %b %Y %H:%M:%S",
+    medium_date: "%EC %-d %b %Y",
     cyclic_years: &[],
 };
 
@@ -3802,6 +3920,7 @@ static TR_INDIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("shaka", "Śaka")],
     medium: "%EC %-d %b %Y %H:%M:%S",
+    medium_date: "%EC %-d %b %Y",
     cyclic_years: &[],
 };
 
@@ -3826,6 +3945,7 @@ static TR_ROC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("roc", "Minguo"), ("broc", "BROC")],
     medium: "%EC %-d %b %Y %H:%M:%S",
+    medium_date: "%EC %-d %b %Y",
     cyclic_years: &[],
 };
 
@@ -3858,6 +3978,7 @@ static TR_JAPANESE: CalNames = CalNames {
         ("bce", "MÖ"),
     ],
     medium: "%-d %b %Y %EC %H:%M:%S",
+    medium_date: "%-d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -3882,6 +4003,7 @@ static TR_CHINESE: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%Er %b %-d %H:%M:%S",
+    medium_date: "%Er %b %-d",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -3967,6 +4089,7 @@ static TR_DANGI: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%Er %b %-d %H:%M:%S",
+    medium_date: "%Er %b %-d",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -4053,6 +4176,7 @@ static IT_HEBREW: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%d %b %Y %EC, %H:%M:%S",
+    medium_date: "%d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -4077,6 +4201,7 @@ static IT_ISLAMIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%d %b %Y %EC, %H:%M:%S",
+    medium_date: "%d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -4101,6 +4226,7 @@ static IT_ISLAMICTABULAR: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ah", "AH"), ("bh", "BH")],
     medium: "%d %b %Y %EC, %H:%M:%S",
+    medium_date: "%d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -4125,6 +4251,7 @@ static IT_PERSIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("ap", "AP")],
     medium: "%d %b %Y %EC, %H:%M:%S",
+    medium_date: "%d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -4150,6 +4277,7 @@ static IT_COPTIC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM")],
     medium: "%d %b %Y %EC, %H:%M:%S",
+    medium_date: "%d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -4175,6 +4303,7 @@ static IT_ETHIOPIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("am", "AM"), ("incar", "AM"), ("aa", "AA"), ("mundi", "AA")],
     medium: "%d %b %Y %EC, %H:%M:%S",
+    medium_date: "%d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -4199,6 +4328,7 @@ static IT_BUDDHIST: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("be", "EB")],
     medium: "%d %b %Y %EC, %H:%M:%S",
+    medium_date: "%d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -4223,6 +4353,7 @@ static IT_INDIAN: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("shaka", "Śaka")],
     medium: "%d %b %Y %EC, %H:%M:%S",
+    medium_date: "%d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -4247,6 +4378,7 @@ static IT_ROC: CalNames = CalNames {
     leap_pattern: None,
     eras: &[("roc", "Minguo"), ("broc", "Prima di R.O.C.")],
     medium: "%d %b %Y %EC, %H:%M:%S",
+    medium_date: "%d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -4279,6 +4411,7 @@ static IT_JAPANESE: CalNames = CalNames {
         ("bce", "a.C."),
     ],
     medium: "%d %b %Y %EC, %H:%M:%S",
+    medium_date: "%d %b %Y %EC",
     cyclic_years: &[],
 };
 
@@ -4303,6 +4436,7 @@ static IT_CHINESE: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%d %b %EU %H:%M:%S",
+    medium_date: "%d %b %EU",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -4388,6 +4522,440 @@ static IT_DANGI: CalNames = CalNames {
     leap_pattern: Some(("{0}bis", "{0}bis")),
     eras: &[],
     medium: "%d %b %EU %H:%M:%S",
+    medium_date: "%d %b %EU",
+    cyclic_years: &[
+        "jia-zi",
+        "yi-chou",
+        "bing-yin",
+        "ding-mao",
+        "wu-chen",
+        "ji-si",
+        "geng-wu",
+        "xin-wei",
+        "ren-shen",
+        "gui-you",
+        "jia-xu",
+        "yi-hai",
+        "bing-zi",
+        "ding-chou",
+        "wu-yin",
+        "ji-mao",
+        "geng-chen",
+        "xin-si",
+        "ren-wu",
+        "gui-wei",
+        "jia-shen",
+        "yi-you",
+        "bing-xu",
+        "ding-hai",
+        "wu-zi",
+        "ji-chou",
+        "geng-yin",
+        "xin-mao",
+        "ren-chen",
+        "gui-si",
+        "jia-wu",
+        "yi-wei",
+        "bing-shen",
+        "ding-you",
+        "wu-xu",
+        "ji-hai",
+        "geng-zi",
+        "xin-chou",
+        "ren-yin",
+        "gui-mao",
+        "jia-chen",
+        "yi-si",
+        "bing-wu",
+        "ding-wei",
+        "wu-shen",
+        "ji-you",
+        "geng-xu",
+        "xin-hai",
+        "ren-zi",
+        "gui-chou",
+        "jia-yin",
+        "yi-mao",
+        "bing-chen",
+        "ding-si",
+        "wu-wu",
+        "ji-wei",
+        "geng-shen",
+        "xin-you",
+        "ren-xu",
+        "gui-hai",
+    ],
+};
+
+static HR_HEBREW: CalNames = CalNames {
+    lang: "hr",
+    calendar: Calendar::Hebrew,
+    months: &[
+        ("M01", "Tishri", "Tishri"),
+        ("M02", "Heshvan", "Heshvan"),
+        ("M03", "Kislev", "Kislev"),
+        ("M04", "Tevet", "Tevet"),
+        ("M05", "Shevat", "Shevat"),
+        ("M05L", "Adar I", "Adar I"),
+        ("M06", "Adar", "Adar"),
+        ("M07", "Nisan", "Nisan"),
+        ("M08", "Iyar", "Iyar"),
+        ("M09", "Sivan", "Sivan"),
+        ("M10", "Tamuz", "Tamuz"),
+        ("M11", "Av", "Av"),
+        ("M12", "Elul", "Elul"),
+    ],
+    leap_year_months: &[("M06", "Adar II", "Adar II")],
+    leap_pattern: None,
+    eras: &[("am", "AM")],
+    medium: "%-d. %b %Y. %EC %H:%M:%S",
+    medium_date: "%-d. %b %Y. %EC",
+    cyclic_years: &[],
+};
+
+static HR_ISLAMIC: CalNames = CalNames {
+    lang: "hr",
+    calendar: Calendar::Islamic,
+    months: &[
+        ("M01", "Muharram", "Muh."),
+        ("M02", "Safar", "Saf."),
+        ("M03", "Rabiʻ I", "Rab. I"),
+        ("M04", "Rabiʻ II", "Rab. II"),
+        ("M05", "Jumada I", "Jum. I"),
+        ("M06", "Jumada II", "Jum. II"),
+        ("M07", "Rajab", "Raj."),
+        ("M08", "Shaʻban", "Sha."),
+        ("M09", "Ramadan", "Ram."),
+        ("M10", "Shawwal", "Shaw."),
+        ("M11", "Dhuʻl-Qiʻdah", "Dhuʻl-Q."),
+        ("M12", "Dhuʻl-Hijjah", "Dhuʻl-H."),
+    ],
+    leap_year_months: &[],
+    leap_pattern: None,
+    eras: &[("ah", "AH"), ("bh", "BH")],
+    medium: "%-d. %-m. %Y. %EC %H:%M:%S",
+    medium_date: "%-d. %-m. %Y. %EC",
+    cyclic_years: &[],
+};
+
+static HR_ISLAMICTABULAR: CalNames = CalNames {
+    lang: "hr",
+    calendar: Calendar::IslamicTabular,
+    months: &[
+        ("M01", "Muharram", "Muh."),
+        ("M02", "Safar", "Saf."),
+        ("M03", "Rabiʻ I", "Rab. I"),
+        ("M04", "Rabiʻ II", "Rab. II"),
+        ("M05", "Jumada I", "Jum. I"),
+        ("M06", "Jumada II", "Jum. II"),
+        ("M07", "Rajab", "Raj."),
+        ("M08", "Shaʻban", "Sha."),
+        ("M09", "Ramadan", "Ram."),
+        ("M10", "Shawwal", "Shaw."),
+        ("M11", "Dhuʻl-Qiʻdah", "Dhuʻl-Q."),
+        ("M12", "Dhuʻl-Hijjah", "Dhuʻl-H."),
+    ],
+    leap_year_months: &[],
+    leap_pattern: None,
+    eras: &[("ah", "AH"), ("bh", "BH")],
+    medium: "%-d. %-m. %Y. %EC %H:%M:%S",
+    medium_date: "%-d. %-m. %Y. %EC",
+    cyclic_years: &[],
+};
+
+static HR_PERSIAN: CalNames = CalNames {
+    lang: "hr",
+    calendar: Calendar::Persian,
+    months: &[
+        ("M01", "Farvardin", "Farvardin"),
+        ("M02", "Ordibehesht", "Ordibehesht"),
+        ("M03", "Khordad", "Khordad"),
+        ("M04", "Tir", "Tir"),
+        ("M05", "Mordad", "Mordad"),
+        ("M06", "Shahrivar", "Shahrivar"),
+        ("M07", "Mehr", "Mehr"),
+        ("M08", "Aban", "Aban"),
+        ("M09", "Azar", "Azar"),
+        ("M10", "Dey", "Dey"),
+        ("M11", "Bahman", "Bahman"),
+        ("M12", "Esfand", "Esfand"),
+    ],
+    leap_year_months: &[],
+    leap_pattern: None,
+    eras: &[("ap", "AP")],
+    medium: "%-d. %b %Y. %EC %H:%M:%S",
+    medium_date: "%-d. %b %Y. %EC",
+    cyclic_years: &[],
+};
+
+static HR_COPTIC: CalNames = CalNames {
+    lang: "hr",
+    calendar: Calendar::Coptic,
+    months: &[
+        ("M01", "Tout", "Tout"),
+        ("M02", "Baba", "Baba"),
+        ("M03", "Hator", "Hator"),
+        ("M04", "Kiahk", "Kiahk"),
+        ("M05", "Toba", "Toba"),
+        ("M06", "Amshir", "Amshir"),
+        ("M07", "Baramhat", "Baramhat"),
+        ("M08", "Baramouda", "Baramouda"),
+        ("M09", "Bashans", "Bashans"),
+        ("M10", "Paona", "Paona"),
+        ("M11", "Epep", "Epep"),
+        ("M12", "Mesra", "Mesra"),
+        ("M13", "Nasie", "Nasie"),
+    ],
+    leap_year_months: &[],
+    leap_pattern: None,
+    eras: &[("am", "AM")],
+    medium: "%-d. %b %Y. %EC %H:%M:%S",
+    medium_date: "%-d. %b %Y. %EC",
+    cyclic_years: &[],
+};
+
+static HR_ETHIOPIAN: CalNames = CalNames {
+    lang: "hr",
+    calendar: Calendar::Ethiopian,
+    months: &[
+        ("M01", "Meskerem", "Meskerem"),
+        ("M02", "Tekemt", "Tekemt"),
+        ("M03", "Hedar", "Hedar"),
+        ("M04", "Tahsas", "Tahsas"),
+        ("M05", "Ter", "Ter"),
+        ("M06", "Yekatit", "Yekatit"),
+        ("M07", "Megabit", "Megabit"),
+        ("M08", "Miazia", "Miazia"),
+        ("M09", "Genbot", "Genbot"),
+        ("M10", "Sene", "Sene"),
+        ("M11", "Hamle", "Hamle"),
+        ("M12", "Nehasse", "Nehasse"),
+        ("M13", "Pagumen", "Pagumen"),
+    ],
+    leap_year_months: &[],
+    leap_pattern: None,
+    eras: &[("am", "AM"), ("incar", "AM"), ("aa", "AA"), ("mundi", "AA")],
+    medium: "%-d. %b %Y. %EC %H:%M:%S",
+    medium_date: "%-d. %b %Y. %EC",
+    cyclic_years: &[],
+};
+
+static HR_BUDDHIST: CalNames = CalNames {
+    lang: "hr",
+    calendar: Calendar::Buddhist,
+    months: &[
+        ("M01", "siječnja", "sij"),
+        ("M02", "veljače", "velj"),
+        ("M03", "ožujka", "ožu"),
+        ("M04", "travnja", "tra"),
+        ("M05", "svibnja", "svi"),
+        ("M06", "lipnja", "lip"),
+        ("M07", "srpnja", "srp"),
+        ("M08", "kolovoza", "kol"),
+        ("M09", "rujna", "ruj"),
+        ("M10", "listopada", "lis"),
+        ("M11", "studenoga", "stu"),
+        ("M12", "prosinca", "pro"),
+    ],
+    leap_year_months: &[],
+    leap_pattern: None,
+    eras: &[("be", "BE")],
+    medium: "%-d. %b %Y. %EC %H:%M:%S",
+    medium_date: "%-d. %b %Y. %EC",
+    cyclic_years: &[],
+};
+
+static HR_INDIAN: CalNames = CalNames {
+    lang: "hr",
+    calendar: Calendar::Indian,
+    months: &[
+        ("M01", "Chaitra", "Chaitra"),
+        ("M02", "Vaisakha", "Vaisakha"),
+        ("M03", "Jyaistha", "Jyaistha"),
+        ("M04", "Asadha", "Asadha"),
+        ("M05", "Sravana", "Sravana"),
+        ("M06", "Bhadra", "Bhadra"),
+        ("M07", "Asvina", "Asvina"),
+        ("M08", "Kartika", "Kartika"),
+        ("M09", "Agrahayana", "Agrahayana"),
+        ("M10", "Pausa", "Pausa"),
+        ("M11", "Magha", "Magha"),
+        ("M12", "Phalguna", "Phalguna"),
+    ],
+    leap_year_months: &[],
+    leap_pattern: None,
+    eras: &[("shaka", "Śaka")],
+    medium: "%-d. %b %Y. %EC %H:%M:%S",
+    medium_date: "%-d. %b %Y. %EC",
+    cyclic_years: &[],
+};
+
+static HR_ROC: CalNames = CalNames {
+    lang: "hr",
+    calendar: Calendar::Roc,
+    months: &[
+        ("M01", "siječnja", "sij"),
+        ("M02", "veljače", "velj"),
+        ("M03", "ožujka", "ožu"),
+        ("M04", "travnja", "tra"),
+        ("M05", "svibnja", "svi"),
+        ("M06", "lipnja", "lip"),
+        ("M07", "srpnja", "srp"),
+        ("M08", "kolovoza", "kol"),
+        ("M09", "rujna", "ruj"),
+        ("M10", "listopada", "lis"),
+        ("M11", "studenoga", "stu"),
+        ("M12", "prosinca", "pro"),
+    ],
+    leap_year_months: &[],
+    leap_pattern: None,
+    eras: &[("roc", "ROC"), ("broc", "prije R.O.C.")],
+    medium: "%-d. %b %Y. %EC %H:%M:%S",
+    medium_date: "%-d. %b %Y. %EC",
+    cyclic_years: &[],
+};
+
+static HR_JAPANESE: CalNames = CalNames {
+    lang: "hr",
+    calendar: Calendar::Japanese,
+    months: &[
+        ("M01", "siječnja", "sij"),
+        ("M02", "veljače", "velj"),
+        ("M03", "ožujka", "ožu"),
+        ("M04", "travnja", "tra"),
+        ("M05", "svibnja", "svi"),
+        ("M06", "lipnja", "lip"),
+        ("M07", "srpnja", "srp"),
+        ("M08", "kolovoza", "kol"),
+        ("M09", "rujna", "ruj"),
+        ("M10", "listopada", "lis"),
+        ("M11", "studenoga", "stu"),
+        ("M12", "prosinca", "pro"),
+    ],
+    leap_year_months: &[],
+    leap_pattern: None,
+    eras: &[
+        ("meiji", "Meiji"),
+        ("taisho", "Taishō"),
+        ("showa", "Shōwa"),
+        ("heisei", "Heisei"),
+        ("reiwa", "Reiwa"),
+        ("ce", "po. Kr."),
+        ("bce", "pr. Kr."),
+    ],
+    medium: "%-d. %-m. %Y. %EC %H:%M:%S",
+    medium_date: "%-d. %-m. %Y. %EC",
+    cyclic_years: &[],
+};
+
+static HR_CHINESE: CalNames = CalNames {
+    lang: "hr",
+    calendar: Calendar::Chinese,
+    months: &[
+        ("M01", "M01", "M01"),
+        ("M02", "M02", "M02"),
+        ("M03", "M03", "M03"),
+        ("M04", "M04", "M04"),
+        ("M05", "M05", "M05"),
+        ("M06", "M06", "M06"),
+        ("M07", "M07", "M07"),
+        ("M08", "M08", "M08"),
+        ("M09", "M09", "M09"),
+        ("M10", "M10", "M10"),
+        ("M11", "M11", "M11"),
+        ("M12", "M12", "M12"),
+    ],
+    leap_year_months: &[],
+    leap_pattern: Some(("{0}bis", "{0}bis")),
+    eras: &[],
+    medium: "%-d. %-m. %Y. %H:%M:%S",
+    medium_date: "%-d. %-m. %Y.",
+    cyclic_years: &[
+        "jia-zi",
+        "yi-chou",
+        "bing-yin",
+        "ding-mao",
+        "wu-chen",
+        "ji-si",
+        "geng-wu",
+        "xin-wei",
+        "ren-shen",
+        "gui-you",
+        "jia-xu",
+        "yi-hai",
+        "bing-zi",
+        "ding-chou",
+        "wu-yin",
+        "ji-mao",
+        "geng-chen",
+        "xin-si",
+        "ren-wu",
+        "gui-wei",
+        "jia-shen",
+        "yi-you",
+        "bing-xu",
+        "ding-hai",
+        "wu-zi",
+        "ji-chou",
+        "geng-yin",
+        "xin-mao",
+        "ren-chen",
+        "gui-si",
+        "jia-wu",
+        "yi-wei",
+        "bing-shen",
+        "ding-you",
+        "wu-xu",
+        "ji-hai",
+        "geng-zi",
+        "xin-chou",
+        "ren-yin",
+        "gui-mao",
+        "jia-chen",
+        "yi-si",
+        "bing-wu",
+        "ding-wei",
+        "wu-shen",
+        "ji-you",
+        "geng-xu",
+        "xin-hai",
+        "ren-zi",
+        "gui-chou",
+        "jia-yin",
+        "yi-mao",
+        "bing-chen",
+        "ding-si",
+        "wu-wu",
+        "ji-wei",
+        "geng-shen",
+        "xin-you",
+        "ren-xu",
+        "gui-hai",
+    ],
+};
+
+static HR_DANGI: CalNames = CalNames {
+    lang: "hr",
+    calendar: Calendar::Dangi,
+    months: &[
+        ("M01", "M01", "M01"),
+        ("M02", "M02", "M02"),
+        ("M03", "M03", "M03"),
+        ("M04", "M04", "M04"),
+        ("M05", "M05", "M05"),
+        ("M06", "M06", "M06"),
+        ("M07", "M07", "M07"),
+        ("M08", "M08", "M08"),
+        ("M09", "M09", "M09"),
+        ("M10", "M10", "M10"),
+        ("M11", "M11", "M11"),
+        ("M12", "M12", "M12"),
+    ],
+    leap_year_months: &[],
+    leap_pattern: Some(("{0}bis", "{0}bis")),
+    eras: &[],
+    medium: "%-d. %-m. %Y. %H:%M:%S",
+    medium_date: "%-d. %-m. %Y.",
     cyclic_years: &[
         "jia-zi",
         "yi-chou",
@@ -4586,6 +5154,18 @@ pub static ALL: &[&CalNames] = &[
     &IT_JAPANESE,
     &IT_CHINESE,
     &IT_DANGI,
+    &HR_HEBREW,
+    &HR_ISLAMIC,
+    &HR_ISLAMICTABULAR,
+    &HR_PERSIAN,
+    &HR_COPTIC,
+    &HR_ETHIOPIAN,
+    &HR_BUDDHIST,
+    &HR_INDIAN,
+    &HR_ROC,
+    &HR_JAPANESE,
+    &HR_CHINESE,
+    &HR_DANGI,
 ];
 
 /// The names of `calendar` in the language of `locale` (its
@@ -4615,6 +5195,8 @@ pub static CALENDAR_ALIASES: &[(&str, &str)] = &[
     ("budist", "buddhist"),
     ("budist takvimi", "buddhist"),
     ("budista", "buddhist"),
+    ("budistički", "buddhist"),
+    ("budistički kalendar", "buddhist"),
     ("calendario buddista", "buddhist"),
     ("calendario budista", "buddhist"),
     ("calendario chino", "chinese"),
@@ -4699,6 +5281,7 @@ pub static CALENDAR_ALIASES: &[(&str, &str)] = &[
     ("da república da china", "roc"),
     ("dangi", "dangi"),
     ("dangi calendar", "dangi"),
+    ("dangi kalendar", "dangi"),
     ("dangi kalender", "dangi"),
     ("dangi takvimi", "dangi"),
     ("dangi-kalender", "dangi"),
@@ -4708,6 +5291,8 @@ pub static CALENDAR_ALIASES: &[(&str, &str)] = &[
     ("ethiopic", "ethiopian"),
     ("ethiopic calendar", "ethiopian"),
     ("etiope", "ethiopian"),
+    ("etiopski", "ethiopian"),
+    ("etiopski kalendar", "ethiopian"),
     ("etiyopik", "ethiopian"),
     ("etiyopik takvim", "ethiopian"),
     ("etíope", "ethiopian"),
@@ -4718,8 +5303,12 @@ pub static CALENDAR_ALIASES: &[(&str, &str)] = &[
     ("gregorianischer", "gregorian"),
     ("gregorianischer kalender", "gregorian"),
     ("gregoriano", "gregorian"),
+    ("gregorijanski", "gregorian"),
+    ("gregorijanski kalendar", "gregorian"),
     ("grégorien", "gregorian"),
     ("hebraico", "hebrew"),
+    ("hebrejski", "hebrew"),
+    ("hebrejski kalendar", "hebrew"),
     ("hebreo", "hebrew"),
     ("hebrew", "hebrew"),
     ("hebrew calendar", "hebrew"),
@@ -4754,6 +5343,7 @@ pub static CALENDAR_ALIASES: &[(&str, &str)] = &[
     ("hijri (tabular, astronomical epoch)", "islamic-tabular"),
     ("hijri (tabular, civil epoch)", "islamic-tabular"),
     ("hijri (tabulare, epoca civile)", "islamic-tabular"),
+    ("hijri (tabularni, civilna epoha)", "islamic-tabular"),
     ("hijri (umm al-qura)", "islamic"),
     ("hijri calendar", "islamic"),
     ("hijri calendar (saudi arabia, sighting)", "islamic"),
@@ -4763,6 +5353,12 @@ pub static CALENDAR_ALIASES: &[(&str, &str)] = &[
     ),
     ("hijri calendar (tabular, civil epoch)", "islamic-tabular"),
     ("hijri calendar (umm al-qura)", "islamic"),
+    ("hijri kalendar", "islamic"),
+    (
+        "hijri kalendar (tabularni, civilna epoha)",
+        "islamic-tabular",
+    ),
+    ("hijri kalendar (umm al-qura)", "islamic"),
     ("hijri tabular", "islamic-tabular"),
     ("hijri umm al qura", "islamic"),
     ("hijri umm al-qura", "islamic"),
@@ -4778,6 +5374,8 @@ pub static CALENDAR_ALIASES: &[(&str, &str)] = &[
     ("indian national", "indian"),
     ("indian national calendar", "indian"),
     ("indien", "indian"),
+    ("indijski nacionalni", "indian"),
+    ("indijski nacionalni kalendar", "indian"),
     ("indischer national", "indian"),
     ("indischer nationalkalender", "indian"),
     ("islamic", "islamic"),
@@ -4790,6 +5388,8 @@ pub static CALENDAR_ALIASES: &[(&str, &str)] = &[
     ("japanese calendar", "japanese"),
     ("japanischer", "japanese"),
     ("japanischer kalender", "japanese"),
+    ("japanski", "japanese"),
+    ("japanski kalendar", "japanese"),
     ("japon", "japanese"),
     ("japon takvimi", "japanese"),
     ("japonais", "japanese"),
@@ -4800,11 +5400,17 @@ pub static CALENDAR_ALIASES: &[(&str, &str)] = &[
     ("julianischer", "julian"),
     ("juliano", "julian"),
     ("julien", "julian"),
+    ("julijanski", "julian"),
     ("jüdischer", "hebrew"),
     ("jüdischer kalender", "hebrew"),
     ("jülyen", "julian"),
+    ("kalendar republike kine", "roc"),
+    ("kineski", "chinese"),
+    ("kineski kalendar", "chinese"),
     ("koptischer", "coptic"),
     ("koptischer kalender", "coptic"),
+    ("koptski", "coptic"),
+    ("koptski kalendar", "coptic"),
     ("kıpti", "coptic"),
     ("kıpti takvim", "coptic"),
     ("miladi", "gregorian"),
@@ -4823,6 +5429,9 @@ pub static CALENDAR_ALIASES: &[(&str, &str)] = &[
     ("persiano", "persian"),
     ("persischer", "persian"),
     ("persischer kalender", "persian"),
+    ("perzijski", "persian"),
+    ("perzijski kalendar", "persian"),
+    ("republike kine", "roc"),
     ("roc", "roc"),
     ("républicain chinois", "roc"),
     ("ulusal hint", "indian"),
@@ -4984,10 +5593,12 @@ pub static GRAIN_ALIASES: &[(&str, &str)] = &[
     ("ay", "month"),
     ("año", "year"),
     ("dakika", "minute"),
+    ("dan", "day"),
     ("day", "day"),
     ("dia", "day"),
     ("día", "day"),
     ("giorno", "day"),
+    ("godina", "year"),
     ("gün", "day"),
     ("heure", "hour"),
     ("hora", "hour"),
@@ -4996,8 +5607,10 @@ pub static GRAIN_ALIASES: &[(&str, &str)] = &[
     ("jour", "day"),
     ("mes", "month"),
     ("mese", "month"),
+    ("minuta", "minute"),
     ("minute", "minute"),
     ("minuto", "minute"),
+    ("mjesec", "month"),
     ("mois", "month"),
     ("monat", "month"),
     ("month", "month"),
@@ -5005,10 +5618,12 @@ pub static GRAIN_ALIASES: &[(&str, &str)] = &[
     ("ora", "hour"),
     ("saat", "hour"),
     ("saniye", "second"),
+    ("sat", "hour"),
     ("second", "second"),
     ("seconde", "second"),
     ("secondo", "second"),
     ("segundo", "second"),
+    ("sekunda", "second"),
     ("sekunde", "second"),
     ("stunde", "hour"),
     ("tag", "day"),

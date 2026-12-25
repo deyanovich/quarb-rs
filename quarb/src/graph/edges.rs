@@ -9,7 +9,7 @@
 //! a node operand inside the query (`:source:.l`, the regula
 //! attached to the edge's source).
 
-use super::adapter::AstAdapter;
+use super::adapter::ArborAdapter;
 use super::navigate::EdgeCtx;
 use super::navigate::{CHILD, core_meta, node_ref};
 use super::steps::BudgetBounds;
@@ -736,7 +736,7 @@ impl Row {
 /// spec's steps collect, each once, in document order; whether the
 /// collection is directed (every step out or in).
 fn collect_rows(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     trace: &crate::graph::correlate::Trace,
@@ -946,7 +946,7 @@ fn collect_rows(
 
 /// `@| edges`: the induced subgraph of `nodes` as a table.
 pub(crate) fn edges_table(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     trace: &crate::graph::correlate::Trace,
@@ -960,7 +960,7 @@ pub(crate) fn edges_table(
 /// shape `edges` prints, which `bridges` and `betweenness(--edges)`
 /// answer in (spec: The graph library).
 fn edges_table_of(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     spec: &EdgesSpec,
     rows: &[Row],
     directed: bool,
@@ -1042,7 +1042,7 @@ fn row_ends(nodes: &[NodeId], rows: &[Row]) -> Vec<Option<(usize, usize)>> {
 /// `graph:bridges`: the edges table kept to the bridges of the
 /// undirected reading (spec: The graph library).
 pub(crate) fn bridges_table(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     trace: &crate::graph::correlate::Trace,
@@ -1067,7 +1067,7 @@ pub(crate) fn bridges_table(
 /// `graph:betweenness(--edges)`: the edges table with the share of
 /// the shortest paths along each edge (spec: The graph library).
 pub(crate) fn edge_betweenness_table(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     normalized: bool,
@@ -1140,7 +1140,7 @@ pub(crate) fn edge_betweenness_table(
 /// `graph:artpoints`: whether each node cuts the undirected reading
 /// of the graph (spec: The graph library).
 pub(crate) fn artpoints_values(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     trace: &crate::graph::correlate::Trace,
@@ -1156,7 +1156,7 @@ pub(crate) fn artpoints_values(
 /// `graph:route`: each node's shortest route from the seeds as the
 /// list of node references in order (spec: The graph library).
 pub(crate) fn route_values(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     seeds: &[NodeId],
@@ -1186,7 +1186,7 @@ pub(crate) fn route_values(
 /// `graph:closeness`: each node's closeness along the step as named
 /// (spec: The graph library).
 pub(crate) fn closeness_values(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     harmonic: bool,
@@ -1222,7 +1222,7 @@ pub(crate) fn closeness_values(
 /// `graph:communities`: each node's community by the Leiden
 /// algorithm, numbered from one (spec: The graph library).
 pub(crate) fn communities_values(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     resolution: f64,
@@ -1243,7 +1243,7 @@ pub(crate) fn communities_values(
 /// `--coefficient` its local clustering coefficient (spec: The
 /// graph library).
 pub(crate) fn triangles_values(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     coefficient: bool,
@@ -1268,7 +1268,7 @@ pub(crate) fn triangles_values(
 /// part index per node) over the step's edges (spec: The graph
 /// library), one float for the context.
 pub(crate) fn modularity_value(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     resolution: f64,
@@ -1289,7 +1289,7 @@ pub(crate) fn modularity_value(
 /// context's distinct nodes and the edges among them (spec: The
 /// graph library, the cost).
 pub(crate) fn graph_size(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     trace: &crate::graph::correlate::Trace,
@@ -1303,7 +1303,7 @@ pub(crate) fn graph_size(
 /// take — a UNIT selects the property of its dimension and converts
 /// it (a tree edge has none: null, and no weight).
 pub(crate) fn edge_weights(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     rows: &[Row],
     weight: &Weight,
 ) -> Result<Vec<(Value, Option<f64>)>, String> {
@@ -1359,7 +1359,7 @@ pub(crate) fn edge_weights(
 /// `name`, `kind`) — and the regulae attached to them as columns
 /// (spec: Attached Regulae), one per name in first-attach order over
 /// the context, null where a node carries nothing under it.
-pub(crate) fn nodes_table(adapter: &impl AstAdapter, nodes: &[NodeId]) -> Table {
+pub(crate) fn nodes_table(adapter: &impl ArborAdapter, nodes: &[NodeId]) -> Table {
     let attached: Vec<Vec<(String, Value)>> = if crate::pipeline::any_attached::<NodeId>() {
         nodes
             .iter()
@@ -1408,7 +1408,7 @@ pub(crate) fn nodes_table(adapter: &impl AstAdapter, nodes: &[NodeId]) -> Table 
 /// spread uniformly, a self-loop ignored, a repeated edge once, or
 /// its weights added under `--weight`.
 pub(crate) fn pagerank_values(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     damping: f64,
@@ -1451,7 +1451,7 @@ pub(crate) fn pagerank_values(
 /// weighted graph is left out), an undirected collection both ways;
 /// and the weight cells, for the shape a sum prints in.
 fn index_edges(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     trace: &crate::graph::correlate::Trace,
@@ -1496,7 +1496,7 @@ fn index_edges(
 /// A seed reads zero, a node no seed reaches null; a seed outside
 /// the context counts for nothing.
 pub(crate) fn distance_values(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     seeds: &[NodeId],
@@ -1538,7 +1538,7 @@ pub(crate) fn distance_values(
 /// library) over the distinct neighbours by the step's edges, either
 /// direction, an integer per node.
 pub(crate) fn kcore_values(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     trace: &crate::graph::correlate::Trace,
@@ -1558,7 +1558,7 @@ pub(crate) fn kcore_values(
 /// number of pairs; `--weight` makes the shortest paths the shortest
 /// by weight.
 pub(crate) fn betweenness_values(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     normalized: bool,
@@ -1588,7 +1588,7 @@ pub(crate) fn betweenness_values(
 /// first nodes — the strongly connected components under a directed
 /// step, the connected components under an undirected one.
 pub(crate) fn conncomp_values(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     spec: &EdgesSpec,
     trace: &crate::graph::correlate::Trace,

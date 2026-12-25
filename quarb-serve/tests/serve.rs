@@ -73,11 +73,11 @@ fn a_program_that_is_no_server_is_refused_in_the_same_words() {
 /// raised. A run tells its own.
 #[test]
 fn a_program_gone_after_the_handshake_is_told_once_per_mount() {
-    use quarb::AstAdapter;
+    use quarb::ArborAdapter;
     const TOLD: &str = "warning SERVE_UNANSWERED (source): the program of serve:echo \
         '{\"serve\":1}' stopped answering after the handshake: its stream closed before it \
         answered a 'root' request; a request left unanswered takes what its operation answers \
-        by default, so the answer can be short or empty";
+        by default, so the result can be short or empty";
     let _ = quarb::take_at_mount();
     let gone = ServeAdapter::spawn(r#"echo '{"serve":1}'"#).unwrap();
     let root = gone.root();

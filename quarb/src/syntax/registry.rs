@@ -417,9 +417,12 @@ const RETIRED: &[(&str, &str)] = &[
     // window, and due to leave in 0.76)
     (
         "window",
+        // (a refusal says push, into the capsa: it said "filed
+        // under the name on each thread". The review of 2026-12-17,
+        // syntax T1.)
         "'@| window' is retired: the windowed push reads a thread's neighbours, \
-         '| .name@[span](body)', its body fed their topics and its answer filed under the \
-         name on each thread; by a key, '| .k(key) | .name@{.k}[span](body)'",
+         '| .name@[span](body)', its body fed their topics and its result pushed under the \
+         name into each thread's capsa; by a key, '| .k(key) | .name@{.k}[span](body)'",
     ),
     (
         "ungroup",

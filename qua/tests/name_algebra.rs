@@ -25,7 +25,7 @@ fn names(q: &str) -> Vec<String> {
         QueryResult::Nodes(ns) => {
             let d = doc();
             ns.iter()
-                .map(|n| quarb::AstAdapter::name(&d, *n).unwrap_or_default())
+                .map(|n| quarb::ArborAdapter::name(&d, *n).unwrap_or_default())
                 .collect()
         }
         QueryResult::Values(vs) => vs.iter().map(|v| v.display_form()).collect(),

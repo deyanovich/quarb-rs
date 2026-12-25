@@ -523,7 +523,7 @@ impl TextModel {
 
     /// Where a virtual node stands in the document: its block, and
     /// the byte of the block's text it starts at.
-    fn v_point(&self, v: Virt) -> Option<(usize, u32)> {
+    pub(super) fn v_point(&self, v: Virt) -> Option<(usize, u32)> {
         Some(match v {
             Virt::Token { block, k } => (block, self.tok(block, k)?.at),
             Virt::Sentence { block, k } => {
@@ -595,7 +595,7 @@ impl TextModel {
     }
 
     /// The names a node of the corpus reading lists as its own
-    /// ([`property_names`](quarb::AstAdapter::property_names)): a
+    /// ([`property_names`](quarb::ArborAdapter::property_names)): a
     /// sentence its ordinal; a token its forms and class and the
     /// fields a cast or places table filed on it; an annotation's
     /// row its columns. What a token inherits from the spans and
@@ -643,6 +643,8 @@ impl TextModel {
             return answer;
         }
         match v {
+            // (answered above, before the place's reads: the arm is
+            // the match's own, and nothing enters it)
             Virt::Ann { row } => self.a_property(row, name),
             Virt::Sentence { block, k } => match name {
                 "text" => self.sentence_text(block, k).map(Value::Str),

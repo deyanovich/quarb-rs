@@ -232,7 +232,7 @@ fn correlated_join_shares_one_binding() {
 /// interning pass must handle it without self-recursing per level.
 #[test]
 fn deeply_nested_html_does_not_overflow() {
-    use quarb::AstAdapter;
+    use quarb::ArborAdapter;
     let depth = 50_000usize;
     let deep = "<div>".repeat(depth);
     // Building the adapter must complete rather than SIGSEGV.

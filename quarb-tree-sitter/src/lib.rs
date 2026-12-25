@@ -1,6 +1,6 @@
 //! Tree-sitter syntax-level adapter for the Quarb query engine.
 //!
-//! The trait is named `AstAdapter`; this adapter takes the name
+//! The trait is named `ArborAdapter`; this adapter takes the name
 //! literally: a source file parses (tree-sitter) into its syntax
 //! tree, and the tree is the arbor. Node kinds are the edge names
 //! (`//function_item`, `//call_expression`), a node's value
@@ -25,7 +25,7 @@
 //! — `//function_item::name` over a whole directory tree is one
 //! query across every parsed file.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 mod ast_cache;
 pub use ast_cache::Cache;
@@ -82,6 +82,10 @@ pub struct Node {
 pub struct TreeSitterAdapter {
     source: String,
     nodes: Vec<Node>,
+    /// The ordinals of the siblings whose names repeat, as the
+    /// node's path writes them, listed once a parent however many
+    /// of its children are printed ([`quarb::SiblingOrdinals`]).
+    ordinals: quarb::SiblingOrdinals,
 }
 
 /// Every extension that has a grammar, the arms of [`language`]: the
@@ -138,6 +142,7 @@ impl TreeSitterAdapter {
                 let hash = quarb::sha256(text.as_bytes());
                 if let Some(nodes) = ast_cache::load(&cache, tag, &lang, &hash, text) {
                     return Ok(TreeSitterAdapter {
+                        ordinals: Default::default(),
                         source: text.to_string(),
                         nodes,
                     });
@@ -162,6 +167,7 @@ impl TreeSitterAdapter {
         let mut nodes = Vec::new();
         build(&mut nodes, tree.root_node());
         Ok(TreeSitterAdapter {
+            ordinals: Default::default(),
             source: text.to_string(),
             nodes,
         })
@@ -203,7 +209,7 @@ impl TreeSitterAdapter {
     /// `kind:start-line`, a notation of this adapter alone, which no
     /// query reads.
     pub fn locator(&self, node: NodeId) -> String {
-        quarb::locator_path(self, node)
+        quarb::locator_path_held(self, node, &self.ordinals)
     }
 
     fn text_of(&self, n: &Node) -> &str {
@@ -279,7 +285,7 @@ fn build(nodes: &mut Vec<Node>, root: tree_sitter::Node<'_>) {
     }
 }
 
-impl AstAdapter for TreeSitterAdapter {
+impl ArborAdapter for TreeSitterAdapter {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false

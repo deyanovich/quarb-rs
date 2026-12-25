@@ -202,3 +202,74 @@ fn the_immediate_text_runs() {
         ["@(:::tag; :::local-name; :::n-attrs; :::texts)"]
     );
 }
+
+/// A table of an office file is a table under the text reading
+/// alone (Readings, Tables Denormalize into Lists; the user's ruling
+/// of 2026-12-21, lang's L53 point 1): "its plain mount is the
+/// archive graft, the stored parts under the format's own names, and
+/// holds no table". A part of an OpenDocument file gave its
+/// `table:table` the trait by its local name; it has none now, and
+/// the refusal over it, as over Word's `w:tbl`, names the text
+/// reading. A `table` of any other XML keeps the trait, whatever its
+/// prefix.
+#[test]
+fn an_office_files_stored_table_is_no_table_in_the_plain_mount() {
+    let office = XmlAdapter::parse(
+        r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+             xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+             xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+           <office:body><office:text><table:table table:name="plays">
+             <table:table-row><table:table-cell><text:p>Hamlet</text:p></table:table-cell>
+             </table:table-row></table:table></office:text></office:body>
+           </office:document-content>"#,
+    )
+    .unwrap();
+    let run = |a: &XmlAdapter, q: &str| -> Result<Vec<String>, String> {
+        match quarb::run(q, a) {
+            Ok(quarb::QueryResult::Values(vs)) => Ok(vs.iter().map(|v| v.to_quarb()).collect()),
+            Ok(quarb::QueryResult::Nodes(ns)) => Ok(vec![format!("{} nodes", ns.len())]),
+            Err(e) => Err(e.to_string()),
+        }
+    };
+    assert_eq!(run(&office, "//*<tabula> @| count"), Ok(vec!["0".into()]));
+    assert_eq!(
+        run(&office, r#"//"table:table" | :traits"#),
+        Ok(vec![r#"@("element")"#.into()])
+    );
+    let refused = run(&office, r#"//"table:table" | #"#).unwrap_err();
+    assert!(
+        refused.contains(
+            "'table:table' is a table as an office file stores it, and the plain mount reads \
+             no table of one: mount the file under the text reading, 'text:FILE', where \
+             '//*<tabula>' finds its tables"
+        ),
+        "{refused}"
+    );
+    // Word's stored table, which never had the trait: the same words
+    let word = XmlAdapter::parse(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+           <w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Hamlet</w:t></w:r></w:p></w:tc></w:tr>
+           </w:tbl></w:body></w:document>"#,
+    )
+    .unwrap();
+    assert_eq!(run(&word, "//*<tabula> @| count"), Ok(vec!["0".into()]));
+    let refused = run(&word, r#"//"w:tbl" | #"#).unwrap_err();
+    assert!(
+        refused.contains("'w:tbl' is a table as an office file stores it"),
+        "{refused}"
+    );
+    // any other XML: a `table` is a table by its local name, and a
+    // node that is none is refused in the words it always was
+    let other = XmlAdapter::parse(
+        r#"<doc xmlns:t="urn:example:t"><t:table><row><cell>Hamlet</cell></row></t:table>
+           <table:table xmlns:table="urn:example:other"><row><cell>Lear</cell></row></table:table>
+           <para>no table</para></doc>"#,
+    )
+    .unwrap();
+    assert_eq!(run(&other, "//*<tabula> @| count"), Ok(vec!["2".into()]));
+    let refused = run(&other, "//para | #").unwrap_err();
+    assert!(
+        refused.contains("'para' is not a table: '//*<tabula>' finds the tables of a document"),
+        "{refused}"
+    );
+}

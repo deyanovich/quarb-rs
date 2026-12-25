@@ -60,7 +60,7 @@ fn a_prefix_over_a_relational_mount_answers_the_whole_reads_first_rows() {
     // head of the context is still read by the prefix
     assert!(
         err.contains(
-            "info PUSHED (query): pushdown: SELECT title FROM books ORDER BY books.id LIMIT 2"
+            "info PUSHED (query): pushdown: SELECT books.title FROM books ORDER BY books.id LIMIT 2"
         ),
         "{err}"
     );
@@ -93,19 +93,35 @@ fn a_prefix_over_a_relational_mount_answers_the_whole_reads_first_rows() {
          it, asking the source for the first row. Spell it another way: qua man \
          REDUCER_NOT_PUSHED"
     );
-    // what keeps no head still scans: the last of the context, a
-    // head of a sorted one, an ordinal on the step
-    for q in [
-        "/books/* @| [-1] | ::title",
-        "/books/* @| sort_by(::pages) @| [..2]",
-        "/books/*[..2]",
-    ] {
+    // what keeps no head still scans: the last of the context, an
+    // ordinal on the step
+    for q in ["/books/* @| [-1] | ::title", "/books/*[..2]"] {
         let (_, err) = qua(&d, &["--diagnostics=info", q, "lib.db"]);
         assert!(
             err.contains("info TAKE_NOT_PUSHED (query): ") && err.trim().ends_with("; scanning"),
             "{q}: {err}"
         );
     }
+    // The head of a sorted context is no prefix of the table. Its
+    // rows are fetched alone by a condition on the row id
+    // (`top_rows_prefilter.rs`); the whole table was read for it.
+    let (out, err) = qua(
+        &d,
+        &[
+            "--diagnostics=info",
+            "/books/* @| sort_by(::pages) @| [..2]",
+            "lib.db",
+        ],
+    );
+    assert_eq!(out, "/books/4\n/books/1");
+    assert_eq!(
+        err.trim(),
+        "info TAKE_NOT_PUSHED (query): a sorted, reversed or cut selection of row nodes \
+         (project a column or build a record after it: '| ::col', '| %(…)'); scanning\n\
+         info PUSHED (prefilter): partial pushdown: WHERE books.rowid IN (SELECT books.rowid \
+         FROM books ORDER BY books.pages NULLS LAST, books.rowid LIMIT 2) on books; the rest \
+         scans the filtered set"
+    );
     assert_eq!(
         qua(&d, &["/books/* @| first(3) | ::title", "lib.db"]).0,
         "Iliad\nAnna Karenina\nOdyssey"
@@ -179,28 +195,37 @@ fn a_regex_narrows_the_fetch_by_its_literals_and_answers_as_the_scan() {
     let narrowed = [
         (
             "/words/*[::w == (/^Ma.*s$/)]::id",
-            "instr(w, 'Ma') > 0 AND instr(w, 's') > 0",
+            "instr(words.w, 'Ma') > 0 AND instr(words.w, 's') > 0",
         ),
-        ("/words/*[::w == (/Mars/)]::id", "instr(w, 'Mars') > 0"),
+        (
+            "/words/*[::w == (/Mars/)]::id",
+            "instr(words.w, 'Mars') > 0",
+        ),
         (
             "/words/*[::n > 100 && ::w == (/ars/)]::id",
-            "(n > 100 AND instr(w, 'ars') > 0)",
+            "(words.n > 100 AND instr(words.w, 'ars') > 0)",
         ),
         (
             "/words/*[::w == (/^M/) || ::w == (/^m/)]::id",
-            "(instr(w, 'M') > 0 OR instr(w, 'm') > 0)",
+            "(instr(words.w, 'M') > 0 OR instr(words.w, 'm') > 0)",
         ),
-        ("/words/*[::w == (/100/)]::id", "instr(w, '100') > 0"),
-        ("/words/*[::w == (/1e2/)]::id", "instr(w, '1e2') > 0"),
-        ("/words/*[::w == (/50%_/)]::id", "instr(w, '50%_') > 0"),
-        ("/words/*[::w == (/null/)]::id", "instr(w, 'null') > 0"),
+        ("/words/*[::w == (/100/)]::id", "instr(words.w, '100') > 0"),
+        ("/words/*[::w == (/1e2/)]::id", "instr(words.w, '1e2') > 0"),
+        (
+            "/words/*[::w == (/50%_/)]::id",
+            "instr(words.w, '50%_') > 0",
+        ),
+        (
+            "/words/*[::w == (/null/)]::id",
+            "instr(words.w, 'null') > 0",
+        ),
         (
             "/words/*[::w == (/na.ve/)]::w",
-            "instr(w, 'na') > 0 AND instr(w, 've') > 0",
+            "instr(words.w, 'na') > 0 AND instr(words.w, 've') > 0",
         ),
         (
             "/words/*[::w == (/(ars)+y/)] | %(::id; ::w)",
-            "instr(w, 'ars') > 0 AND instr(w, 'y') > 0",
+            "instr(words.w, 'ars') > 0 AND instr(words.w, 'y') > 0",
         ),
     ];
     for (q, filter) in narrowed {

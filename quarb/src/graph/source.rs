@@ -21,7 +21,7 @@
 //! Encoding Standard's, case-insensitive; an unknown label is refused
 //! when the mount opens.
 
-use crate::graph::adapter::{AstAdapter, NodeId};
+use crate::graph::adapter::{ArborAdapter, NodeId};
 use crate::value::Value;
 pub use crate::value::encoding::encoding_for_label;
 use encoding_rs::{DecoderResult, Encoding, UTF_8};
@@ -276,13 +276,13 @@ pub fn encode_with(text: &str, label: &str, escape: Escape) -> Result<Vec<u8>, S
 /// adapter that read the text, and answers `:::encoding` and
 /// `:::replaced` on its root — the decoding layer owns that pair,
 /// not the format adapter.
-pub struct Sourced<A: AstAdapter> {
+pub struct Sourced<A: ArborAdapter> {
     pub inner: A,
     pub encoding: String,
     pub replaced: usize,
 }
 
-impl<A: AstAdapter> Sourced<A> {
+impl<A: ArborAdapter> Sourced<A> {
     pub fn new(inner: A, decoded: &Decoded) -> Self {
         Sourced {
             inner,
@@ -292,8 +292,8 @@ impl<A: AstAdapter> Sourced<A> {
     }
 }
 
-impl<A: AstAdapter> AstAdapter for Sourced<A> {
-    crate::forward_ast_adapter!(inner; except metadata);
+impl<A: ArborAdapter> ArborAdapter for Sourced<A> {
+    crate::forward_arbor_adapter!(inner; except metadata);
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         if node == self.inner.root() {
             match key {

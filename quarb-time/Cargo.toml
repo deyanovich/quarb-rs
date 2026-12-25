@@ -1,6 +1,6 @@
 [package]
 name = "quarb-time"
-description = "Quarb's time: instants and durations (ISO 8601, strptime/strftime), periods and grains, time expressions in eleven languages, calendar names"
+description = "Quarb's time: instants and durations (ISO 8601, strptime/strftime), periods and grains, time expressions in twelve languages, calendar names"
 keywords = ["quarb", "time", "iso8601", "temporal", "timex"]
 categories = ["date-and-time", "parser-implementations"]
 version.workspace = true

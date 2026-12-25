@@ -2,7 +2,7 @@
 
 The Python package of [Quarb](https://quarb.org), one path language
 over everything tree-shaped. `import quarb` loads a source once and
-asks it any number of queries, and the answers come back as Python
+asks it any number of queries, and the results come back as Python
 values.
 
 ```sh

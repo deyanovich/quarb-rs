@@ -7,6 +7,28 @@
 //! number's text: `"0140449132"` as `"140449132"`, `"12.00"` as
 //! `"12.0"`.
 
+/// The command line of a run. A query that opens with an expression
+/// head reads no source, and the tool tells of one named beside it
+/// (SOURCE_UNREAD): such a query is run with none, the sources that
+/// follow it on the line left out.
+fn command_line<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let head = |a: &&str| {
+        let a = a.trim_start();
+        a.starts_with('=')
+            || ((a.starts_with("def ") || a.starts_with("macro ")) && quarb::opens_with_head(a))
+    };
+    // (an environment is no source: `sh=shell:`, `u=exec:DIR`)
+    let environment = |a: &str| a.contains("=shell:") || a.contains("=exec:");
+    match args.iter().rposition(head) {
+        Some(query) if args[query + 1..].iter().all(|a| !a.starts_with('-')) => {
+            let mut line = args[..=query].to_vec();
+            line.extend(args[query + 1..].iter().copied().filter(|a| environment(a)));
+            line
+        }
+        _ => args.to_vec(),
+    }
+}
+
 fn qc(query: &str) -> (String, String, bool) {
     let dir = std::env::temp_dir().join(format!("quarb-declared-cells-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -14,7 +36,7 @@ fn qc(query: &str) -> (String, String, bool) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
         .env("QUARB_LOCALE", "C")
         .current_dir(&dir)
-        .args([query, "e.json"])
+        .args(command_line(&[query, "e.json"]))
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();

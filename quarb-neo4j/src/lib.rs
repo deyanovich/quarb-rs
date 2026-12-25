@@ -38,7 +38,7 @@
 //! id without it, `/Person/ada` with `?key=name`).
 
 use quarb::base64;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_cypher::bt;
 use serde_json::Value as Json;
 use std::cell::RefCell;
@@ -80,20 +80,21 @@ fn parse_target(target: &str) -> Result<Target, Neo4jError> {
         Some(x) => x,
         None => return Err(bad()),
     };
-    let (rest, query) = match rest.split_once('?') {
-        Some((r, q)) => (r, Some(q)),
-        None => (rest, None),
-    };
+    // (the options open after the userinfo: a `?` in a password
+    // is the password's)
+    let (rest, query) = quarb::target::address_and_options(rest);
     // an option the scheme does not take is refused, naming the
     // ones it takes (ruling 2026-11-29, decision 10): it was read
     // as absent, a misspelt option with it
     if let Some(why) = quarb::target::unknown_option(query, &["key"]) {
         return Err(Neo4jError::Target(quarb::target::Quoted::of(&why)));
     }
-    let (creds, rest) = match rest.rsplit_once('@') {
-        Some((c, r)) => (Some(c), r),
-        None => (None, rest),
-    };
+    // (the login as every adapter parts one,
+    // `quarb::target::userinfo_of`: cut at the last `@` of the
+    // address, an `@` in a path took the host for a password's
+    // tail, and the switch that keeps a run on this machine read
+    // another host than the one connected to)
+    let (creds, rest) = quarb::target::userinfo_of(rest);
     let (user, pass) = match creds {
         Some(c) => match c.split_once(':') {
             Some((u, p)) => (Some(u.to_string()), Some(p.to_string())),
@@ -219,6 +220,18 @@ fn value_to_json(v: &Value) -> Json {
 /// (`"4:abc…:42"` → `"42"`, the internal id).
 fn short_id(eid: &str) -> String {
     eid.rsplit(':').next().unwrap_or(eid).to_string()
+}
+
+/// A graph node's identifier: its `elementId` whole, one step,
+/// written as a step writes a name, so in quotes where the id holds
+/// a colon, `"4:abc:12"` (the user's ruling of 2026-12-23, L123:
+/// "An identifier is steps, and every step is written as a step
+/// writes a name, in quotes where a bare name does not spell it,
+/// whatever the source and whoever made the identifier: one that a
+/// source keeps as a single text is one step"). Until 0.80 the id
+/// stood as the store writes it, `4:abc:12`, which reads as no step.
+fn identifier(eid: &str) -> String {
+    quarb::step_name(eid)
 }
 
 /// What a node is.
@@ -410,7 +423,7 @@ impl Neo4jAdapter {
             Self::NODE_ROW
         );
         let Some(rows) = quarb::fetched_opt(
-            self.client.cypher(&stmt, serde_json::json!({ "eid": eid })),
+            || self.client.cypher(&stmt, serde_json::json!({ "eid": eid })),
             || format!("neo4j: reading the relationships of {eid}"),
         ) else {
             return Vec::new();
@@ -473,8 +486,10 @@ impl Neo4jAdapter {
         for chunk in wanted.chunks(500) {
             let eids: Vec<&str> = chunk.iter().map(|(_, e)| e.as_str()).collect();
             let Some(rows) = quarb::fetched_opt(
-                self.client
-                    .cypher(&stmt, serde_json::json!({ "eids": eids })),
+                || {
+                    self.client
+                        .cypher(&stmt, serde_json::json!({ "eids": eids }))
+                },
                 || "neo4j: reading the relationships of a step".to_string(),
             ) else {
                 return;
@@ -522,7 +537,7 @@ impl Neo4jAdapter {
     }
 }
 
-impl AstAdapter for Neo4jAdapter {
+impl ArborAdapter for Neo4jAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -575,12 +590,34 @@ impl AstAdapter for Neo4jAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The labels are a set under their names. A label's nodes are a
+    /// set under the value of a `?key=` property where the mount names
+    /// one, a name that belongs to the datum. With no key a node is
+    /// named by the store's own id of it, which is the store's handle
+    /// and no datum, "which another load of the same data would give
+    /// otherwise": the nodes bear no name and stand by their digests
+    /// (spec: Digests, "The chain and the nesting"). Under a key, a
+    /// node that has none of the key's properties is named by the
+    /// store's id all the same, and says so
+    /// ([`quarb::adapter::NAME_IS_HANDLE`], in `metadata`): its line
+    /// bears no name among the lines of the nodes that the key names.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        use quarb::adapter::ChildrenStand;
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root => Some(ChildrenStand::Members),
+            Kind::Label { .. } if self.key.is_empty() => Some(ChildrenStand::Unordered),
+            Kind::Label { .. } => Some(ChildrenStand::Members),
+            _ => None,
+        }
+    }
+
     /// A graph node's whole `elementId`, the store's own id (the
     /// user's ruling of 2026-12-16, IM33: a store may give a deleted
-    /// node's id to another, so it is read with the instant).
+    /// node's id to another, so it is read with the instant), as one
+    /// step ([`identifier`]).
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         let dpid = match &self.nodes.borrow()[node.0 as usize].kind {
-            Kind::Entity { eid, .. } => Some(eid.clone()),
+            Kind::Entity { eid, .. } => Some(identifier(eid)),
             _ => None,
         };
         quarb::Provenance {
@@ -624,6 +661,13 @@ impl AstAdapter for Neo4jAdapter {
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         let nodes = self.nodes.borrow();
         match (&nodes[node.0 as usize].kind, key) {
+            // A node that the mount's `?key=` could not name, having
+            // none of the key's properties, is named by the store's
+            // own id of it: a handle and no datum (spec: Digests),
+            // so its line among its label's nodes bears no name.
+            (Kind::Entity { props, .. }, quarb::adapter::NAME_IS_HANDLE) => (!self.key.is_empty()
+                && !self.key.iter().any(|k| props.iter().any(|(p, _)| p == k)))
+            .then_some(Value::Bool(true)),
             (Kind::Root, "labels") => Some(Value::list(
                 self.labels.iter().map(|l| Value::Str(l.clone())).collect(),
             )),
@@ -635,10 +679,10 @@ impl AstAdapter for Neo4jAdapter {
             )),
             (Kind::Label { index }, "n-rows") => {
                 let stmt = format!("MATCH (m:{}) RETURN count(m)", bt(&self.labels[*index]));
-                let rows =
-                    quarb::fetched_opt(self.client.cypher(&stmt, serde_json::json!({})), || {
-                        format!("neo4j: counting label {}", self.labels[*index])
-                    })?;
+                let rows = quarb::fetched_opt(
+                    || self.client.cypher(&stmt, serde_json::json!({})),
+                    || format!("neo4j: counting label {}", self.labels[*index]),
+                )?;
                 rows.first()?.first().map(cell_value)
             }
             (Kind::Label { .. }, "loaded") => Some(Value::Bool(
@@ -656,7 +700,7 @@ impl AstAdapter for Neo4jAdapter {
                 let eid = eid.clone();
                 drop(nodes);
                 let rows = quarb::fetched_opt(
-                    self.client.cypher(&stmt, serde_json::json!({ "eid": eid })),
+                    || self.client.cypher(&stmt, serde_json::json!({ "eid": eid })),
                     || "neo4j: counting relationships".to_string(),
                 )?;
                 rows.first()?.first().map(cell_value)
@@ -711,7 +755,7 @@ impl AstAdapter for Neo4jAdapter {
             Self::NODE_ROW
         );
         let rows = quarb::fetched_opt(
-            self.client.cypher(&stmt, serde_json::json!({ "v": param })),
+            || self.client.cypher(&stmt, serde_json::json!({ "v": param })),
             || format!("neo4j: resolving into label {label}"),
         )?;
         self.intern(rows.first()?)
@@ -751,8 +795,10 @@ impl AstAdapter for Neo4jAdapter {
             bt(label)
         );
         let rows = quarb::fetched_opt(
-            self.client
-                .cypher(&stmt, serde_json::json!({ "s": s_eid, "t": t_eid })),
+            || {
+                self.client
+                    .cypher(&stmt, serde_json::json!({ "s": s_eid, "t": t_eid }))
+            },
             || format!("neo4j: reading the properties of a {label} relationship"),
         )?;
         let props: Vec<(String, Value)> = rows
@@ -860,6 +906,10 @@ mod tests {
     fn helpers() {
         assert_eq!(short_id("4:abc-def:42"), "42");
         assert_eq!(short_id("plain"), "plain");
+        // an element id is one step of the identifier, in quotes for
+        // its colons
+        assert_eq!(identifier("4:abc:12"), r#""4:abc:12""#);
+        assert_eq!(identifier("12"), "12");
         assert_eq!(bt("Person"), "`Person`");
         assert_eq!(bt("od`d"), "`od``d`");
         assert_eq!(base64(b"neo4j:secret"), "bmVvNGo6c2VjcmV0");

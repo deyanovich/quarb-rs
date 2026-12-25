@@ -29,7 +29,7 @@
 //! Read-only: the adapter never stores, flags, or expunges.
 
 use quarb::source::SourceDecoding;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -63,13 +63,16 @@ struct Node {
 
 /// A remote IMAP mailbox, exposed as an arbor.
 pub struct ImapAdapter {
-    /// `imap[s]://host[:port]` (no trailing slash).
+    /// `imap[s]://[login@]host[:port]` (no trailing slash), the
+    /// login as curl reads one back. It may hold a password, and
+    /// reaches curl through its configuration on stdin alone
+    /// ([`ImapAdapter::curl`]).
     base: String,
-    /// argv-safe auth flags: `-n` (netrc) or `-K -` (read the
-    /// credential from stdin, keeping the password out of argv).
+    /// The flags of curl's command line beside `-K -`: `-n` (netrc)
+    /// where the environment names no credential.
     auth: Vec<String>,
-    /// curl `-K` config fed via stdin when credentials are set,
-    /// so `user:password` never appears in the process's argv.
+    /// The environment's credential as a line of curl's
+    /// configuration, `user = "…"`.
     auth_config: Option<String>,
     nodes: RefCell<Vec<Node>>,
     /// Whether the mount names its one folder.
@@ -106,6 +109,48 @@ fn parse_headers(raw: &str) -> Vec<(String, String)> {
 /// Quote a value for a curl `-K` config file's double-quoted
 /// string, escaping the specials curl recognizes so the
 /// credential round-trips byte-for-byte.
+/// An address as curl is handed it, and the mailbox it names:
+/// `rest` is what follows `scheme://`. `None` for an address with
+/// no host.
+///
+/// The login first, as every adapter parts one
+/// (`quarb::target::userinfo_of`), and the mailbox after the host.
+/// curl parses the address itself, so it is handed the login as it
+/// reads one back, percent-encoded: the host it connects to is the
+/// host read here, the one the switch that keeps a run on this
+/// machine judged. (The address was cut at its first `/` and handed
+/// to curl with whatever stood before: a password that held a `/`
+/// was cut in two, and curl read the rest by its own rule, which
+/// the switch did not share.)
+fn parted(scheme: &str, rest: &str) -> Option<(String, Option<String>)> {
+    let (login, after) = quarb::target::userinfo_of(rest);
+    let (host, folder) = match after.split_once('/') {
+        Some((h, f)) if !f.is_empty() => (h, Some(f.to_string())),
+        Some((h, _)) => (h, None),
+        None => (after, None),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let base = match login {
+        Some(login) => {
+            quarb::target::for_client(&format!("{scheme}://{login}@{host}")).into_owned()
+        }
+        None => format!("{scheme}://{host}"),
+    };
+    Some((base, folder))
+}
+
+/// curl's configuration for one request: the address, and the
+/// credential's line where there is one.
+fn curl_config(url: &str, credential: Option<&str>) -> String {
+    format!(
+        "url = {}\n{}",
+        curl_config_quote(url),
+        credential.unwrap_or_default()
+    )
+}
+
 fn curl_config_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -207,22 +252,19 @@ impl ImapAdapter {
             return Err(ImapError::Target(quarb::target::Quoted::of(target)));
         }
         let (scheme, rest) = target.split_once("://").unwrap();
-        let (host, folder) = match rest.split_once('/') {
-            Some((h, f)) if !f.is_empty() => (h, Some(f.to_string())),
-            Some((h, _)) => (h, None),
-            None => (rest, None),
-        };
-        if host.is_empty() {
+        let Some((base, folder)) = parted(scheme, rest) else {
             return Err(ImapError::Target(quarb::target::Quoted::of(target)));
-        }
+        };
         let (auth, auth_config) = match (
             std::env::var("QUARB_IMAP_USER"),
             std::env::var("QUARB_IMAP_PASS"),
         ) {
-            // Feed the credential through a `-K -` config on stdin,
-            // never an argv `--user` (readable via ps / /proc).
+            // The credential goes through the configuration on
+            // stdin, never an argv `--user` (readable via ps /
+            // /proc). Where the address writes a login too, curl
+            // sends this one.
             (Ok(u), Ok(p)) => (
-                vec!["-K".to_string(), "-".to_string()],
+                Vec::new(),
                 Some(format!(
                     "user = {}\n",
                     curl_config_quote(&format!("{u}:{p}"))
@@ -231,7 +273,7 @@ impl ImapAdapter {
             _ => (vec!["-n".to_string()], None),
         };
         let adapter = ImapAdapter {
-            base: format!("{scheme}://{host}"),
+            base,
             auth,
             auth_config,
             nodes: RefCell::new(vec![Node {
@@ -275,32 +317,34 @@ impl ImapAdapter {
         quarb::locator_path(self, node)
     }
 
+    /// One request of curl. The address and the credential go
+    /// through curl's configuration on stdin (`-K -`), and the
+    /// command line holds neither: a command line is read by every
+    /// user of the machine (`ps`, `/proc`), and an address may write
+    /// its login with the password. (The environment's credential
+    /// went this way and the address stood in the command line
+    /// after `--url`, its password with it.)
     fn curl(&self, url: &str, command: Option<&str>) -> Result<String, ImapError> {
         use std::io::Write;
         use std::process::Stdio;
         let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-s").arg("--url").arg(url).args(&self.auth);
+        cmd.arg("-s").arg("-K").arg("-").args(&self.auth);
         if let Some(c) = command {
             cmd.arg("-X").arg(c);
         }
-        let out = if let Some(config) = &self.auth_config {
-            // `-K -` reads the credential from stdin, so the
-            // password never enters this curl's argv.
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let mut child = cmd.spawn().map_err(|e| ImapError::Curl(e.to_string()))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(config.as_bytes())
-                    .map_err(|e| ImapError::Curl(e.to_string()))?;
-            }
-            child
-                .wait_with_output()
-                .map_err(|e| ImapError::Curl(e.to_string()))?
-        } else {
-            cmd.output().map_err(|e| ImapError::Curl(e.to_string()))?
-        };
+        let config = curl_config(url, self.auth_config.as_deref());
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| ImapError::Curl(e.to_string()))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(config.as_bytes())
+                .map_err(|e| ImapError::Curl(e.to_string()))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| ImapError::Curl(e.to_string()))?;
         if !out.status.success() {
             return Err(ImapError::Curl(format!(
                 "curl exit {}: {}",
@@ -438,7 +482,21 @@ fn parse_date(s: &str) -> Option<i64> {
     Some((era * 146097 + doe - 719468) * 86400 + h * 3600 + m * 60 + sec - off)
 }
 
-impl AstAdapter for ImapAdapter {
+/// A message's identifier, the name the store gives it (spec: Data
+/// Provenance; the user's ruling of 2026-12-21, L18): its UID, the
+/// number the server gives it in its mailbox, and the mailbox a step
+/// before it where the mount holds more than one, `INBOX/4821`. A
+/// mount that names its mailbox (`scoped`) holds that one, and the
+/// mount string says which. The `Message-ID` header is the property
+/// `::message-id`.
+fn identifier(scoped: bool, folder: &str, uid: u64) -> String {
+    match scoped {
+        true => uid.to_string(),
+        false => format!("{}/{uid}", quarb::step_name(folder)),
+    }
+}
+
+impl ArborAdapter for ImapAdapter {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false
@@ -486,13 +544,27 @@ impl AstAdapter for ImapAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
-    /// A message's UID, the number the server gives it in its folder,
-    /// after the folder's name where the mount does not name the folder.
+    /// The mailboxes of the account are a set under their names. A
+    /// mailbox's messages bear no name and stand by their digests
+    /// (spec: Digests, "The chain and the nesting"): a message is
+    /// named here by its UID, which is the server's handle on it and
+    /// no datum, another server giving the same messages other
+    /// numbers.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        use quarb::adapter::ChildrenStand;
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root => Some(ChildrenStand::Members),
+            Kind::Folder { .. } => Some(ChildrenStand::Unordered),
+            Kind::Msg { .. } => None,
+        }
+    }
+
+    /// A message's identifier ([`identifier`]); a mailbox and the
+    /// root have none.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
-        let dpid = self.msg_ctx(node).map(|(folder, uid)| match self.scoped {
-            true => uid.to_string(),
-            false => format!("{}/{uid}", quarb::step_name(&folder)),
-        });
+        let dpid = self
+            .msg_ctx(node)
+            .map(|(folder, uid)| identifier(self.scoped, &folder, uid));
         quarb::Provenance {
             dpid,
             ..quarb::Provenance::default()
@@ -621,6 +693,78 @@ mod tests {
         );
         // Simple names are byte-identical to the old interpolation.
         assert_eq!(encode_folder("INBOX"), "INBOX");
+    }
+
+    /// A message is identified by its UID, the mailbox a step before
+    /// it where the mount holds more than one (the user's ruling of
+    /// 2026-12-21, L18): a mailbox's name that a bare step does not
+    /// spell is in quotes, as the path writes it.
+    #[test]
+    fn a_message_is_identified_by_its_uid() {
+        assert_eq!(identifier(true, "INBOX", 4821), "4821");
+        assert_eq!(identifier(false, "INBOX", 4821), "INBOX/4821");
+        assert_eq!(identifier(false, "Sent Items", 7), r#""Sent Items"/7"#);
+    }
+
+    /// The address curl is handed names the host the engine read,
+    /// whatever stands in the login or after the host.
+    #[test]
+    fn an_address_as_curl_is_handed_it() {
+        for (rest, base, folder) in [
+            ("mail.example.org", "imaps://mail.example.org", None),
+            ("mail.example.org/", "imaps://mail.example.org", None),
+            (
+                "mail.example.org:993/INBOX",
+                "imaps://mail.example.org:993",
+                Some("INBOX"),
+            ),
+            (
+                "ada:MadeUp7@mail.example.org/Lists/dev@lists",
+                "imaps://ada:MadeUp7@mail.example.org",
+                Some("Lists/dev@lists"),
+            ),
+            // a password that holds what would end it
+            (
+                "ada:Made/Up7@mail.example.org/INBOX",
+                "imaps://ada:Made%2FUp7@mail.example.org",
+                Some("INBOX"),
+            ),
+            (
+                "ada:Made@Up7@mail.example.org",
+                "imaps://ada:Made%40Up7@mail.example.org",
+                None,
+            ),
+            // what stands before the last `@` is the login, the
+            // host after it: no other host is read out of the login
+            (
+                "remote.example:000993/x@localhost/INBOX",
+                "imaps://remote.example:000993%2Fx@localhost",
+                Some("INBOX"),
+            ),
+        ] {
+            let (handed, named) = parted("imaps", rest).unwrap_or_else(|| panic!("{rest}"));
+            assert_eq!(handed, base, "{rest}");
+            assert_eq!(named.as_deref(), folder, "{rest}");
+        }
+        assert_eq!(parted("imap", ""), None);
+        assert_eq!(parted("imap", "/INBOX"), None);
+    }
+
+    /// The address is a line of the configuration, with the
+    /// credential's after it.
+    #[test]
+    fn the_address_is_a_line_of_curls_configuration() {
+        assert_eq!(
+            curl_config("imaps://ada:Made%2FUp7@mail.example.org/INBOX", None),
+            "url = \"imaps://ada:Made%2FUp7@mail.example.org/INBOX\"\n"
+        );
+        assert_eq!(
+            curl_config(
+                "imaps://mail.example.org/",
+                Some("user = \"ada:MadeUp7\"\n")
+            ),
+            "url = \"imaps://mail.example.org/\"\nuser = \"ada:MadeUp7\"\n"
+        );
     }
 
     #[test]

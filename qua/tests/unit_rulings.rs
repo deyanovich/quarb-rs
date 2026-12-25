@@ -199,7 +199,9 @@ fn a_quantity_takes_mod_and_idiv_in_its_written_unit() {
     assert_eq!(ok(&d, &["= 10_km mod 3 | convert(m)"]), "1000_m");
     assert_eq!(ok(&d, &["= 12_% mod 5"]), "0.12");
     assert_eq!(ok(&d, &["= 12_% idiv 5"]), "0");
-    assert_eq!(ok(&d, &["= 10_km mod 0"]), "null");
+    // (by zero as the numbers' own `mod` answers, nan, in the unit:
+    // lang's reading of the text, 2026-12-18; it was null)
+    assert_eq!(ok(&d, &["= 10_km mod 0"]), "nan_km");
     let e = refused(&d, &["= 10 mod 3_km"]);
     assert!(e.contains("a number by a quantity is not defined"), "{e}");
     // A quantity by a quantity of its dimension (ruling 2026-11-10;
@@ -212,7 +214,9 @@ fn a_quantity_takes_mod_and_idiv_in_its_written_unit() {
     assert_eq!(ok(&d, &["= 7.5_h mod 2_h"]), "1.5_h");
     assert_eq!(ok(&d, &["= -7_km mod 3_km"]), "-1_km");
     assert_eq!(ok(&d, &["= -7_km idiv 3_km"]), "-2");
-    assert_eq!(ok(&d, &["= 10_km idiv 0_km"]), "null");
+    // (by a zero quantity as the numbers' own `idiv` answers: nan,
+    // lang's reading of the text, 2026-12-18; it was null)
+    assert_eq!(ok(&d, &["= 10_km idiv 0_km"]), "nan");
     for q in ["= 10_km mod 3_s", "= 10_km idiv 3_s"] {
         let e = refused(&d, &[q]);
         assert!(

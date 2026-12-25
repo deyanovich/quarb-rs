@@ -20,7 +20,7 @@
 //! for it, and nowhere else: a run that orders no node pays nothing,
 //! and one that does lists each parent's children once.
 
-use super::adapter::{AstAdapter, NodeId};
+use super::adapter::{ArborAdapter, NodeId};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -30,6 +30,14 @@ use std::rc::Rc;
 /// keeps out of the listing), and the leading ordinal of a node that
 /// is in no tree: both stand after everything that has a place, and
 /// are told apart by the node itself where the place is one.
+///
+/// A node in no tree has a second ordinal, its place among the nodes
+/// the adapter presents outside the tree ("the non-tree nodes follow
+/// the tree in the order the adapter presents them", spec: Document
+/// Order), so what stands under one of them stays together. (Every
+/// such node had the one leading ordinal alone: the paragraphs of
+/// two notes sorted first paragraphs before second ones. The review
+/// of 2026-12-17, graph B13.)
 const UNLISTED: u32 = u32::MAX;
 
 /// The longest way up from a node that is followed: an adapter whose
@@ -38,19 +46,23 @@ const DEEPEST: usize = 4096;
 
 /// The places of an arbor's nodes for one run, read as they are asked
 /// for.
-pub(crate) struct Places<'a, A: AstAdapter + ?Sized> {
+pub(crate) struct Places<'a, A: ArborAdapter + ?Sized> {
     adapter: &'a A,
     /// A parent's children, each with its ordinal: listed once.
     ordinals: RefCell<HashMap<NodeId, Rc<HashMap<NodeId, u32>>>>,
+    /// The nodes outside the tree, each with its ordinal among them:
+    /// listed once, where a node in no tree is first placed.
+    outside: RefCell<Option<Rc<HashMap<NodeId, u32>>>>,
     /// The places answered so far, `None` for a node that has none.
     known: RefCell<HashMap<u64, Option<Rc<[u32]>>>>,
 }
 
-impl<'a, A: AstAdapter + ?Sized> Places<'a, A> {
+impl<'a, A: ArborAdapter + ?Sized> Places<'a, A> {
     pub(crate) fn of(adapter: &'a A) -> Self {
         Places {
             adapter,
             ordinals: RefCell::new(HashMap::new()),
+            outside: RefCell::new(None),
             known: RefCell::new(HashMap::new()),
         }
     }
@@ -86,8 +98,10 @@ impl<'a, A: AstAdapter + ?Sized> Places<'a, A> {
                     at = parent;
                 }
                 // in no tree (joined to the arbor by crosslinks
-                // alone): after the tree
+                // alone): after the tree, in the order the adapter
+                // presents such nodes
                 None => {
+                    up.push(self.outside_ordinal(at));
                     up.push(UNLISTED);
                     break;
                 }
@@ -95,6 +109,28 @@ impl<'a, A: AstAdapter + ?Sized> Places<'a, A> {
         }
         up.reverse();
         Some(up.into())
+    }
+
+    /// The ordinal of `node` among the nodes the adapter presents
+    /// outside the tree; [`UNLISTED`] for one it presents nowhere.
+    fn outside_ordinal(&self, node: NodeId) -> u32 {
+        let listed = self.outside.borrow().clone();
+        let listed = match listed {
+            Some(listed) => listed,
+            None => {
+                let listed: Rc<HashMap<NodeId, u32>> = Rc::new(
+                    self.adapter
+                        .non_tree_nodes()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, n)| (n, i.min(UNLISTED as usize - 1) as u32))
+                        .collect(),
+                );
+                *self.outside.borrow_mut() = Some(listed.clone());
+                listed
+            }
+        };
+        listed.get(&node).copied().unwrap_or(UNLISTED)
     }
 
     /// The ordinal of `child` among the children `parent` lists.
@@ -124,10 +160,12 @@ mod tests {
     use super::*;
 
     /// A small tree by parent links: 0 is the root, 1 and 2 its
-    /// children, 3 and 4 the children of 2, 9 in no tree.
+    /// children, 3 and 4 the children of 2; 9 and 8 in no tree,
+    /// presented in that order, with 10 and 12 under 9 and 11 and 13
+    /// under 8; 7 in no tree and presented nowhere.
     struct Tree;
 
-    impl AstAdapter for Tree {
+    impl ArborAdapter for Tree {
         fn root(&self) -> NodeId {
             NodeId(0)
         }
@@ -136,6 +174,8 @@ mod tests {
                 0 => vec![NodeId(1), NodeId(2)],
                 // listed against their ids' order
                 2 => vec![NodeId(4), NodeId(3)],
+                9 => vec![NodeId(10), NodeId(12)],
+                8 => vec![NodeId(11), NodeId(13)],
                 _ => Vec::new(),
             }
         }
@@ -146,11 +186,16 @@ mod tests {
             match node.0 {
                 1 | 2 => Some(NodeId(0)),
                 3 | 4 => Some(NodeId(2)),
+                10 | 12 => Some(NodeId(9)),
+                11 | 13 => Some(NodeId(8)),
                 _ => None,
             }
         }
+        fn non_tree_nodes(&self) -> Vec<NodeId> {
+            vec![NodeId(9), NodeId(8)]
+        }
         fn has_node(&self, node: NodeId) -> bool {
-            matches!(node.0, 0..=4 | 9)
+            matches!(node.0, 0..=4 | 7..=13)
         }
     }
 
@@ -164,13 +209,21 @@ mod tests {
         // the children as their parent lists them, whatever their ids
         assert_eq!(place(4), Some(vec![1, 0]));
         assert_eq!(place(3), Some(vec![1, 1]));
-        // in no tree: after the tree
-        assert_eq!(place(9), Some(vec![UNLISTED]));
+        // in no tree: after the tree, in the order presented
+        assert_eq!(place(9), Some(vec![UNLISTED, 0]));
+        assert_eq!(place(8), Some(vec![UNLISTED, 1]));
+        // and what stands under each stays under it
+        assert_eq!(place(12), Some(vec![UNLISTED, 0, 1]));
+        assert_eq!(place(11), Some(vec![UNLISTED, 1, 0]));
+        // presented nowhere: after those that are
+        assert_eq!(place(7), Some(vec![UNLISTED, UNLISTED]));
         // an id the adapter never minted has no place
         assert_eq!(place(77), None);
-        // document order: a node before what is under it
-        let mut ids = vec![3u64, 9, 4, 0, 2, 1];
+        // document order: a node before what is under it, the tree
+        // before what is outside it, and the first paragraphs of two
+        // notes not ahead of the second ones
+        let mut ids = vec![13u64, 3, 7, 11, 9, 12, 4, 0, 10, 8, 2, 1];
         ids.sort_by_key(|&id| place(id));
-        assert_eq!(ids, [0, 1, 2, 4, 3, 9]);
+        assert_eq!(ids, [0, 1, 2, 4, 3, 9, 10, 12, 8, 11, 13, 7]);
     }
 }

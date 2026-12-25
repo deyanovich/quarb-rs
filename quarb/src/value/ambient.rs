@@ -58,6 +58,24 @@ pub fn take_at_mount() -> Vec<Diagnostic> {
     AT_MOUNT.with(|m| std::mem::take(&mut *m.borrow_mut()))
 }
 
+/// Whether a source has told of a node under `code`, while it was
+/// mounted or in a run that is under way: a reader that could not
+/// read a node's value says so itself ([`warn_once_from_source`]),
+/// and the engine asks before it tells of the same read, or asks the
+/// node anything more. `site` writes the node's path, and is asked
+/// only where something was told under the code at all.
+pub(crate) fn source_told_at(code: &str, site: impl FnOnce() -> String) -> bool {
+    let told_by = |test: &dyn Fn(&Diagnostic) -> bool| {
+        AT_MOUNT.with(|m| m.borrow().iter().any(test))
+            || AMBIENTS.with(|s| s.borrow().iter().any(|a| a.diagnostics.iter().any(test)))
+    };
+    if !told_by(&|d| d.code == code) {
+        return false;
+    }
+    let site = site();
+    told_by(&|d| d.code == code && d.site == site)
+}
+
 /// Raise a warning from a source whenever it has one to tell, once
 /// for one source: `head` opens the message and names the source,
 /// `rest` says what happened, and a second warning of the code that
@@ -234,6 +252,109 @@ pub(crate) fn common_ancestor(a: u64, b: u64) -> Option<u64> {
     // `with_common_ancestor`, whose resolver is alive for exactly
     // that span.
     ptr.and_then(|p| unsafe { (*p)(a, b) })
+}
+
+/// What the run answers of one data point, for a set of origins past
+/// its bound that keeps what its data points' paths share (spec:
+/// Provenance of a Value, the entry that stands for many; the user's
+/// ruling of 2026-12-23 on L127): the point's parent, its name, and,
+/// where the second operand asks, its path under its source. `None`
+/// for a point of which nothing can be said, a node made from a
+/// value. The thread layer cannot reach an adapter: the run hands it
+/// this, beside the resolver of the node above two points.
+pub(crate) type PointRead = (Option<u64>, Option<String>, Option<String>);
+type Point = dyn Fn(u64, bool) -> Option<PointRead>;
+
+thread_local! {
+    static POINT: RefCell<Option<*const Point>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with `point` as the resolver of a data point, a scoped
+/// thread-local as [`with_common_ancestor`]'s is.
+pub(crate) fn with_point<R>(
+    point: &(dyn Fn(u64, bool) -> Option<PointRead> + '_),
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<*const Point>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            POINT.with(|s| *s.borrow_mut() = self.0);
+        }
+    }
+    // SAFETY: as in `with_common_ancestor`: the raw pointer outlives
+    // neither `point` nor this call, `Restore` puts the previous
+    // value back when `f` returns or unwinds, and `point` only
+    // dereferences the pointer while it is installed.
+    let erased: *const Point = unsafe {
+        std::mem::transmute::<*const (dyn Fn(u64, bool) -> Option<PointRead> + '_), *const Point>(
+            point,
+        )
+    };
+    let previous = POINT.with(|s| s.replace(Some(erased)));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// What the run in progress answers of the data point `id`
+/// ([`with_point`]): `None` where no run installed a resolver.
+pub(crate) fn point(id: u64, full: bool) -> Option<PointRead> {
+    let ptr = POINT.with(|s| *s.borrow());
+    // SAFETY: a pointer is present only inside `with_point`, whose
+    // resolver is alive for exactly that span.
+    ptr.and_then(|p| unsafe { (*p)(id, full) })
+}
+
+/// The origins of the value that a node was made from, where the
+/// node is one its adapter made ([`crate::ArborAdapter::elevated`], a
+/// node that a model elevates or its container), led on to the data
+/// in the sources: what a set of origins past its bound counts in
+/// the node's place as the node comes in, so that its count is of
+/// data points and of no node of a model's layer (spec: Provenance
+/// of a Value; the user's words of 2026-12-23, "Agreed on elevated
+/// nodes: resolve to actual sources"). `None` for a node that was
+/// read. The thread layer cannot reach an adapter: the run hands it
+/// this, beside the resolver of a data point's path.
+type Made = dyn Fn(u64) -> Option<crate::thread::prov::Origins>;
+
+thread_local! {
+    static MADE: RefCell<Option<*const Made>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with `made` as the resolver of a node its adapter made, a
+/// scoped thread-local as [`with_point`]'s is.
+pub(crate) fn with_made<R>(
+    made: &(dyn Fn(u64) -> Option<crate::thread::prov::Origins> + '_),
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<*const Made>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MADE.with(|s| *s.borrow_mut() = self.0);
+        }
+    }
+    // SAFETY: as in `with_common_ancestor`: the raw pointer outlives
+    // neither `made` nor this call, `Restore` puts the previous
+    // value back when `f` returns or unwinds, and `made_from` only
+    // dereferences the pointer while it is installed.
+    let erased: *const Made = unsafe {
+        std::mem::transmute::<
+            *const (dyn Fn(u64) -> Option<crate::thread::prov::Origins> + '_),
+            *const Made,
+        >(made)
+    };
+    let previous = MADE.with(|s| s.replace(Some(erased)));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// What the run in progress answers of the node `id`
+/// ([`with_made`]): `None` for a node that was read, and where no
+/// run installed a resolver.
+pub(crate) fn made_from(id: u64) -> Option<crate::thread::prov::Origins> {
+    let ptr = MADE.with(|s| *s.borrow());
+    // SAFETY: a pointer is present only inside `with_made`, whose
+    // resolver is alive for exactly that span.
+    ptr.and_then(|p| unsafe { (*p)(id) })
 }
 
 /// The text of the query of the run in progress before its `n`th
@@ -423,8 +544,9 @@ pub(crate) struct Ambient {
     /// The arrow steps evaluated where the thread stands on no node,
     /// per step: one warning each when the run ends.
     pub(crate) off_node: Vec<StepOffNode>,
-    /// The reads of the thread's node after an expression head, per
-    /// read as written: one warning each when the run ends.
+    /// The reads of the thread's node after an expression head and
+    /// after a reduction, per read as written and per what it stands
+    /// after: one warning each when the run ends.
     pub(crate) read_off: Vec<ReadOffNode>,
     /// The values that name no node and were read for a property,
     /// per read as written: one warning each when the run ends.
@@ -481,6 +603,10 @@ pub(crate) struct Ambient {
     /// from another node (a union of two tables, a repetition's last
     /// round). By the step and the way.
     pub(crate) label_other_way: Vec<((usize, u8), Diagnostic)>,
+    /// The pattern literals whose quoted text holds a star, each
+    /// with whether it held for a value the run compared with it:
+    /// told at the run's end where it held for none (STAR_QUOTED).
+    pub(crate) star_quoted: Vec<StarQuoted>,
     /// The references each bare wildcard step passed over as
     /// consumed by an edge declaration: told at the run's end where
     /// the step walked no edge in the whole run
@@ -589,12 +715,23 @@ impl FieldRead {
 
     fn warning(&self) -> Diagnostic {
         let name = &self.name;
+        // (a field under the empty name, an element's own text or a
+        // node's default projection in its record, is written as the
+        // projection lists it, `''`: it stood in the list as nothing)
+        let there: Vec<String> = self
+            .there
+            .iter()
+            .map(|field| match field.is_empty() {
+                true => "''".to_string(),
+                false => field.clone(),
+            })
+            .collect();
         Diagnostic::warning(
             crate::diagnostic::UNKNOWN_FIELD,
             format!(":{name}"),
             format!(
                 "no record read here has the field '{name}'; the fields there: {}",
-                crate::graph::steps::surface_names(&self.there, name)
+                crate::graph::steps::surface_names(&there, name)
             ),
         )
     }
@@ -631,6 +768,10 @@ pub(crate) struct PropertyRead {
     there: Vec<String>,
     /// How many nodes gave their properties to `there`.
     sampled: u8,
+    /// What the source says of the name where its kind had such a
+    /// property once ([`crate::adapter::PROPERTIES_MOVED`]): the
+    /// warning's close.
+    moved: Option<String>,
 }
 
 impl PropertyRead {
@@ -650,9 +791,13 @@ impl PropertyRead {
     /// read off.
     fn warning(&self) -> Diagnostic {
         let name = &self.name;
-        let mut told = match self.missed {
-            1 => format!("the one node read has no property '{name}'"),
-            n => format!("none of the {n} nodes read has the property '{name}'"),
+        // (the property with the empty name is the default
+        // projection, the bare `::`)
+        let mut told = match (self.missed, name.is_empty()) {
+            (1, false) => format!("the one node read has no property '{name}'"),
+            (n, false) => format!("none of the {n} nodes read has the property '{name}'"),
+            (1, true) => "the one node read has no default projection ('::')".to_string(),
+            (n, true) => format!("none of the {n} nodes read has a default projection ('::')"),
         };
         if !self.there.is_empty() {
             let there = crate::graph::steps::surface_names(&self.there, name);
@@ -661,6 +806,10 @@ impl PropertyRead {
                 _ => "; their properties: ",
             });
             told.push_str(&there);
+        }
+        if let Some(moved) = &self.moved {
+            told.push_str("; ");
+            told.push_str(moved);
         }
         Diagnostic::warning(
             crate::diagnostic::UNKNOWN_PROPERTY,
@@ -1541,51 +1690,97 @@ pub(crate) fn step_off_node(step: String, negated: Option<String>) {
     });
 }
 
+/// What a thread whose node was read stands after, where it stands
+/// on no node (NOT_A_NODE): the line of the read says which.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OffNode {
+    /// An expression head, before the query has navigated (spec:
+    /// Expression Head): the head reads no data.
+    Head,
+    /// A reduction (spec: Aggregation pipe): its result is a value
+    /// and has no place.
+    Reduction,
+}
+
 /// The reads of the thread's node, one read as written, where the
-/// thread is the expression head's and has not navigated
-/// (NOT_A_NODE; spec: Expression Head; the user's ruling of
+/// thread stands on no node: the expression head's, which has not
+/// navigated (NOT_A_NODE; spec: Expression Head; the user's ruling of
 /// 2026-12-08, IM13: "= means no data is looked at, therefore there
-/// is no root to speak of"). Each answers null. Until 0.78 the
-/// thread was held at the root, and `= 1 | :path` answered `/`.
+/// is no root to speak of"), and the one a reduction leaves (spec:
+/// Aggregation pipe; the user's ruling of 2026-12-23, IM16: "agreed,
+/// warn", the item's words "NOT_A_NODE after a reduction too, in the
+/// words it has after a head"). Each answers null. Until 0.78 the
+/// head's thread was held at the root, and `= 1 | :path` answered
+/// `/`. Until 0.80 a read after a reduction answered null with no
+/// word, and a reader of `t = null` after `@| count | %(t = ::title)`
+/// could not tell a node with no title from a read that had no node
+/// to read.
 pub(crate) struct ReadOffNode {
     /// The read as written: `::title`, `:path`, `:::kind`.
     read: String,
+    /// What the thread stands after.
+    after: OffNode,
     count: usize,
 }
 
 impl ReadOffNode {
     fn warning(&self) -> Diagnostic {
-        let ReadOffNode { read, count } = self;
+        let ReadOffNode { read, after, count } = self;
+        let stood = match after {
+            OffNode::Head => "an expression head",
+            OffNode::Reduction => "a reduction",
+        };
         // (the read is named in the text: a run tells a line once
         // by its code and text, and two reads are two lines)
         let met = match count {
             1 => format!(
-                "'{read}' was read once after an expression head, where the thread stands \
-                 on no node, and answered null"
+                "'{read}' was read once after {stood}, where the thread stands on no node, \
+                 and answered null"
             ),
             _ => format!(
-                "'{read}' was read {count} times after an expression head, where the \
-                 thread stands on no node, and answered null"
+                "'{read}' was read {count} times after {stood}, where the thread stands on \
+                 no node, and answered null"
+            ),
+        };
+        let way = match after {
+            OffNode::Head => format!(
+                "the head reads no data, and a query that reads the root opens at it ('^ | \
+                 {read}')"
+            ),
+            // (the root's read stands in parentheses: after a value
+            // a path is no command, `| ^::title`, and a
+            // parenthesized one is a value wherever it stands)
+            OffNode::Reduction => format!(
+                "a reduction's result is a value and has no place, and a query that reads \
+                 a node after it names the node ('(^{read})' reads the root)"
             ),
         };
         Diagnostic::warning(
             crate::diagnostic::NOT_A_NODE,
             read.clone(),
-            format!(
-                "{met}; the head reads no data, and a query that reads the root opens at \
-                 it ('^ | {read}')"
-            ),
+            format!("{met}; {way}"),
         )
     }
 }
 
-/// A read of the thread's node, as written, where the thread is the
-/// expression head's and has not navigated (NOT_A_NODE): tallied for
-/// the run's one line under the read.
-pub(crate) fn read_off_node(read: String) {
-    with_ambient(|a| match a.read_off.iter_mut().find(|r| r.read == read) {
-        Some(r) => r.count += 1,
-        None => a.read_off.push(ReadOffNode { read, count: 1 }),
+/// A read of the thread's node, as written, where the thread stands
+/// on no node, after an expression head or after a reduction
+/// (NOT_A_NODE): tallied for the run's one line under the read and
+/// what it stands after.
+pub(crate) fn read_off_node(read: String, after: OffNode) {
+    with_ambient(|a| {
+        match a
+            .read_off
+            .iter_mut()
+            .find(|r| r.read == read && r.after == after)
+        {
+            Some(r) => r.count += 1,
+            None => a.read_off.push(ReadOffNode {
+                read,
+                after,
+                count: 1,
+            }),
+        }
     });
 }
 
@@ -1615,9 +1810,13 @@ impl NotANodeValue {
         Diagnostic::warning(
             crate::diagnostic::NOT_A_NODE,
             read.clone(),
+            // (lang's words of 2026-12-18: "files" is no word of a
+            // message since the ruling of 2026-11-10, and `| $$_`
+            // after a bare pipe pushes nothing, it makes the node
+            // the topic. The review of 2026-12-17, evaluation T1.)
             format!(
-                "{met}; a property is read on a node, and a push that is to hold one files \
-                 the node ('| $$_')"
+                "{met}; a property is read on a node, and a push holds a node where the \
+                 node itself is pushed ('| .m($$_)', or a push body that ends '| $$_')"
             ),
         )
     }
@@ -1802,6 +2001,110 @@ impl WildPassed {
             ),
         )
     }
+}
+
+/// A pattern literal whose quoted text holds a star (`== "Hom*"`),
+/// as the run met it: the star is a star of the text there, and the
+/// spelling is taken from a shell or from SQL more often than it is
+/// meant. Where the pattern held for no value compared with it, the
+/// run's end says so and names the spelling with the star outside
+/// the quotes (the user's ruling of 2026-12-22, L102: "warning if
+/// nothing is matched"). Where it held for a value the star is
+/// data, and nothing is said.
+pub(crate) struct StarQuoted {
+    /// The pattern's parts, `None` a star of the pattern.
+    parts: Vec<Option<String>>,
+    /// The pattern as the query writes it.
+    written: String,
+    /// Whether it held for a value.
+    matched: bool,
+}
+
+impl StarQuoted {
+    /// The pattern with every star outside the quotes, where that
+    /// spells a pattern (a literal that is stars alone spells none).
+    fn respelt(&self) -> Option<String> {
+        let mut out: Vec<Option<&str>> = Vec::new();
+        for part in &self.parts {
+            match part {
+                None => out.push(None),
+                Some(text) => {
+                    for (i, piece) in text.split('*').enumerate() {
+                        if i > 0 {
+                            out.push(None);
+                        }
+                        if !piece.is_empty() {
+                            out.push(Some(piece));
+                        }
+                    }
+                }
+            }
+        }
+        // stars never touch in a pattern
+        out.dedup_by(|a, b| a.is_none() && b.is_none());
+        out.iter().any(Option::is_some).then(|| {
+            out.iter()
+                .map(|p| match p {
+                    None => "*".to_string(),
+                    Some(t) => crate::value::quarb_string(t),
+                })
+                .collect()
+        })
+    }
+
+    fn warning(&self) -> Diagnostic {
+        let outside = match self.respelt() {
+            Some(pattern) => {
+                format!("; the star that matches any text stands outside them, '{pattern}'")
+            }
+            None => String::new(),
+        };
+        Diagnostic::warning(
+            crate::diagnostic::STAR_QUOTED,
+            &self.written,
+            format!(
+                "the pattern '{}' held for no value it was compared with: a star inside the \
+                 quotes is a star of the text{outside}",
+                self.written
+            ),
+        )
+    }
+}
+
+/// A pattern literal with a star inside its quotes was compared with
+/// a value, and whether it held ([`StarQuoted`]).
+pub(crate) fn star_quoted(segs: &[crate::syntax::ast::PatSeg], matched: bool) {
+    use crate::syntax::ast::PatSeg;
+    with_ambient(|a| {
+        let same = |s: &StarQuoted| {
+            s.parts.len() == segs.len()
+                && s.parts.iter().zip(segs).all(|(p, seg)| match (p, seg) {
+                    (None, PatSeg::Star) => true,
+                    (Some(t), PatSeg::Lit(l)) => t == l,
+                    _ => false,
+                })
+        };
+        match a.star_quoted.iter_mut().find(|s| same(s)) {
+            Some(s) => s.matched |= matched,
+            None => a.star_quoted.push(StarQuoted {
+                parts: segs
+                    .iter()
+                    .map(|seg| match seg {
+                        PatSeg::Star => None,
+                        PatSeg::Lit(l) => Some(l.clone()),
+                    })
+                    .collect(),
+                written: segs
+                    .iter()
+                    .map(|seg| match seg {
+                        PatSeg::Star => "*".to_string(),
+                        PatSeg::Lit(l) => crate::value::quarb_string(l),
+                    })
+                    .collect(),
+                matched,
+            }),
+        }
+    });
 }
 
 /// A bare wildcard step walked an edge: the step by its place. One
@@ -2056,25 +2359,32 @@ impl NotAList {
             // cure is the list view where it is pushed, `@| @`, and
             // neither of the two below (lang's finding of
             // 2026-11-28).
+            // (One value is read as a list of one, and is "it": the
+            // sentence said "read each" of one value too. The review
+            // of 2026-12-17, values B12, its wording.)
+            // (And the count is said as times, lang's wording of
+            // 2026-12-21: the tally is kept by the command as it is
+            // written, so `= 5 | %(a = sum; b = sum)` was handed one
+            // value twice, where "2 lone values" said two values.)
             (None, Some(name)) => {
-                let met = match count {
-                    1 => format!("one lone value ({first})"),
-                    _ => format!("{count} lone values (the first: {first})"),
+                let handed = match count {
+                    1 => format!("a lone value ({first}) and read it"),
+                    _ => format!("a lone value {count} times (the first: {first}) and read each"),
                 };
                 format!(
-                    "'{command}' takes a list: read from '$.{name}' it met {met} and read each \
+                    "'{command}' takes a list: read from '$.{name}' it was handed {handed} \
                      as a list of one; a push of one result holds the value itself, and the \
                      list view where it is pushed makes it a list whatever the count, \
                      '.{name}(… @| @)'"
                 )
             }
             (None, None) => {
-                let met = match count {
-                    1 => format!("one lone value ({first})"),
-                    _ => format!("{count} lone values (the first: {first})"),
+                let handed = match count {
+                    1 => format!("a lone value ({first}) and read it"),
+                    _ => format!("a lone value {count} times (the first: {first}) and read each"),
                 };
                 format!(
-                    "'{command}' takes a list: after the plain pipe it met {met} and read each \
+                    "'{command}' takes a list: after the plain pipe it was handed {handed} \
                      as a list of one; the threads together are read after the aggregation \
                      pipe, '@| {command}', and a list is handed to it as the topic, '::tags | \
                      {command}'"
@@ -2399,6 +2709,21 @@ impl Drop for AmbientGuard {
                     done.diagnostics.push(line);
                 }
             }
+            // and one per pattern literal with a star inside its
+            // quotes that held for no value compared with it
+            let mut starred: Vec<Diagnostic> = Vec::new();
+            for s in done.star_quoted.iter().filter(|s| !s.matched) {
+                // (one message a pattern, however often it is written)
+                let held_elsewhere = done
+                    .star_quoted
+                    .iter()
+                    .any(|o| o.matched && o.written == s.written);
+                let line = s.warning();
+                if !held_elsewhere && !starred.iter().any(|d| d.message == line.message) {
+                    starred.push(line);
+                }
+            }
+            done.diagnostics.extend(starred);
             // a bare wildcard step that passed references over and
             // walked no edge in the whole run
             let passed: Vec<Diagnostic> = done
@@ -2713,6 +3038,16 @@ pub(crate) fn property_missed(name: &str, node: u64) -> bool {
         }
         wanted
     })
+}
+/// What the source of a node that lacks `name` says of the name,
+/// where its kind had the property in an earlier release: the
+/// warning's close, the first such sentence kept.
+pub(crate) fn property_moved(name: &str, sentence: String) {
+    with_ambient(|a| {
+        if let Some(p) = a.properties.iter_mut().find(|p| p.name == name) {
+            p.moved.get_or_insert(sentence);
+        }
+    });
 }
 /// The properties of a node that lacks `name`, for the warning.
 pub(crate) fn property_sample(name: &str, there: Vec<String>) {
@@ -3522,37 +3857,54 @@ pub fn take_refusal_diagnostic() -> Option<Diagnostic> {
     FINISHED.with(|f| f.borrow_mut().refusal.take())
 }
 
-/// A fetch's outcome inside an evaluation: its value, or — when
-/// the read failed — a refusal recorded under `what` and the
-/// type's default, so a failed read never answers as an empty
-/// one. For a read whose caller caches its answer, match the
-/// result instead and return before caching.
+/// A read made inside an evaluation: its value, or, where the read
+/// failed, a refusal recorded under `what` and the type's default,
+/// so a failed read never answers as an empty one. The default is
+/// no answer of the source's: a caller that keeps what it is handed
+/// (a cache, a node it makes) asks [`fetched_opt`] and returns
+/// before it keeps.
+///
+/// In an evaluation that already stands refused the read is not
+/// made: the answer is void whatever it would read, and a caller
+/// that keeps no failed read would make it again for every node
+/// that asks. (`read` was a result already in hand. A listing that
+/// kept failing was fetched whole again for every reference that
+/// looked for a node in it: 10,000 references into a kind of k
+/// pages were 10,000 × k requests, in a run whose answer was void.
+/// The cloud review of 2026-12-18.)
 pub fn fetched<T: Default, E: std::fmt::Display>(
-    result: Result<T, E>,
+    read: impl FnOnce() -> Result<T, E>,
     what: impl FnOnce() -> String,
 ) -> T {
-    match result {
-        Ok(v) => v,
-        Err(e) => {
-            record_refusal(format!("{}: {e}", what()));
-            T::default()
-        }
-    }
+    fetched_opt(read, what).unwrap_or_default()
 }
 
 /// [`fetched`] for a read answered as an `Option`: `None` after
-/// the refusal is recorded.
+/// the refusal is recorded, and `None` with no read made in an
+/// evaluation that stands refused. A caller that keeps what it is
+/// handed returns on `None` before it keeps.
 pub fn fetched_opt<T, E: std::fmt::Display>(
-    result: Result<T, E>,
+    read: impl FnOnce() -> Result<T, E>,
     what: impl FnOnce() -> String,
 ) -> Option<T> {
-    match result {
+    if refused_under_way() {
+        return None;
+    }
+    match read() {
         Ok(v) => Some(v),
         Err(e) => {
             record_refusal(format!("{}: {e}", what()));
             None
         }
     }
+}
+
+/// Whether the evaluation under way stands refused. Outside an
+/// evaluation none is under way: a refusal that waits in the
+/// finished slot is the last run's, and a read a host asks for
+/// between two runs is made.
+fn refused_under_way() -> bool {
+    AMBIENTS.with(|s| s.borrow().last().is_some_and(|a| a.refusal.is_some()))
 }
 
 /// Whether a refusal stands recorded in this evaluation: a walk
@@ -3573,6 +3925,40 @@ pub fn take_refusal() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A read is made until the evaluation stands refused, and none
+    /// after: not the one that failed, and no other. Outside an
+    /// evaluation a read is made whatever the last run left.
+    #[test]
+    fn no_read_is_made_in_an_evaluation_that_stands_refused() {
+        let reads = std::cell::Cell::new(0);
+        let failing = || -> std::result::Result<Vec<u8>, String> {
+            reads.set(reads.get() + 1);
+            Err("timed out".to_string())
+        };
+        let healthy = || -> std::result::Result<Vec<u8>, String> {
+            reads.set(reads.get() + 1);
+            Ok(vec![1])
+        };
+        let what = || "listing the kinds".to_string();
+        {
+            let _run = enter(Ambient::default());
+            assert_eq!(fetched_opt(healthy, what), Some(vec![1]));
+            assert_eq!(fetched_opt(failing, what), None);
+            assert_eq!(reads.get(), 2);
+            assert_eq!(fetched_opt(failing, what), None);
+            assert_eq!(fetched_opt(healthy, what), None);
+            assert_eq!(fetched(healthy, what), Vec::<u8>::new());
+            assert_eq!(reads.get(), 2);
+        }
+        // (the refusal waits, untaken)
+        assert_eq!(fetched_opt(healthy, what), Some(vec![1]));
+        assert_eq!(reads.get(), 3);
+        assert_eq!(
+            take_refusal().as_deref(),
+            Some("listing the kinds: timed out")
+        );
+    }
 
     #[test]
     fn a_wildcard_s_skipped_references_are_counted_in_the_sentence() {

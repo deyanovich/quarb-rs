@@ -5,10 +5,14 @@
 //! the reading filed on it. The level listed nothing of its own, and
 //! the adapters' default answered: a node's children by their names,
 //! `%(paragraph = null; section = null)` for a section whose
-//! `::lemma` is its heading. Not listed: the node's text, what is
-//! read from where the node stands (`cite`, `href`, `anchor`,
-//! `link`, the document's `head`), and what a token inherits from
-//! the blocks around it.
+//! `::lemma` is its heading. Not listed: what is read from where
+//! the node stands (`cite`, `href`, `anchor`, `link`, the document's
+//! `head`), and what a token inherits from the blocks around it.
+//!
+//! The node's text was not listed until 0.80. It is the default
+//! projection, which is the property with the empty name (the
+//! user's ruling of 2026-12-22 on the digests, AT3), and stands
+//! first in the record under that name.
 
 use std::path::{Path, PathBuf};
 
@@ -52,22 +56,28 @@ fn a_text_nodes_record_lists_what_it_answers() {
     // declares
     assert_eq!(
         text("^ | %"),
-        r#"%(lemma = "The Raven"; lang = "en"; author = "Edgar Allan Poe")"#
+        r#"%("" = "Midnight Once upon a midnight dreary. While I pondered, weak and weary. Chamber See the door."; lemma = "The Raven"; lang = "en"; author = "Edgar Allan Poe")"#
     );
     // a section: its heading and its anchor
     assert_eq!(
         text("//section | %"),
-        r#"%(lemma = "Midnight"; onym = "sec:midnight") %(lemma = "Chamber"; onym = "chamber")"#
+        r#"%("" = "Midnight Once upon a midnight dreary. While I pondered, weak and weary. Chamber See the door."; lemma = "Midnight"; onym = "sec:midnight") %("" = "Chamber See the door."; lemma = "Chamber"; onym = "chamber")"#
     );
-    // a paragraph holds none of its own; a reference its target
-    assert_eq!(text("//paragraph[1] | %"), "%()");
-    assert_eq!(text("//ref[1] | %"), r##"%(target = "#sec:midnight")"##);
+    // a paragraph holds its text alone; a reference its target too
+    assert_eq!(
+        text("//paragraph[1] | %"),
+        r#"%("" = "Once upon a midnight dreary. While I pondered, weak and weary.")"#
+    );
+    assert_eq!(
+        text("//ref[1] | %"),
+        r##"%("" = "the door"; target = "#sec:midnight")"##
+    );
     // the node as a record's item, and the names alone
     assert_eq!(
         text("//section[1] | .me | %($$.me)"),
-        r#"%(lemma = "Midnight"; onym = "sec:midnight")"#
+        r#"%("" = "Midnight Once upon a midnight dreary. While I pondered, weak and weary. Chamber See the door."; lemma = "Midnight"; onym = "sec:midnight")"#
     );
-    assert_eq!(text("//section[1] | :props"), "@(::lemma; ::onym)");
+    assert_eq!(text("//section[1] | :props"), "@(::''; ::lemma; ::onym)");
     // an alias is a spelling of the field, read by name as ever
     assert_eq!(
         text("//section[1] | %(::lemma; ::title)"),
@@ -91,11 +101,11 @@ fn an_entry_lists_its_campi_under_their_keys() {
     let entry = |q: &str| ok(&d, q, "text:refs.md?references=cmos");
     assert_eq!(
         entry("//bib[2] | %"),
-        r#"%(onym = "2"; auctor = "Homer"; titulus = "The Iliad"; locus = "London"; officina = "Longmans"; annus = "1898")"#
+        r#"%("" = "Homer. The Iliad. Translated by Samuel Butler. London: Longmans, 1898."; onym = "2"; auctor = "Homer"; titulus = "The Iliad"; locus = "London"; officina = "Longmans"; annus = "1898")"#
     );
     assert_eq!(
         entry("//bib[2] | :props"),
-        "@(::onym; ::auctor; ::titulus; ::locus; ::officina; ::annus)"
+        "@(::''; ::onym; ::auctor; ::titulus; ::locus; ::officina; ::annus)"
     );
     // the alias answers by name, as it did
     assert_eq!(
@@ -108,9 +118,12 @@ fn an_entry_lists_its_campi_under_their_keys() {
 fn the_corpus_readings_nodes_list_their_own() {
     let d = fixture("corpus");
     let corpus = |q: &str| ok(&d, q, "corpus:raven.md");
-    assert_eq!(corpus("//sentence[2] | %"), "%(taxis = 2)");
+    assert_eq!(
+        corpus("//sentence[2] | %"),
+        r#"%("" = "Once upon a midnight dreary."; taxis = 2)"#
+    );
     assert_eq!(
         corpus("//token[1] | %"),
-        r#"%(lower = "midnight"; modern = "Midnight"; class = "word")"#
+        r#"%("" = "Midnight"; lower = "midnight"; modern = "Midnight"; class = "word")"#
     );
 }

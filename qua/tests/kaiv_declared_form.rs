@@ -109,16 +109,19 @@ fn a_file_that_declares_no_form_is_refused() {
     assert!(!ok && out.is_empty(), "{out}");
     assert_eq!(
         err,
-        "Error: the first line, '!int'/cfg::port=8080', declares no form of kaiv. A .daiv file \
-         opens with '.!daiv', a document as it is written with '.!kaiv' and a relational \
-         document with '.!raiv'"
+        "error SOURCE_NOT_OPENED (mount): mount 'bare.daiv': the first line, \
+         '!int'/cfg::port=8080', declares no form of kaiv. A .daiv file opens with '.!daiv', a \
+         document as it is written with '.!kaiv' and a relational document with '.!raiv'. \
+         Check the source: qua man SOURCE_NOT_OPENED"
     );
     let (out, err, ok) = qua(&d, &["::port", "bare.kaiv"], "");
     assert!(!ok && out.is_empty(), "{out}");
     assert_eq!(
         err,
-        "Error: the first line, 'port=8080', declares no form of kaiv. A .kaiv file opens with \
-         '.!kaiv', a canonical document with '.!daiv' and a relational document with '.!raiv'"
+        "error SOURCE_NOT_OPENED (mount): mount 'bare.kaiv': the first line, 'port=8080', \
+         declares no form of kaiv. A .kaiv file opens with '.!kaiv', a canonical document with \
+         '.!daiv' and a relational document with '.!raiv'. Check the source: qua man \
+         SOURCE_NOT_OPENED"
     );
     let _ = std::fs::remove_dir_all(&d);
 }

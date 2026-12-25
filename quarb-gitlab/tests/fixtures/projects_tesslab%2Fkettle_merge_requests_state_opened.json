@@ -39,6 +39,11 @@
   ],
   "description": "Vents at 3 bar.",
   "web_url": "https://gitlab.com/tesslab/kettle/-/merge_requests/5",
+  "references": {
+   "short": "!5",
+   "relative": "!5",
+   "full": "tesslab/kettle!5"
+  },
   "created_at": "2026-06-28T00:00:00Z",
   "updated_at": "2026-07-01T00:00:00Z",
   "closed_at": null

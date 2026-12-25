@@ -32,7 +32,7 @@
 use mongodb::bson::{Bson, Document, doc};
 use mongodb::options::ClientOptions;
 use mongodb::sync::{Client, Database};
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -178,7 +178,9 @@ impl MongodbAdapter {
         if !target.starts_with("mongodb://") && !target.starts_with("mongodb+srv://") {
             return Err(MongodbError::Target(quarb::target::Quoted::of(target)));
         }
-        let mut opts = ClientOptions::parse(target).run()?;
+        // (the driver parses the address itself: it is handed the
+        // login as it reads one, percent-encoded)
+        let mut opts = ClientOptions::parse(quarb::target::for_client(target).as_ref()).run()?;
         let Some(dbname) = opts.default_database.clone() else {
             return Err(MongodbError::Target(quarb::target::Quoted::of(&format!(
                 "{}: no database in path",
@@ -248,45 +250,63 @@ impl MongodbAdapter {
     }
 
     /// List a collection's documents (one cursor, `_id`-sorted),
-    /// caching fields.
-    fn list_docs(&self, parent: NodeId, coll: &str) -> Vec<NodeId> {
-        let cursor = match self
-            .db
-            .collection::<Document>(coll)
-            .find(doc! {})
-            .sort(doc! { "_id": 1 })
-            .run()
-        {
-            Ok(c) => c,
-            // An unreadable collection is refused, not emptied,
-            // and left uncached.
-            Err(e) => {
-                quarb::record_refusal(format!("mongodb: listing a collection: {e}"));
-                return Vec::new();
-            }
-        };
+    /// caching fields. `None` where the cursor fails, at its opening
+    /// or at a later document: the listing is refused in words
+    /// ([`quarb::fetched_opt`]: "a failed read never answers as an
+    /// empty one"), and the caller returns before it caches. (A
+    /// failure at a later document ended the process on a `panic!`,
+    /// for want of "an error channel" that the opening used fifteen
+    /// lines up; and the opening's refusal was "left uncached" in its
+    /// comment alone, the empty listing cached by the caller. The
+    /// review of 2026-12-17.)
+    fn list_docs(&self, parent: NodeId, coll: &str) -> Option<Vec<NodeId>> {
+        let cursor = quarb::fetched_opt(
+            || {
+                self.db
+                    .collection::<Document>(coll)
+                    .find(doc! {})
+                    .sort(doc! { "_id": 1 })
+                    .run()
+            },
+            || format!("mongodb: listing the collection {coll}"),
+        )?;
         let mut ids = Vec::new();
         for d in cursor {
-            let d = match d {
-                Ok(d) => d,
-                // A failure mid-cursor truncates the listing.
-                // `children` has no error channel, and swallowing
-                // it would cache a silently-short collection (a
-                // wrong count) for the adapter's lifetime. Fail
-                // loud rather than return a partial answer.
-                Err(e) => panic!("mongodb: listing {coll} truncated mid-cursor: {e}"),
-            };
+            let d = quarb::fetched_opt(
+                || d,
+                || {
+                    format!(
+                        "mongodb: listing the collection {coll}, after {} documents read",
+                        ids.len()
+                    )
+                },
+            )?;
             let raw_id = d.get("_id").unwrap_or(&Bson::Null);
             let doc_id = id_str(raw_id);
             let path = doc_key(coll, raw_id);
-            let fields: Vec<(String, Field)> =
-                d.iter().map(|(k, v)| (k.clone(), decode(v))).collect();
-            self.docs.borrow_mut().insert(path.clone(), fields);
-            let id = self.push_node(Kind::Doc { path: path.clone() }, Some(doc_id), Some(parent));
-            self.doc_nodes.borrow_mut().insert(path, id);
+            // A document a reference reached first, or one read by a
+            // listing that then failed, keeps its node and what was
+            // read of it then. (The listing made a node for each
+            // document it read: such a document was two nodes.)
+            let known = self.doc_nodes.borrow().get(&path).copied();
+            let id = match known {
+                Some(id) => id,
+                None => {
+                    let fields: Vec<(String, Field)> =
+                        d.iter().map(|(k, v)| (k.clone(), decode(v))).collect();
+                    self.docs.borrow_mut().insert(path.clone(), fields);
+                    let id = self.push_node(
+                        Kind::Doc { path: path.clone() },
+                        Some(doc_id),
+                        Some(parent),
+                    );
+                    self.doc_nodes.borrow_mut().insert(path, id);
+                    id
+                }
+            };
             ids.push(id);
         }
-        ids
+        Some(ids)
     }
 
     /// The node for a DBRef target, fetching the document if its
@@ -305,12 +325,17 @@ impl MongodbAdapter {
         // any query from the root materializes the collection
         // level), so its locator reads `/albums/the-planets`
         // whether it arrived by listing or by reference.
-        let d = self
-            .db
-            .collection::<Document>(coll)
-            .find_one(doc! { "_id": id.clone() })
-            .run()
-            .ok()??;
+        // (a read that fails is told, as a listing's is: it was a
+        // reference that resolved to nothing)
+        let d = quarb::fetched_opt(
+            || {
+                self.db
+                    .collection::<Document>(coll)
+                    .find_one(doc! { "_id": id.clone() })
+                    .run()
+            },
+            || "mongodb: reading a document a reference names".to_string(),
+        )??;
         let fields: Vec<(String, Field)> = d.iter().map(|(k, v)| (k.clone(), decode(v))).collect();
         self.docs.borrow_mut().insert(path.clone(), fields);
         let parent = self.coll_nodes.borrow().get(coll).copied();
@@ -356,7 +381,7 @@ impl MongodbAdapter {
     }
 }
 
-impl AstAdapter for MongodbAdapter {
+impl ArborAdapter for MongodbAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -397,7 +422,11 @@ impl AstAdapter for MongodbAdapter {
                     id
                 })
                 .collect(),
-            Plan::Coll(name) => self.list_docs(node, &name),
+            // (refused and left uncached)
+            Plan::Coll(name) => match self.list_docs(node, &name) {
+                Some(ids) => ids,
+                None => return Vec::new(),
+            },
             Plan::Doc(path) => {
                 let fields = self.docs.borrow().get(&path).cloned().unwrap_or_default();
                 fields
@@ -425,6 +454,21 @@ impl AstAdapter for MongodbAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The collections are a set under their names, a collection's
+    /// documents a set under their `_id`s, which are the data's own
+    /// keys, and a document's fields a set under their names (spec:
+    /// Digests, "The chain and the nesting"): the same data in the
+    /// store and in a JSON file nests alike. A map among the fields is
+    /// the plain node and a list a list.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root | Kind::Collection { .. } | Kind::Doc { .. } => {
+                Some(quarb::adapter::ChildrenStand::Members)
+            }
+            _ => None,
+        }
+    }
+
     /// The document the node is, or stands in: its collection and its
     /// `_id` as the node is named by it, `tracks/mars`. (The adapter's
     /// own key for a document writes the `_id` in BSON's debug form.)
@@ -447,16 +491,22 @@ impl AstAdapter for MongodbAdapter {
         quarb::Provenance::default()
     }
 
-    /// `<collection>`, `<document>`, `<map>`, `<list>`,
-    /// `<reference>`, or the scalar's kind (`<instant>` for BSON
-    /// dates).
+    /// `<collection>`, `<document>`, `<list>`, `<reference>`, or the
+    /// scalar's kind (`<instant>` for BSON dates). An embedded document
+    /// carries no trait: the container that holds its members under
+    /// names is a node and nothing more, so its kind reads `node` and
+    /// `<!*>` selects it (the user's ruling of 2026-12-22, AT9: "In
+    /// quarb, arrays are @-prefixed, scalars are properties, and
+    /// objects are nodes", which lang reads as of the container and of
+    /// no format). It carried `map` until 0.80. A document of a
+    /// collection keeps `<document>`.
     fn traits(&self, node: NodeId) -> Vec<String> {
         let t = match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Root => "database",
             Kind::Collection { .. } => "collection",
             Kind::Doc { .. } => "document",
             Kind::Field { value } => match value {
-                Field::Map(_) => "map",
+                Field::Map(_) => return Vec::new(),
                 Field::Array(_) => "list",
                 Field::Reference { .. } => "reference",
                 Field::Scalar(Value::Str(_)) => "string",
@@ -512,6 +562,11 @@ impl AstAdapter for MongodbAdapter {
     /// count), and `:::length` (element count for an array or
     /// embedded document, character count for a string).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a keyed container carried until 0.80, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(|| quarb::adapter::keyed_trait_renamed("map"));
+        }
         // (the trait a list node carried until 0.79, for the
         // engine's note: KIND_RENAMED)
         if key == quarb::adapter::KINDS_RENAMED {
@@ -700,5 +755,166 @@ mod tests {
             MongodbAdapter::connect("mongodb://localhost:27017"),
             Err(MongodbError::Target(_))
         ));
+    }
+
+    /// A database whose one document is read already, so that no step
+    /// of a query asks the server: the root lists its collections
+    /// from the names the adapter holds, and a collection whose
+    /// documents are kept is not listed again. The client is one of a
+    /// load-balanced address, for which the driver watches no server:
+    /// it opens no connection before an operation is run, and the
+    /// listener that stands at the address tells whether one came.
+    fn read() -> (MongodbAdapter, std::net::TcpListener) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let opts = ClientOptions::parse(format!(
+            "mongodb://127.0.0.1:{port}/library?loadBalanced=true"
+        ))
+        .run()
+        .unwrap();
+        let a = MongodbAdapter {
+            db: Client::with_options(opts).unwrap().database("library"),
+            collections: vec!["works".to_string()],
+            nodes: RefCell::new(vec![Node {
+                kind: Kind::Root,
+                name: None,
+                parent: None,
+                children: RefCell::new(None),
+            }]),
+            docs: RefCell::new(HashMap::new()),
+            doc_nodes: RefCell::new(HashMap::new()),
+            coll_nodes: RefCell::new(HashMap::new()),
+        };
+        let works = a.children(a.root())[0];
+        let id = Bson::String("iliad".into());
+        let path = doc_key("works", &id);
+        let fields: Vec<(String, Field)> = doc! {
+            "_id": "iliad",
+            "shelf": {"title": "Iliad", "lines": 15693},
+            "authors": ["Homer", {"name": "Herodotus"}],
+        }
+        .iter()
+        .map(|(k, v)| (k.clone(), decode(v)))
+        .collect();
+        a.docs.borrow_mut().insert(path.clone(), fields);
+        let iliad = a.push_node(
+            Kind::Doc { path: path.clone() },
+            Some(id_str(&id)),
+            Some(works),
+        );
+        a.doc_nodes.borrow_mut().insert(path, iliad);
+        *a.nodes.borrow()[works.0 as usize].children.borrow_mut() = Some(vec![iliad]);
+        (a, listener)
+    }
+
+    /// An embedded document carries no trait: it is a node and nothing
+    /// more, so its kind reads `node`, a word that is no trait, and
+    /// `<!*>` selects it (the user's ruling of 2026-12-22, AT9: "In
+    /// quarb, arrays are @-prefixed, scalars are properties, and
+    /// objects are nodes", which lang reads as of the container and of
+    /// no format). A list keeps `list`, a scalar its type, and a
+    /// document of a collection `document`. It carried `map` until
+    /// 0.80: `:kind` answered "map", `<map>` selected it and `<!*>`
+    /// selected nothing.
+    #[test]
+    fn an_embedded_document_carries_no_trait() {
+        let (a, listener) = read();
+        let run = |q: &str| match quarb::run(q, &a).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect::<Vec<_>>(),
+            quarb::QueryResult::Nodes(ns) => ns.iter().map(|n| a.locator(*n)).collect(),
+        };
+        // a document under a key and a document in an array
+        for map in ["/works/iliad/shelf", "/works/iliad/authors/2"] {
+            assert_eq!(
+                run(&format!("{map} | @(:kind; :traits)")),
+                [r#"@("node"; @())"#],
+                "{map}"
+            );
+        }
+        assert_eq!(
+            run("//*<!*>"),
+            ["/works/iliad/shelf", "/works/iliad/authors/2"]
+        );
+        // a list keeps `list`, a scalar its type, a document its word
+        assert_eq!(
+            run("/works/iliad/authors | @(:kind; :traits)"),
+            [r#"@("list"; @("list"))"#]
+        );
+        assert_eq!(
+            run("/works/iliad/shelf/* | @(:kind; :traits)"),
+            [r#"@("string"; @("string"))"#, r#"@("number"; @("number"))"#]
+        );
+        assert_eq!(
+            run("/works/iliad | @(:kind; :traits)"),
+            [r#"@("document"; @("document"))"#]
+        );
+        // the old word and the kind's word are no traits
+        assert_eq!(run("//*<map> @| count"), ["0"]);
+        assert_eq!(run("//*<node> @| count"), ["0"]);
+        // nothing was asked of the server: no connection came to the
+        // address the client holds
+        assert!(matches!(
+            listener.accept(),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    /// How the nodes hold their children (spec: Digests, "The chain
+    /// and the nesting"): the collections, a collection's documents
+    /// and a document's fields are sets under their names. A map
+    /// among the fields and a list say nothing: their traits decide.
+    #[test]
+    fn the_children_stand_as_the_store_holds_them() {
+        use quarb::adapter::ChildrenStand;
+        let (a, _listener) = read();
+        let works = a.children(a.root())[0];
+        let iliad = a.children(works)[0];
+        for node in [a.root(), works, iliad] {
+            assert_eq!(a.children_stand(node), Some(ChildrenStand::Members));
+        }
+        let fields = a.children(iliad);
+        assert_eq!(fields.len(), 3);
+        for field in fields {
+            assert_eq!(a.children_stand(field), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    /// A password that holds a mark of the address reaches the
+    /// driver as the engine reads it. The driver's own parser cut
+    /// it at the mark and said so in the password's letters:
+    /// `invalid server address u:wr: the port must be an integer
+    /// between 1 and 65535, got wr`. (Lang's probes of 2026-12-17:
+    /// a part of a secret in an error, the review's P0 class.)
+    #[test]
+    fn a_password_with_a_mark_reaches_the_driver() {
+        for (written, password) in [
+            ("mongodb://u:wr?ng@127.0.0.1:27017/music", "wr?ng"),
+            ("mongodb://u:wr#ng@127.0.0.1:27017/music", "wr#ng"),
+            ("mongodb://u:wr/ng@127.0.0.1:27017/music", "wr/ng"),
+            ("mongodb://u:wr@ng@127.0.0.1:27017/music", "wr@ng"),
+            ("mongodb://u:wr:ng@127.0.0.1:27017/music", "wr:ng"),
+            ("mongodb://u:wr%ng@127.0.0.1:27017/music", "wr%ng"),
+            ("mongodb://u:wr%3Fng@127.0.0.1:27017/music", "wr?ng"),
+        ] {
+            let opts = ClientOptions::parse(quarb::target::for_client(written).as_ref())
+                .run()
+                .unwrap_or_else(|e| panic!("{written}: {e}"));
+            let credential = opts.credential.expect(written);
+            assert_eq!(credential.username.as_deref(), Some("u"), "{written}");
+            assert_eq!(credential.password.as_deref(), Some(password), "{written}");
+            assert_eq!(opts.default_database.as_deref(), Some("music"), "{written}");
+        }
+        // (the address as written is one the driver refuses)
+        assert!(
+            ClientOptions::parse("mongodb://u:wr?ng@127.0.0.1:27017/music")
+                .run()
+                .is_err()
+        );
     }
 }

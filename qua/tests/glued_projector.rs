@@ -491,8 +491,8 @@ fn a_typed_item_keeps_what_it_was_read_from() {
             "doc.json",
         ],
         r#"%(title = "Telemachus"; lines = 444.0)
-    title  /books/1::title
-    lines  /books/1::lines"#,
+    title  doc:/books/1::title
+    lines  doc:/books/1::lines"#,
         "",
         true,
     );
@@ -505,8 +505,8 @@ fn a_typed_item_keeps_what_it_was_read_from() {
             "doc.json",
         ],
         r#"%(title = "Telemachus"; lines = 444.0)
-    title  /books/1::title
-    lines  /books/1::lines"#,
+    title  doc:/books/1::title
+    lines  doc:/books/1::lines"#,
         "",
         true,
     );
@@ -519,9 +519,9 @@ fn a_typed_item_keeps_what_it_was_read_from() {
             "doc.json",
         ],
         r#"%(t = %(title = "Telemachus"; lines = 444.0); lines = 444)
-    t:title  /books/1::title
-    t:lines  /books/1::lines
-    lines    /books/1::lines"#,
+    t:title  doc:/books/1::title
+    t:lines  doc:/books/1::lines
+    lines    doc:/books/1::lines"#,
         "",
         true,
     );
@@ -534,9 +534,9 @@ fn a_typed_item_keeps_what_it_was_read_from() {
             "doc.json",
         ],
         r#"%(t = %(title = "Telemachus"; lines = 444.0); lines = 444)
-    t:title  /books/1::title
-    t:lines  /books/1::lines
-    lines    /books/1::lines"#,
+    t:title  doc:/books/1::title
+    t:lines  doc:/books/1::lines
+    lines    doc:/books/1::lines"#,
         "",
         true,
     );
@@ -549,8 +549,8 @@ fn a_typed_item_keeps_what_it_was_read_from() {
             "doc.json",
         ],
         r#"%(title = "Telemachus"; lines = 444.0)
-    title  /books/1::title
-    lines  /books/1::lines"#,
+    title  doc:/books/1::title
+    lines  doc:/books/1::lines"#,
         "",
         true,
     );
@@ -563,11 +563,11 @@ fn a_typed_item_keeps_what_it_was_read_from() {
             "doc.json",
         ],
         r#"%(title = "Telemachus"; n = %(lines = 444.0; title = "Telemachus"); l = @(444.0; "Telemachus"))
-    title    /books/1::title
-    n:lines  /books/1::lines
-    n:title  /books/1::title
-    l[1]     /books/1::lines
-    l[2]     /books/1::title"#,
+    title    doc:/books/1::title
+    n:lines  doc:/books/1::lines
+    n:title  doc:/books/1::title
+    l[1]     doc:/books/1::lines
+    l[2]     doc:/books/1::title"#,
         "",
         true,
     );
@@ -580,8 +580,8 @@ fn a_typed_item_keeps_what_it_was_read_from() {
             "doc.json",
         ],
         r#"@("Telemachus"; 444.0)
-    [1]  /books/1::title
-    [2]  /books/1::lines"#,
+    [1]  doc:/books/1::title
+    [2]  doc:/books/1::lines"#,
         "",
         true,
     );
@@ -594,8 +594,8 @@ fn a_typed_item_keeps_what_it_was_read_from() {
             "doc.json",
         ],
         r#"@("Telemachus"; 444)
-    [1]  /books/1::title
-    [2]  /books/1::lines"#,
+    [1]  doc:/books/1::title
+    [2]  doc:/books/1::lines"#,
         "",
         true,
     );
@@ -608,8 +608,8 @@ fn a_typed_item_keeps_what_it_was_read_from() {
             "doc.json",
         ],
         r#"@("Telemachus"; 444.0)
-    [1]  /books/1::title
-    [2]  /books/1::lines"#,
+    [1]  doc:/books/1::title
+    [2]  doc:/books/1::lines"#,
         "",
         true,
     );
@@ -622,7 +622,7 @@ fn a_typed_item_keeps_what_it_was_read_from() {
             "doc.json",
         ],
         r#"%(lines = 444.0)
-    lines  /books/1::lines"#,
+    lines  doc:/books/1::lines"#,
         "",
         true,
     );
@@ -636,8 +636,8 @@ fn a_typed_item_keeps_what_it_was_read_from() {
         ],
         r#"#(@(title; lines);
   %("Telemachus"; 444.0))
-    [1]:title  /books/1::title
-    [1]:lines  /books/1::lines"#,
+    [1]:title  doc:/books/1::title
+    [1]:lines  doc:/books/1::lines"#,
         "",
         true,
     );

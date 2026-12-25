@@ -1,6 +1,6 @@
 //! Rendering the text vocabulary back to markup.
 
-use quarb::AstAdapter;
+use quarb::ArborAdapter;
 use quarb_text::{Block, Container, Render, TextModel, render_node};
 
 fn doc() -> TextModel {

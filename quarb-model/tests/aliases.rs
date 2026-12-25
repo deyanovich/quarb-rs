@@ -12,7 +12,7 @@ fn over(model: &str) -> ModelAdapter<quarb_text::TextModel> {
     ModelAdapter::new(quarb_text_html::parse(DOC), parse_model(model).unwrap())
 }
 
-fn values(a: &impl quarb::AstAdapter, q: &str) -> Vec<String> {
+fn values(a: &impl quarb::ArborAdapter, q: &str) -> Vec<String> {
     match quarb::run(q, a).unwrap() {
         quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
         quarb::QueryResult::Nodes(ns) => ns.iter().map(|n| format!("{n:?}")).collect(),
@@ -55,7 +55,7 @@ fn a_trait_substitution_with_i_accepts_any_case() {
     // `<beautifulsoup>` reach them, and `<tag:BeautifulSoup>`
     // stays a way in too.
     let a = over("alias <s/^tag://i>;");
-    use quarb::AstAdapter;
+    use quarb::ArborAdapter;
     let root = a.root();
     assert!(a.has_trait(root, "beautifulsoup"));
     assert!(a.has_trait(root, "BEAUTIFULSOUP"));
@@ -109,7 +109,7 @@ fn the_kind_leads_and_declared_traits_follow() {
 /// prunes by: the walk is kept whole for it.
 #[test]
 fn an_alias_spelled_as_the_sources_own_word_keeps_the_walk() {
-    use quarb::AstAdapter;
+    use quarb::ArborAdapter;
     use quarb_text::Block;
     let text = || {
         quarb_text::TextModel::build(vec![

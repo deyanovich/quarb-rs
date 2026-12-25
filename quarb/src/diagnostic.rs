@@ -1,5 +1,5 @@
 //! The diagnostics channel (spec: Execution Model, Diagnostics): a
-//! query's evaluation yields its answer and its diagnostics, each a
+//! query's evaluation yields its result and its diagnostics, each a
 //! severity, a code, a message and the site that raised it. An error
 //! withholds the answer; a warning and an info accompany it. A
 //! diagnostic belongs to the query that raised it, as the answer
@@ -81,6 +81,27 @@ pub struct Diagnostic {
     pub site: String,
 }
 
+/// The text on one line: each line break, with the blanks around
+/// it, is one space, and none stands at either end. A text with no
+/// line break is handed back as it is.
+pub(crate) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['\n', '\r']) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for part in text.split(['\n', '\r']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 impl Diagnostic {
     pub fn new(
         severity: Severity,
@@ -99,11 +120,28 @@ impl Diagnostic {
             },
             "{code} is raised as {severity}, and langspec/diagnostics.tsv has no such row"
         );
+        // (every diagnostic is made here, and its words pass through
+        // the mask here: a warning that quotes a target prints no
+        // secret, whoever wrote it)
+        // (and a diagnostic is one line, the code and the site first
+        // and the way on last: a caller that reads the diagnostics by
+        // the line must never meet half of one. The words a reader
+        // quotes from its server may bring a line break of their own,
+        // as Oracle's do, `ORA-00904: "CITY": invalid identifier` and
+        // `Help: https://…` on a second line: it is folded to a space
+        // here, for every reader at once. One message the engine lays
+        // over several lines itself and keeps: an expansion's error,
+        // which draws the operand it was given under its line.)
+        let message = message.into();
+        let message = match code.as_str() {
+            EXPANSION => std::borrow::Cow::Borrowed(message.as_str()),
+            _ => one_line(&message),
+        };
         Diagnostic {
             severity,
+            message: crate::target::masked(&message).into_owned(),
+            site: crate::target::masked(&one_line(&site.into())).into_owned(),
             code,
-            message: message.into(),
-            site: site.into(),
         }
     }
 
@@ -271,12 +309,26 @@ pub fn translator_refusal(
 ) -> String {
     let d = Diagnostic::error(code, bridge, reason);
     let by_flag = row_of(code, Severity::Error).is_some_and(|r| r.remedy == "lenient");
-    if by_flag && (!lenient_takes || lenient_on) {
+    if by_flag && !lenient_takes {
+        // A case of such a row that the lenient translator does not
+        // take either: the row's other remedy, "Otherwise write the
+        // query in Quarb", under the family's other lead. (The line
+        // ended with no tail and no door: `error PATH_NOT_TRANSLATED
+        // (xpath): steps after an attribute or text() step`. Lang's
+        // finding of 2026-12-18.)
+        let head = d.head();
+        let stop = if head.ends_with('.') { "" } else { "." };
+        format!("{head}{stop} {RESPELL_LEAD}: {} {code}", manual_door())
+    } else if by_flag && lenient_on {
         d.head()
     } else {
         d.line()
     }
 }
+
+/// The lead of a bridge's refusal that no option lifts (the `respell`
+/// rows of the family write it in their own lead).
+const RESPELL_LEAD: &str = "Write it in Quarb";
 
 /// A failure as the one line a host tells it by, where the engine
 /// raised it (the review of 2026-11-23, front ends R1: every host
@@ -365,9 +417,9 @@ codes! {
     /// frontier bound.
     FRONTIER_BOUND,
     /// A recall of a regula that is not there (ruling 2026-11-25):
-    /// no push of the query files the name, told when the query is
+    /// no push of the query names it, told when the query is
     /// parsed, or the thread that reads does not hold it when the
-    /// read is made, a name filed only later or on other threads,
+    /// read is made, a name pushed only later or on other threads,
     /// an ordinal past its regulae. A read whose absence the query
     /// answers for, on the left of `??` or in an interpolation with
     /// a default, is not refused.
@@ -434,11 +486,6 @@ codes! {
     /// listing, the bound and the option that raises it. A count
     /// over the listing answers the bound.
     LISTING_BOUNDED,
-    /// A span in a source's option written in the older form of the
-    /// options, minutes as `m` (decision 10: a span in an option is
-    /// span text, as a query writes it): it reads as before through
-    /// 0.76, and the message names the span text, `since=90min`.
-    OPTION_SPAN_DEPRECATED,
     /// Info: a spelling accepted beside its canonical form was read,
     /// a condition after the plain pipe (`| [cond]`, canonical `@|
     /// [cond]`, ruling 2026-11-21); once per spelling, naming the
@@ -486,6 +533,14 @@ codes! {
     /// declares lacks (a table's keys); the labels there are named. A
     /// source that declares nothing raises nothing (ruling 2026-11-10).
     UNKNOWN_LABEL,
+    /// Warning: a child step directly under a database names no table
+    /// of it, or directly under a workbook no sheet (the children the
+    /// source declares for the node, all of them): the step answers
+    /// nothing, as ever, and the tables or the sheets there are named
+    /// (the user's ruling of 2026-12-22, "L105: agreed, (a) -
+    /// warning"). One code for a table and a sheet. One warning per
+    /// node and name.
+    UNKNOWN_TABLE,
     /// Warning: a projection or a predicate names a property that the
     /// surface its source declares lacks (a table's columns, a CSV's
     /// header), or, on a source that declares nothing, one that no
@@ -527,10 +582,23 @@ codes! {
     /// Warning: the header of a tabular source (a delimited file, a
     /// worksheet) named one column twice or left a name empty, and the
     /// column reads under a name made of its place, `c3` (ruling
-    /// 2026-11-23: "rename by place with a warning"). Raised once per
-    /// renamed column, at the mount: the place, the header as written
-    /// and the name given.
+    /// 2026-11-23: "rename by place with a warning"); so does a column
+    /// that a record of a delimited file fills past the header's
+    /// width, as a sheet's cell past its header does (the user's
+    /// ruling of 2026-12-22, L107, 2(a)). Raised once per renamed
+    /// column, at the mount: the place, the header as written and the
+    /// name given.
     COLUMN_RENAMED,
+    /// Warning: a schema of Oracle holds one name in capitals and in
+    /// lower case (`ALBUMS` and `"albums"`, two tables, or two columns
+    /// of one table). A name stored with no lowercase letter is
+    /// listed in lower case, "so that one query reads a schema on
+    /// every database"; here the one stored in lower case keeps its
+    /// spelling, the other is listed in capitals, "and the mount says
+    /// so" (spec: Names Across Domains; the user's rulings of
+    /// 2026-12-19, L45 and L46). Raised once per such name, at the
+    /// mount.
+    NAME_IN_CAPITALS,
     /// Warning: the YAML header of a text (a Markdown note's front
     /// matter) writes a key twice, which YAML does not allow, and
     /// the header is left unread: the text is read with no header,
@@ -545,7 +613,7 @@ codes! {
     /// 2026-11-20 on quiet failures: "a warning diagnostic should be
     /// returned"). Each request left unanswered takes what its
     /// operation answers by default, as it did in silence, so the
-    /// answer can be short or empty. One warning per mount in a run,
+    /// result can be short or empty. One warning per mount in a run,
     /// naming the program and the first request it left unanswered.
     /// An answer that is an error stays silent: an older server errs
     /// on an operation it does not know, and the default is the
@@ -838,6 +906,10 @@ codes! {
     /// short exact filter, where jq's `== null` holds for a missing
     /// key and not for a container.
     NULL_TEST_NOT_TRANSLATED,
+    /// to SQL: a division, whose float type is the dialect's, and a
+    /// remainder (`--lenient` writes the bare `/` and `%`, which read
+    /// whole numbers in some dialects).
+    DIVISION_NOT_TRANSLATED,
     /// XPath: an order against a literal that writes no number,
     /// never true in XPath 1.0, where the nearest Quarb orders the
     /// two texts.
@@ -848,6 +920,10 @@ codes! {
     PATH_NOT_TRANSLATED,
     /// XPath: an axis.
     AXIS_NOT_TRANSLATED,
+    /// XPath: the or-self axes, and `//` before an attribute or
+    /// `text()` below a step (`--lenient` writes the quantified
+    /// walk, which answers by depth).
+    SELF_AXIS_NOT_TRANSLATED,
     /// XPath: a node test (`--lenient` reads `node()` as the elements).
     NODE_TEST_NOT_TRANSLATED,
     /// XPath: an attribute form.
@@ -929,6 +1005,50 @@ codes! {
     /// Warning: a path's first step names no mounted source, under
     /// named mounts.
     UNKNOWN_SOURCE,
+    /// Warning: a line of a session met a source that is no longer
+    /// what the session read of it, in a row's values or in what a
+    /// database lists of a table. The session keeps what it holds,
+    /// and `remount` reads the source again (the user's ruling of
+    /// 2026-12-21 on IM104: "if an inconsistency is detected, a
+    /// warning should be issued suggesting to remount the db as the
+    /// catalog might be stale"). A session looks for no change, so
+    /// the warning is told only where a line meets one.
+    SOURCE_CHANGED,
+    /// A source that a mount string names, or the document on
+    /// standard input, could not be opened, or could not be read as
+    /// what its name or its reading says (the user's ruling of
+    /// 2026-12-22, L110: "agreed, (a)"). The message names the mount
+    /// and its target and gives the reader's own words, and no query
+    /// runs. What the mount string alone shows wrong (an option that
+    /// is not known, a value that an option does not take, an option
+    /// that the target's kind does not take) is `SYNTAX` at the
+    /// mount. Through 0.79 the tools printed such a failure with no
+    /// code, as `Error:` and its causes, and the browser builds told
+    /// it under `ERROR`.
+    SOURCE_NOT_OPENED,
+    /// Warning: a source named on the command line beside a query
+    /// that opens with an expression head, which reads no source
+    /// (the tool; the user's ruling of 2026-12-22).
+    SOURCE_UNREAD,
+    /// Warning: a pattern literal whose quoted text holds a star
+    /// held for no value the run compared with it; the star that
+    /// matches any text stands outside the quotes (the user's ruling
+    /// of 2026-12-22, L102).
+    STAR_QUOTED,
+    /// Warning: a digest was read that is taken over a node whose
+    /// record holds a value with no text, one that a host's library
+    /// made; the digest answers null (spec: Digests; the user's
+    /// rulings of 2026-12-22, AT3). One message a run, naming the
+    /// first such node and the property that holds the value.
+    NO_DIGEST,
+    /// Warning: a run that asks for a digest has a value that stands
+    /// for more origins than it keeps, so the value's entry is a
+    /// count and bears no digest (the user's ruling of 2026-12-23 on
+    /// L124: "I like the warning pointing to --origins=all, as long
+    /// as the warning is only issued with --prov"). One message a
+    /// run, naming the count and the switch that keeps every origin,
+    /// raised only in a run that asks for a provenance layer.
+    ORIGINS_BOUND,
     /// Info: a provenance layer was written to a descriptor and no
     /// file was named for its table of mounts, which was not written
     /// (`--prov-fd=N` without `--prov-meta=FILE`; the user's rulings
@@ -958,6 +1078,30 @@ mod tests {
         assert!("loud".parse::<Severity>().is_err());
         let d = Diagnostic::error(SYNTAX, "query", "an open bracket");
         assert_eq!(d.to_string(), "error SYNTAX (query): an open bracket");
+    }
+
+    /// A diagnostic is one line whatever its words bring: a server's
+    /// message of two lines, as Oracle's is, is folded to one, and
+    /// the blanks around the break with it.
+    #[test]
+    fn a_diagnostic_is_one_line() {
+        let d = Diagnostic::error(
+            REFUSED,
+            "query",
+            "refused: loading table 'works': oracle: OCI Error: ORA-00904: \"KIND\": invalid \
+             identifier\nHelp: https://docs.oracle.com/error-help/db/ora-00904/; the catalog \
+             is no longer the one this session read",
+        );
+        assert_eq!(
+            d.to_string(),
+            "error REFUSED (query): refused: loading table 'works': oracle: OCI Error: \
+             ORA-00904: \"KIND\": invalid identifier Help: \
+             https://docs.oracle.com/error-help/db/ora-00904/; the catalog is no longer the \
+             one this session read"
+        );
+        assert_eq!(one_line("a \r\n  b\n\nc\n"), "a b c");
+        assert_eq!(one_line("a  b"), "a  b");
+        assert!(matches!(one_line("plain"), std::borrow::Cow::Borrowed(_)));
     }
 
     /// A code whose row has a lead ends its line with the door to

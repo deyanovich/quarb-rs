@@ -12,7 +12,7 @@
 //! keep their trails in the run's pruned list, so their last line
 //! prints. A query without `threads` records nothing and pays nothing.
 
-use crate::graph::adapter::AstAdapter;
+use crate::graph::adapter::ArborAdapter;
 use crate::graph::identity::name_path;
 use crate::graph::navigate::GraphExt;
 use crate::pipeline::with_run;
@@ -485,7 +485,7 @@ fn paragraph_of(trail: &Link) -> u32 {
     0
 }
 
-struct Drawer<'a, A: AstAdapter> {
+struct Drawer<'a, A: ArborAdapter> {
     adapter: &'a A,
     scalar: &'a dyn Fn(NodeId) -> Value,
     spec: &'a ThreadsSpec,
@@ -500,7 +500,7 @@ enum Item {
     Node(usize),
 }
 
-impl<A: AstAdapter> Drawer<'_, A> {
+impl<A: ArborAdapter> Drawer<'_, A> {
     /// The cursor after a step, `(position; topic)`: the position
     /// relative to the line above's (ruling 2026-11-04) — `…` when
     /// unchanged; on a step's landing `…` is the position above joined
@@ -745,7 +745,7 @@ fn gather(live: &[Link]) -> Vec<(Link, Kind)> {
 /// The thread tree of `threads` as one text: the paragraphs in order,
 /// `root` with its cursor on top of the first, each aggregation's
 /// text on top of its own.
-pub(crate) fn render<A: AstAdapter>(
+pub(crate) fn render<A: ArborAdapter>(
     adapter: &A,
     threads: &[Thread<GraphExt>],
     spec: &ThreadsSpec,

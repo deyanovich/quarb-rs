@@ -83,9 +83,10 @@ fn a_usfm_file_with_no_reading_is_told_the_mounts_that_read_it() {
     ] {
         let (ok, _, err) = run(&d, &[PARAGRAPHS, source], None);
         assert!(!ok, "{source}");
+        // (the mount names the file, and the words name it once)
         assert!(
             err.contains(&format!(
-                "{file}: a USFM file reads under a reading: text:{file}, lit:{file}, \
+                "mount '{source}': a USFM file reads under a reading: text:{file}, lit:{file}, \
                  koine:{file} or corpus:{file}"
             )),
             "{source}: {err}"
@@ -342,4 +343,52 @@ fn a_broken_atrep_file_is_named_in_its_refusal() {
         );
         assert!(!err.contains("<memory>"), "{source}: {err}");
     }
+}
+
+/// Two milestones at one token both answer the later (Readings,
+/// Citation coordinates: "A milestone answers the coordinate in
+/// force at its own place, so where two stand at one token, a page
+/// and its first section, both answer the later of the two"). A
+/// chapter mark and its first verse stand at one token, the one the
+/// edge of each leads to, and the chapter mark answered itself: it
+/// is kept at the end of the block before, and read the table at
+/// that byte. (The review of 2026-12-17, text W10.)
+#[test]
+fn a_chapter_mark_answers_the_verse_it_stands_with() {
+    let dir = dir("one-token");
+    for reading in ["lit", "text", "corpus"] {
+        let (ok, out, err) = run(
+            &dir,
+            &[
+                r#"^\*/*<milestone> | %(v = ::value; m = ::milestone)"#,
+                &format!("{reading}:mark.usfm"),
+            ],
+            None,
+        );
+        assert!(ok, "{reading}: {err}");
+        assert_eq!(err, "", "{reading}");
+        assert_eq!(
+            out,
+            r#"%(v = "mrk.1"; m = "mrk.1.1") %(v = "mrk.1.1"; m = "mrk.1.1") %(v = "mrk.1.2"; m = "mrk.1.2") %(v = "mrk.1.4"; m = "mrk.1.4")"#,
+            "{reading}"
+        );
+    }
+    // the token both stand at, and what it answers
+    let (ok, out, err) = run(
+        &dir,
+        &[
+            r#"^\*/*<chapter> | %(v = ::value; to = (->milestone::); m = ::milestone)"#,
+            "lit:mark.usfm",
+        ],
+        None,
+    );
+    assert!(ok, "{err}");
+    assert_eq!(out, r#"%(v = "mrk.1"; to = "The"; m = "mrk.1.1")"#);
+    let (ok, out, _) = run(
+        &dir,
+        &[r#"//token[:: = "The"] | ::milestone"#, "lit:mark.usfm"],
+        None,
+    );
+    assert!(ok);
+    assert_eq!(out, "mrk.1.1");
 }

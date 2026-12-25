@@ -203,13 +203,16 @@ fn an_archive_inside_an_archive_opens_in_place() {
         z.finish().unwrap();
     }
     let f = f.to_str().unwrap();
-    // the inner archives are archives, and their members walk
+    // the inner archives are archives, and their members walk; a
+    // member bears what a file of a directory bears, the class and
+    // the extension of its name (ruled 2026-12-21, lang's L25: until
+    // 0.80 a member bore `file` alone)
     assert_eq!(
         lines(&["/* | %(:name; kind = (:traits | join(\" \")))", f]),
         [
-            r#"%(name = "room.tar.gz"; kind = "file archive")"#,
+            r#"%(name = "room.tar.gz"; kind = "file archive gz tar")"#,
             r#"%(name = "east"; kind = "dir")"#,
-            r#"%(name = "manifest.txt"; kind = "file document")"#,
+            r#"%(name = "manifest.txt"; kind = "file text txt document")"#,
         ]
     );
     assert_eq!(

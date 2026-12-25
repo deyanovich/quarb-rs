@@ -752,6 +752,151 @@ fn identifiers_are_gated() {
     assert!(t.notes.iter().any(|n| n.contains("double-quoted")));
 }
 
+/// A bare name is read in another case where the database folds it,
+/// and PostgreSQL folds it to lower case. A name the fold changes is
+/// another name there, or none, so no statement is made that would
+/// write one, and a prefilter leaves the condition on such a column
+/// to the engine. The plan was written all the same: `SELECT
+/// Books.title FROM Books` reads `books` on PostgreSQL, an error and
+/// the scan where no such table is, the other table's rows where both
+/// are (fix F17 of the review of 2026-12-17).
+///
+/// Oracle folds a bare name to upper case, and its arbor lists a
+/// folded name in lower case (the user's ruling of 2026-12-19, L45):
+/// the bare name is the one the query means there, in either case,
+/// and the door's catalog holds the names that were written in quotes
+/// off every plan.
+#[test]
+fn a_name_the_database_folds_is_not_written_bare() {
+    use quarb_sql::Dialect;
+    let plan = |q: &str, d: Dialect| quarb_sql::pushdown(q, Some(d));
+    // PostgreSQL: a capital in the table's name, or in a column's
+    assert!(plan("/Books/*[::n > 5]::title", Dialect::Postgres).is_none());
+    assert!(plan("/books/*[::N > 5]::title", Dialect::Postgres).is_none());
+    assert!(plan("/books/*[::n > 5]::Title", Dialect::Postgres).is_none());
+    assert!(plan("/books/*[::n > 5]::title", Dialect::Postgres).is_some());
+    // the others find a bare name as it is written, or without regard
+    // to its case, which their catalogs settle
+    assert!(plan("/Books/*[::N > 5]::Title", Dialect::Sqlite).is_some());
+    assert!(plan("/Books/*[::N > 5]::Title", Dialect::MySql).is_some());
+    assert!(plan("/Books/*[::N > 5]::Title", Dialect::Mssql).is_some());
+    assert!(quarb_sql::pushdown("/Books/*[::N > 5]::Title", None).is_some());
+    // Oracle: the name as listed, written bare
+    assert_eq!(
+        plan("/books/*[::n > 5]::title", Dialect::Oracle)
+            .map(|p| p.sql)
+            .as_deref(),
+        Some("SELECT books.title FROM books WHERE books.n > 5")
+    );
+    assert!(plan("/BOOKS/*[::N > 5]::TITLE", Dialect::Oracle).is_some());
+    // the reason, as the tool tells it
+    let e = quarb_sql::pushdown_explained("/Books/*[::n > 5]::title", Some(Dialect::Postgres))
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(
+        e.contains(
+            "table name \"Books\" would be written bare, and PostgreSQL reads a bare name in \
+             lower case"
+        ),
+        "{e}"
+    );
+    // a prefilter: the condition on a column the fold changes stays
+    // with the engine, the one beside it is sent
+    let sent = quarb_sql::partial_pushdown(
+        "/books/*[::N > 5 && ::n > 2]::title",
+        Some(Dialect::Postgres),
+    )
+    .map(|p| p.where_sql)
+    .unwrap_or_default();
+    assert!(sent.contains("n > 2") && !sent.contains("N > 5"), "{sent}");
+}
+
+/// A plan notes the columns that its steps read as JSON by their own
+/// word, and the question for the source asks for a text there that
+/// is not written in JSON, among the rows the plan would read. The
+/// scan tells of each such text (NOT_IN_NOTATION), and a statement's
+/// guard kept those rows from ever arriving.
+#[test]
+fn a_plan_notes_the_columns_a_step_reads_as_json() {
+    use quarb_sql::Dialect;
+    let sqlite = Some(Dialect::Sqlite);
+    let asserted = |q: &str| {
+        quarb_sql::partial_pushdown(q, sqlite)
+            .map(|p| p.column_types.json_asserted)
+            .unwrap_or_default()
+    };
+    assert_eq!(asserted("/orders/*[/raw<json>/k:: = 2]::id"), ["raw"]);
+    assert_eq!(
+        asserted("/orders/*[/raw<json>/k:: = 2][/raw<json>/m:: = 3]::id"),
+        ["raw"]
+    );
+    // a column read as JSON on its declaration alone is the catalog's
+    // to answer for, as it was
+    assert!(asserted("/orders/*[/raw/k:: = 2]::id").is_empty());
+    assert_eq!(
+        quarb_sql::json_text_question(Dialect::Sqlite, "orders", "raw", None).as_deref(),
+        Some(
+            "SELECT 1 FROM orders WHERE typeof(orders.raw) = 'text' AND NOT \
+             json_valid(orders.raw) LIMIT 1"
+        )
+    );
+    assert_eq!(
+        quarb_sql::json_text_question(Dialect::Sqlite, "orders", "raw", Some("orders.id > 2"))
+            .as_deref(),
+        Some(
+            "SELECT 1 FROM orders WHERE (orders.id > 2) AND typeof(orders.raw) = 'text' AND \
+             NOT json_valid(orders.raw) LIMIT 1"
+        )
+    );
+    // a dialect whose form is not verified live is not asked
+    assert_eq!(
+        quarb_sql::json_text_question(Dialect::Postgres, "orders", "raw", None),
+        None
+    );
+}
+
+/// A plan carries the names of its answer's columns as the query
+/// writes them, a field's alias or a column's name, in the
+/// statement's order. A database returns a column under a label of
+/// its own making, and two fold it (PostgreSQL to lower case, Oracle
+/// to capitals): a record of a pushed answer was named by the labels,
+/// so `%(Title = ::title)` answered `title` by the plan on PostgreSQL
+/// and `Title` by the scan.
+#[test]
+fn a_plan_names_its_answers_columns_as_the_query_does() {
+    use quarb_sql::Dialect;
+    let fields = |q: &str, d: Option<Dialect>| quarb_sql::pushdown(q, d).map(|p| p.fields);
+    let names = |list: &[&str]| Some(list.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+    for d in [
+        None,
+        Some(Dialect::Sqlite),
+        Some(Dialect::Postgres),
+        Some(Dialect::Oracle),
+    ] {
+        assert_eq!(
+            fields(
+                "/albums/*[::year > 1930] | %(Title = ::title; Y = ::year)",
+                d
+            ),
+            names(&["Title", "Y"])
+        );
+        assert_eq!(
+            fields("/albums/*[::year > 1930] | %(::title; ::year)", d),
+            names(&["title", "year"])
+        );
+        // one column, named by itself
+        assert_eq!(
+            fields("/albums/*[::year > 1930]::title", d),
+            names(&["title"])
+        );
+        // every column of the table: the database's own names serve
+        assert_eq!(fields("/albums/*[::year > 1930] | %", d), names(&[]));
+        // an item with no name of its own: none at all
+        assert_eq!(fields("/albums/*::year @| sum", d), names(&[]));
+    }
+}
+
 /// The words `__AGG__` and `__LEFT__` in a query's text are text.
 /// They were the exporter's placeholders for the HAVING aggregate
 /// and the join's left table, and a query that held either was kept
@@ -905,8 +1050,8 @@ fn a_plan_says_the_order_it_owes() {
     let pushdown = |q: &str| quarb_sql::pushdown(q, None).unwrap_or_else(|| panic!("{q}"));
     // a sort: the null key last, the ties to the key after it
     let p = pushdown("/t/* @| sort_by(::a) | ::a");
-    assert_eq!(p.sql, "SELECT a FROM t");
-    assert_eq!(p.order_first.as_deref(), Some("(a IS NULL), a"));
+    assert_eq!(p.sql, "SELECT t.a FROM t");
+    assert_eq!(p.order_first.as_deref(), Some("(t.a IS NULL), t.a"));
     assert_eq!(p.order_table.as_deref(), Some("t"));
     assert!(!p.order_desc && p.limit.is_none());
     assert_eq!(
@@ -916,22 +1061,25 @@ fn a_plan_says_the_order_it_owes() {
     assert_eq!(p.column_types.numeric, ["a"]);
     // descending values keep a null last; a reverse turns every term
     let p = pushdown("/t/* @| sort_by(::a; --desc) @| [..5] | %(::a; ::b)");
-    assert_eq!(p.sql, "SELECT a, b FROM t");
-    assert_eq!(p.order_first.as_deref(), Some("(a IS NULL), a DESC"));
+    assert_eq!(p.sql, "SELECT t.a, t.b FROM t");
+    assert_eq!(p.order_first.as_deref(), Some("(t.a IS NULL), t.a DESC"));
     assert_eq!((p.order_desc, p.limit), (false, Some(5)));
     let p = pushdown("/t/* @| sort_by(::a) @| reverse | ::a");
-    assert_eq!(p.order_first.as_deref(), Some("(a IS NULL) DESC, a DESC"));
+    assert_eq!(
+        p.order_first.as_deref(),
+        Some("(t.a IS NULL) DESC, t.a DESC")
+    );
     assert!(p.order_desc);
     // the first rows, and the last ones reversed: the key alone
     let p = pushdown("/t/*[::a > 1] @| [..3] | ::b");
-    assert_eq!(p.sql, "SELECT b FROM t WHERE a > 1");
+    assert_eq!(p.sql, "SELECT t.b FROM t WHERE t.a > 1");
     assert_eq!((p.order_first.as_deref(), p.limit), (None, Some(3)));
     assert!(p.keyed_by.is_none());
     let p = pushdown("/t/* @| reverse @| [..2] | ::a");
     assert_eq!((p.order_desc, p.limit), (true, Some(2)));
     // a fold by a numeric column: the groups as they first appear
     let p = pushdown("/t/* | ::p | .k(::k) @|{.k} sum | .s | %.");
-    assert_eq!(p.sql, "SELECT k, SUM(p) AS s FROM t GROUP BY k");
+    assert_eq!(p.sql, "SELECT t.k, SUM(t.p) AS s FROM t GROUP BY t.k");
     assert!(p.order_groups);
     assert_eq!(
         p.keyed_by,
@@ -941,12 +1089,12 @@ fn a_plan_says_the_order_it_owes() {
     assert_eq!(p.column_types.numeric, ["k", "p"]);
     // top and bottom: a sort and a cut over the keys that are not null
     let p = pushdown("/t/* @| top(3; ::a) | ::b");
-    assert_eq!(p.sql, "SELECT b FROM t WHERE a IS NOT NULL");
-    assert_eq!(p.order_first.as_deref(), Some("(a IS NULL), a DESC"));
+    assert_eq!(p.sql, "SELECT t.b FROM t WHERE t.a IS NOT NULL");
+    assert_eq!(p.order_first.as_deref(), Some("(t.a IS NULL), t.a DESC"));
     assert_eq!(p.limit, Some(3));
     let p = pushdown("/t/*[::b > 1] @| bottom(2; ::a) | ::b");
-    assert_eq!(p.sql, "SELECT b FROM t WHERE b > 1 AND a IS NOT NULL");
-    assert_eq!(p.order_first.as_deref(), Some("(a IS NULL), a"));
+    assert_eq!(p.sql, "SELECT t.b FROM t WHERE t.b > 1 AND t.a IS NOT NULL");
+    assert_eq!(p.order_first.as_deref(), Some("(t.a IS NULL), t.a"));
     // a count of the distinct values asks for no order
     let p = pushdown("/t/* | ::a @| unique @| count");
     assert!(p.order_table.is_none());
@@ -966,7 +1114,7 @@ fn partial_pushdown_gate() {
     )
     .unwrap();
     assert_eq!(p.table, "events");
-    assert_eq!(p.where_sql, "kind = 'rare'");
+    assert_eq!(p.where_sql, "events.kind = 'rare'");
     // Only the LEADING expression run pushes; positional first = out.
     assert!(
         partial_pushdown(
@@ -989,6 +1137,151 @@ fn partial_pushdown_gate() {
         )
         .is_none()
     );
+}
+
+/// The gate of a prefilter admits what it can prove and refuses the
+/// rest (the review of 2026-12-17, bridges B-P6 and R-1). Under a
+/// prefilter the table holds the rows its conditions keep: a query is
+/// prefiltered only where nothing it reads can tell that the other
+/// rows are away. Every refused form here answered otherwise under
+/// the prefilter (`| :index` 1, 2, 3 where the scan answers 1, 3, 6).
+#[test]
+fn a_prefilter_is_admitted_where_nothing_tells_of_the_rows_left_out() {
+    use quarb_sql::partial_pushdown_keyed;
+    let refused = |q: &str| match partial_pushdown_keyed(q, None) {
+        Ok(p) => panic!("{q}: prefiltered by {}", p.where_sql),
+        Err(e) => e.to_string(),
+    };
+    let admitted = |q: &str| match partial_pushdown_keyed(q, None) {
+        Ok(p) => p.where_sql,
+        Err(e) => panic!("{q}: {e}"),
+    };
+
+    // a field of a node's place: after a pipe, in a later predicate,
+    // on a cell, through a node a value holds
+    for q in [
+        "/t/*[::n > 3] | :index",
+        "/t/*[::n > 3] | :n-siblings",
+        "/t/*[::n > 3] | :is-first-child",
+        "/t/*[::n > 3] | :id",
+        "/t/*[::n > 3][:index = 3]::s",
+        "/t/*[::n > 3]/s | :parent-index",
+        "/t/*[::n > 3]/s | :index-path",
+        "/t/*[::n > 3] | .r | %(::id; i = $.r:index)",
+    ] {
+        assert!(
+            refused(q).contains("would observe the filtering"),
+            "{q}: {}",
+            refused(q)
+        );
+    }
+    // the glued forms, as before
+    assert!(refused("/t/*[::n > 3]:index").contains("would observe the filtering"));
+    assert!(refused("/t/*[::n > 3] | :::table").contains("would observe the filtering"));
+    // a field of the node's own content is the same under both
+    assert_eq!(admitted("/t/*[::n > 3] | :name"), "t.n > 3");
+    assert_eq!(admitted("/t/*[::n > 3] | %(::id; p = :path)"), "t.n > 3");
+
+    // a step that leaves the row sideways or upward
+    for q in [
+        "/t/*[::n > 3] | ::id | [(>>* @| count) > 3]",
+        "/t/*[::n > 3] | %(::id; sib = (\\/* @| count))",
+        "/t/*[::n > 3] | %(::id; up = (\\\\* @| count))",
+        "/t/*[::n > 3] | %(::id; all = (*//s @| count))",
+        "/t/*[::n > 3] | %(::id; all = (~~* @| count))",
+    ] {
+        assert!(
+            refused(q).contains("could reach the rows"),
+            "{q}: {}",
+            refused(q)
+        );
+    }
+
+    // a path that may begin at the root and names no table first: a
+    // name by algebra or by pattern, any name, a descendant step
+    for q in [
+        "/t/*[::n > 3] | %(::id; all = (^/(t || e)/* @| count))",
+        "/t/*[::n > 3] | %(::id; all = (^/(/^t$/)/* @| count))",
+        "/t/*[::n > 3] | %(::id; all = (^/*/* @| count))",
+        "/t/*[::n > 3] | %(::id; all = (^//s @| count))",
+        // a thread that stands on no node reads from the root
+        "/t/*[::n > 3] @| count | %(c = $_; all = (/*/* @| count))",
+    ] {
+        assert!(
+            refused(q).contains("does not begin with a name"),
+            "{q}: {}",
+            refused(q)
+        );
+    }
+    // the table by its own name is counted, as before
+    assert!(
+        refused("/t/*[::n > 3] | %(::id; all = (^/t/* @| count))")
+            .contains("reached more than once")
+    );
+
+    // admitted: another table by its name, a cell by its name, a
+    // step downward in a predicate of the row or after the rows
+    for q in [
+        "/t/*[::n > 3] | %(::id; other = (^/e/* @| count))",
+        "/t/*[::n > 3] | %(::id; c = (/payload/city::))",
+        "/t/*[::n > 3][//city:: = \"Troy\"]::id",
+        "/t/*[::n > 3]/*",
+        "/t/*[::n > 3]//city",
+    ] {
+        assert_eq!(admitted(q), "t.n > 3", "{q}");
+    }
+}
+
+/// A trait is a filter on its step, and a plan has no word for one
+/// (the review of 2026-12-17, bridges B-P5): `/orders/*<nosuch> @|
+/// count` was `SELECT COUNT(*) FROM orders`, 7 where the scan
+/// answers 0.
+#[test]
+fn a_plan_refuses_a_trait_filter_on_a_step() {
+    let refused = |q: &str| match quarb_sql::pushdown_explained(q, Some(quarb_sql::Dialect::Sqlite))
+    {
+        Ok(p) => panic!("{q}: pushed as {}", p.sql),
+        Err(e) => e.to_string(),
+    };
+    for q in [
+        "/orders/*<nosuch> @| count",
+        "/orders<nosuch>/* @| count",
+        "/orders/*<row>[::id < 3]::id",
+    ] {
+        assert!(
+            refused(q).contains("a trait filter on a step"),
+            "{q}: {}",
+            refused(q)
+        );
+    }
+    // a prefilter the same
+    for q in [
+        "/orders<nosuch>/*[::id < 3]::id",
+        "/orders/*<nosuch>[::id < 3] | :name",
+    ] {
+        let e = quarb_sql::partial_pushdown_explained(q, Some(quarb_sql::Dialect::Sqlite))
+            .map(|p| p.where_sql)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("a trait filter on a step"), "{q}: {e}");
+    }
+    // A path into a column: a trait on a step is no JSON read. The
+    // one a plan reads is `<json>` alone on the column's own step.
+    let pushed = |q: &str| quarb_sql::pushdown(q, Some(quarb_sql::Dialect::Sqlite)).map(|p| p.sql);
+    assert!(pushed("/orders/*[/payload<json>/city:: = \"Troy\"]::id").is_some());
+    for q in [
+        "/orders/*[/payload<xml>/city:: = \"Troy\"]::id",
+        "/orders/*[/payload/who<list>/name:: = \"Homer\"]::id",
+        "/orders/*[/payload<json|xml>/city:: = \"Troy\"]::id",
+        "/orders/*[/payload<json><text>/city:: = \"Troy\"]::id",
+    ] {
+        assert_eq!(pushed(q), None, "{q}");
+        // and no prefilter is written from it
+        assert!(
+            quarb_sql::partial_pushdown(q, Some(quarb_sql::Dialect::Sqlite)).is_none(),
+            "{q}"
+        );
+    }
 }
 
 #[test]
@@ -1171,7 +1464,7 @@ fn join_projections_qualify_by_operand_index() {
 fn a_count_leaves_the_columns_it_does_not_read_for_the_catalog() {
     let catalog = vec![
         ("id".to_string(), true, false, true),
-        ("Title".to_string(), false, false, true),
+        ("title".to_string(), false, false, true),
         ("genre".to_string(), false, false, true),
     ];
     for q in [
@@ -1197,16 +1490,26 @@ fn a_count_leaves_the_columns_it_does_not_read_for_the_catalog() {
             "{q}"
         );
     }
-    // a column the catalog lists, in whatever case: nothing unmet
+    // a column the catalog lists: nothing unmet
     let plan = quarb_sql::pushdown("/books/*::title @| count", None).unwrap();
     assert_eq!(plan.column_types.unread, ["title"]);
     assert!(plan.column_types.unlisted(&catalog).is_empty());
     assert!(plan.column_types.unmet(&catalog).is_empty());
+    // A name meets the catalog's exactly, as the scan meets it: a
+    // column the catalog spells in another case is no property to
+    // the scan (the review of 2026-12-17, bridges B-P2; the names
+    // met "in whatever case", and `/t/* | ::N @| count` over the
+    // column `n` was 11 with no word).
+    let plan = quarb_sql::pushdown("/books/*::Title @| count", None).unwrap();
+    assert_eq!(plan.column_types.unlisted(&catalog), ["Title"]);
+    assert_eq!(plan.column_types.unmet(&catalog), ["Title"]);
     // the grouped count reads none of its input either
     let plan = quarb_sql::pushdown("/books/* | .g(::genre) | ::titel @|{.g} count", None).unwrap();
     assert_eq!(plan.column_types.unlisted(&catalog), ["titel"]);
-    // a statement that reads what the query read leaves nothing:
-    // the database refuses the name itself
+    // A statement that reads what the query read leaves nothing
+    // unread. The name is held all the same ([`ColumnTypes::named`]):
+    // a database refuses a name it does not have, and resolves one it
+    // has in another case, or as SQLite's `rowid`.
     for q in [
         "/books/* @| count",
         "/books/*[::genre = 'epic'] @| count",
@@ -1220,7 +1523,23 @@ fn a_count_leaves_the_columns_it_does_not_read_for_the_catalog() {
             "{q}: {:?}",
             plan.column_types.unread
         );
+        let named = q.contains("titel") || q.contains("genre");
+        assert_eq!(!plan.column_types.named.is_empty(), named, "{q}");
+        assert_eq!(
+            plan.column_types.unlisted(&catalog) == ["titel"],
+            q.contains("titel"),
+            "{q}"
+        );
     }
+    // every door's own names: the rowid of SQLite is no column the
+    // catalog lists, and the prefilter holds its names the same way
+    let plan = quarb_sql::pushdown("/books/* | ::rowid", None).unwrap();
+    assert_eq!(plan.column_types.unlisted(&catalog), ["rowid"]);
+    let pre = quarb_sql::partial_pushdown("/books/*[::Genre = 'epic'] | :name", None).unwrap();
+    assert_eq!(pre.column_types.named, ["Genre"]);
+    assert_eq!(pre.column_types.unlisted(&catalog), ["Genre"]);
+    let pre = quarb_sql::partial_pushdown("/books/*[::genre = 'epic'] | :name", None).unwrap();
+    assert!(pre.column_types.unlisted(&catalog).is_empty());
 }
 
 /// Quarb compares by value, SQL by the column's type: a plan
@@ -1239,7 +1558,7 @@ fn a_plan_records_the_column_types_it_assumes() {
     let catalog = |pages: bool, genre: bool| {
         vec![
             ("title".to_string(), false, false, true),
-            ("Pages".to_string(), pages, false, true),
+            ("pages".to_string(), pages, false, true),
             ("genre".to_string(), genre, false, true),
         ]
     };
@@ -1250,19 +1569,28 @@ fn a_plan_records_the_column_types_it_assumes() {
     // `char(n)`, a column under a collation) is no text column to
     // compare with
     let inexact = vec![
+        ("title".to_string(), false, false, true),
         ("pages".to_string(), true, false, true),
         ("genre".to_string(), false, false, false),
     ];
     assert_eq!(plan.column_types.unmet(&inexact), ["genre"]);
-    // a column the catalog does not list is unmet
-    assert_eq!(plan.column_types.unmet(&[]), ["pages", "genre"]);
+    // a column the catalog does not list is unmet, the one the
+    // statement reads among them
+    assert_eq!(plan.column_types.unmet(&[]), ["pages", "genre", "title"]);
+    // and so is one the catalog spells in another case
+    let cased = vec![
+        ("title".to_string(), false, false, true),
+        ("Pages".to_string(), true, false, true),
+        ("genre".to_string(), false, false, true),
+    ];
+    assert_eq!(plan.column_types.unmet(&cased), ["pages"]);
     // the literal on the left, and the prefilter, record the same
     let plan = quarb_sql::pushdown("/books/*[300 < ::pages] | ::title", None).unwrap();
     assert_eq!(plan.column_types.numeric, ["pages"]);
     // a numeric reducer over a column assumes the column numeric:
     // the scan lifts unit text to quantities, SQL sums its digits
     let plan = quarb_sql::pushdown("/books/* | ::pages @| sum", None).unwrap();
-    assert_eq!(plan.sql, "SELECT SUM(pages) FROM books");
+    assert_eq!(plan.sql, "SELECT SUM(books.pages) FROM books");
     assert_eq!(plan.column_types.numeric, ["pages"]);
     let plan = quarb_sql::pushdown("/books/* | ::title @| max", None).unwrap();
     assert_eq!(plan.column_types.numeric, ["title"]);
@@ -1289,7 +1617,7 @@ fn a_plan_records_the_column_types_it_assumes() {
         assert_eq!(g.column_types, p.column_types, "{glued}");
     }
     let plan = quarb_sql::pushdown("/books/*::pages @| max", None).unwrap();
-    assert_eq!(plan.sql, "SELECT MAX(pages) FROM books");
+    assert_eq!(plan.sql, "SELECT MAX(books.pages) FROM books");
     assert_eq!(plan.column_types.numeric, ["pages"]);
     let partial = quarb_sql::partial_pushdown(
         "/books/*[::pages > 300] | ::title | .title(::title) @|{.title} count",
@@ -1382,7 +1710,7 @@ fn pushdown_reads_the_marks_of_a_join() {
         pushdown("/tracks/* .t | %(x = $$.t::title; y = ::secs)")
             .unwrap()
             .sql,
-        "SELECT title AS x, secs AS y FROM tracks"
+        "SELECT tracks.title AS x, tracks.secs AS y FROM tracks"
     );
 }
 
@@ -1401,7 +1729,7 @@ fn a_whole_plan_never_answers_row_nodes() {
     }
     let partial = quarb_sql::partial_pushdown("/t/*[::a > 1]", Some(quarb_sql::Dialect::Sqlite))
         .expect("the condition goes ahead");
-    assert_eq!(partial.where_sql, "a > 1");
+    assert_eq!(partial.where_sql, "t.a > 1");
     // with a column or a record after it, the plan is whole
     for q in [
         "/t/*[::a > 1]::b",
@@ -1437,12 +1765,19 @@ fn a_command_is_refused_where_the_thread_does_not_hold_what_it_takes() {
     for (q, says) in [
         // a record is the thread's value: the column read before it
         // is gone
+        // (told as what it is: each was "over row nodes")
         (
             "/t/* | ::a | %(n = ::b) @| sum".to_string(),
-            "'sum' over row nodes",
+            "'sum' over a record",
         ),
         (
             "/t/* | ::a | %(n = ::b) @| count(--values)".to_string(),
+            "'count(--values)' over a record",
+        ),
+        // and row nodes are told as row nodes
+        ("/t/* @| sum".to_string(), "'sum' over row nodes"),
+        (
+            "/t/* @| count(--values)".to_string(),
             "'count(--values)' over row nodes",
         ),
         // after a reducer the one thread is one group
@@ -1491,20 +1826,20 @@ fn a_command_is_refused_where_the_thread_does_not_hold_what_it_takes() {
     };
     assert_eq!(
         plan(&format!("{fold} | .n | %. | [$.n > 1]")),
-        "SELECT a AS k, COUNT(*) AS n FROM t GROUP BY a HAVING COUNT(*) > 1"
+        "SELECT t.a AS k, COUNT(*) AS n FROM t GROUP BY t.a HAVING COUNT(*) > 1"
     );
     assert_eq!(
         plan(&format!("{fold} | .n | .n | %.")),
-        "SELECT a AS k, COUNT(*) AS n FROM t GROUP BY a"
+        "SELECT t.a AS k, COUNT(*) AS n FROM t GROUP BY t.a"
     );
     assert_eq!(
         plan(&format!("{fold} | .n | %. | .m")),
-        "SELECT a AS k, COUNT(*) AS n FROM t GROUP BY a"
+        "SELECT t.a AS k, COUNT(*) AS n FROM t GROUP BY t.a"
     );
     assert_eq!(plan("/t/* @| count | .k(::a)"), "SELECT COUNT(*) FROM t");
     assert_eq!(
         plan("/t/* | ::a | .k(::b) @|{.k} sum"),
-        "SELECT SUM(a) FROM t GROUP BY b"
+        "SELECT SUM(t.a) FROM t GROUP BY t.b"
     );
     // the shown translation of a record made distinct is the
     // record's (it was the column's read before the record)
@@ -1525,7 +1860,7 @@ fn a_command_is_refused_where_the_thread_does_not_hold_what_it_takes() {
 fn the_whole_row_record_is_the_select_star_plan() {
     let pushdown = |q: &str| quarb_sql::pushdown(q, Some(quarb_sql::Dialect::Sqlite));
     let p = pushdown("/t/*[::a > 1] | %").expect("pushed");
-    assert_eq!(p.sql, "SELECT * FROM t WHERE a > 1");
+    assert_eq!(p.sql, "SELECT * FROM t WHERE t.a > 1");
     assert!(p.record && p.properties);
     let p = pushdown("/t/* @| sort_by(::a) @| [..3] | %").expect("pushed");
     assert_eq!(p.sql, "SELECT * FROM t");
@@ -1577,23 +1912,37 @@ fn compared_and_computed_columns_are_assumed_numeric() {
     let fact = |name: &str, numeric: bool, exact: bool| (name.to_string(), numeric, false, exact);
     assert!(
         p.column_types
-            .unmet(&[fact("a", true, true), fact("b", true, true)])
+            .unmet(&[
+                fact("id", true, true),
+                fact("a", true, true),
+                fact("b", true, true)
+            ])
             .is_empty()
     );
     assert!(
         p.column_types
-            .unmet(&[fact("a", false, true), fact("b", false, true)])
+            .unmet(&[
+                fact("id", true, true),
+                fact("a", false, true),
+                fact("b", false, true)
+            ])
             .is_empty()
     );
     assert_eq!(
-        p.column_types
-            .unmet(&[fact("a", false, true), fact("b", true, true)]),
+        p.column_types.unmet(&[
+            fact("id", true, true),
+            fact("a", false, true),
+            fact("b", true, true)
+        ]),
         ["a", "b"]
     );
     // a text column the database does not compare exactly
     assert_eq!(
-        p.column_types
-            .unmet(&[fact("a", false, false), fact("b", false, true)]),
+        p.column_types.unmet(&[
+            fact("id", true, true),
+            fact("a", false, false),
+            fact("b", false, true)
+        ]),
         ["a", "b"]
     );
     // Where the database compares two text columns under their
@@ -1603,8 +1952,16 @@ fn compared_and_computed_columns_are_assumed_numeric() {
     // texts; its equality is exact). On MySQL 8.4 the plain plan
     // found `faust` equal to `FAUST`, and the scan did not.
     let on = |q: &str, d| quarb_sql::pushdown(q, Some(d)).expect(q);
-    let text = [fact("a", false, true), fact("b", false, true)];
-    let numbers = [fact("a", true, true), fact("b", true, true)];
+    let text = [
+        fact("id", true, true),
+        fact("a", false, true),
+        fact("b", false, true),
+    ];
+    let numbers = [
+        fact("id", true, true),
+        fact("a", true, true),
+        fact("b", true, true),
+    ];
     for (dialect, q) in [
         (quarb_sql::Dialect::MySql, "/t/*[::a = ::b]::id"),
         (quarb_sql::Dialect::MySql, "/t/*[::a != ::b]::id"),
@@ -1625,7 +1982,11 @@ fn compared_and_computed_columns_are_assumed_numeric() {
         // number is not
         assert_eq!(p.column_types.collated_texts(&text), [pair("a", "b")]);
         assert!(p.column_types.collated_texts(&numbers).is_empty());
-        let mixed = [fact("a", false, true), fact("b", true, true)];
+        let mixed = [
+            fact("id", true, true),
+            fact("a", false, true),
+            fact("b", true, true),
+        ];
         assert_eq!(p.column_types.unmet(&mixed), ["a", "b"], "{dialect:?} {q}");
         assert!(p.column_types.collated_texts(&mixed).is_empty());
     }
@@ -1648,7 +2009,7 @@ fn compared_and_computed_columns_are_assumed_numeric() {
     assert!(!p.column_types.columns_compared);
     // arithmetic: in a condition and in what is read
     let p = plan("/t/*[::a + 1 > 5]::id");
-    assert_eq!(p.sql, "SELECT id FROM t WHERE (a + 1) > 5");
+    assert_eq!(p.sql, "SELECT t.id FROM t WHERE (t.a + 1) > 5");
     assert_eq!(p.column_types.numeric, ["a"]);
     assert!(!p.column_types.columns_compared);
     let p = plan("/t/* | ::a * ::b");
@@ -1669,27 +2030,27 @@ fn division_is_real_and_by_a_number_that_is_not_zero() {
     let q = "/t/* | ::n div 4";
     assert_eq!(
         sql(q, Some(Sqlite)).unwrap(),
-        "SELECT (CAST(n AS REAL) / 4) FROM t"
+        "SELECT (CAST(t.n AS REAL) / 4) FROM t"
     );
     assert_eq!(
         sql(q, Some(Postgres)).unwrap(),
-        "SELECT (CAST(n AS DOUBLE PRECISION) / 4) FROM t"
+        "SELECT (CAST(t.n AS DOUBLE PRECISION) / 4) FROM t"
     );
     assert_eq!(
         sql(q, Some(MySql)).unwrap(),
-        "SELECT (CAST(n AS DOUBLE) / 4) FROM t"
+        "SELECT (CAST(t.n AS DOUBLE) / 4) FROM t"
     );
     assert_eq!(
         sql(q, Some(Mssql)).unwrap(),
-        "SELECT (CAST(n AS FLOAT) / 4) FROM t"
+        "SELECT (CAST(t.n AS FLOAT) / 4) FROM t"
     );
     assert_eq!(
         sql(q, None).unwrap(),
-        "SELECT (CAST(n AS DOUBLE) / 4) FROM t"
+        "SELECT (CAST(t.n AS DOUBLE) / 4) FROM t"
     );
     assert_eq!(
         sql("/t/*[::n div 2.5 > 1]::id", Some(Sqlite)).unwrap(),
-        "SELECT id FROM t WHERE (CAST(n AS REAL) / 2.5) > 1"
+        "SELECT t.id FROM t WHERE (CAST(t.n AS REAL) / 2.5) > 1"
     );
     for q in [
         "/t/* | ::n div ::m",
@@ -1725,29 +2086,29 @@ fn a_text_comparison_is_written_for_the_dialects_collation() {
     // catalog's to report)
     assert_eq!(
         sql("/t/*[::name = 'holst']::id", Sqlite).unwrap(),
-        "SELECT id FROM t WHERE name = 'holst'"
+        "SELECT t.id FROM t WHERE t.name = 'holst'"
     );
     // MySQL: over the UTF-8 bytes of both sides; the collation's own
     // equality stays beside an `=`, for the index
     assert_eq!(
         sql("/t/*[::name = 'holst']::id", MySql).unwrap(),
-        "SELECT id FROM t WHERE (name = 'holst' AND BINARY CONVERT(name USING utf8mb4) = \
+        "SELECT t.id FROM t WHERE (t.name = 'holst' AND BINARY CONVERT(t.name USING utf8mb4) = \
          BINARY CONVERT('holst' USING utf8mb4))"
     );
     assert_eq!(
         sql("/t/*[::name != 'holst']::id", MySql).unwrap(),
-        "SELECT id FROM t WHERE (BINARY CONVERT(name USING utf8mb4) <> BINARY \
-         CONVERT('holst' USING utf8mb4) OR name IS NULL)"
+        "SELECT t.id FROM t WHERE (BINARY CONVERT(t.name USING utf8mb4) <> BINARY \
+         CONVERT('holst' USING utf8mb4) OR t.name IS NULL)"
     );
     assert_eq!(
         sql("/t/*['M' > ::name]::id", MySql).unwrap(),
-        "SELECT id FROM t WHERE BINARY CONVERT('M' USING utf8mb4) > BINARY CONVERT(name \
+        "SELECT t.id FROM t WHERE BINARY CONVERT('M' USING utf8mb4) > BINARY CONVERT(t.name \
          USING utf8mb4)"
     );
     // a number is compared as before
     assert_eq!(
         sql("/t/*[::n = 5]::id", MySql).unwrap(),
-        "SELECT id FROM t WHERE n = 5"
+        "SELECT t.id FROM t WHERE t.n = 5"
     );
     // Oracle reads the empty text as NULL: a comparison against it
     // stays with the engine, whole and as a partial plan alike.
@@ -1777,25 +2138,25 @@ fn a_text_comparison_is_written_for_the_dialects_collation() {
     // a text that is not empty is compared there as written
     assert_eq!(
         sql("/t/*[::name = 'holst']::id", Oracle).unwrap(),
-        "SELECT id FROM t WHERE name = 'holst'"
+        "SELECT t.id FROM t WHERE t.name = 'holst'"
     );
     assert_eq!(
         sql("/t/*[::name != 'holst']::id", Oracle).unwrap(),
-        "SELECT id FROM t WHERE (name <> 'holst' OR name IS NULL)"
+        "SELECT t.id FROM t WHERE (t.name <> 'holst' OR t.name IS NULL)"
     );
     // PostgreSQL: `=` is exact, an order is the collation's unless
     // it is written under "C"
     assert_eq!(
         sql("/t/*[::name = 'holst']::id", Postgres).unwrap(),
-        "SELECT id FROM t WHERE name = 'holst'"
+        "SELECT t.id FROM t WHERE t.name = 'holst'"
     );
     assert_eq!(
         sql("/t/*[::name < 'M']::id", Postgres).unwrap(),
-        "SELECT id FROM t WHERE name < 'M' COLLATE \"C\""
+        "SELECT t.id FROM t WHERE t.name < 'M' COLLATE \"C\""
     );
     assert_eq!(
         sql("/t/*[::n < 5]::id", Postgres).unwrap(),
-        "SELECT id FROM t WHERE n < 5"
+        "SELECT t.id FROM t WHERE t.n < 5"
     );
     // SQL Server: the comparison stays with the engine, and an `=`
     // still narrows the fetch (what the collation calls equal holds
@@ -1805,11 +2166,11 @@ fn a_text_comparison_is_written_for_the_dialects_collation() {
     let partial = |q: &str| quarb_sql::partial_pushdown(q, Some(Mssql)).map(|p| p.where_sql);
     assert_eq!(
         partial("/t/*[::name = 'holst']::id").as_deref(),
-        Some("name = 'holst'")
+        Some("t.name = 'holst'")
     );
     assert_eq!(
         partial("/t/*[::n > 2 && ::name = 'holst']::id").as_deref(),
-        Some("(n > 2 AND name = 'holst')")
+        Some("(t.n > 2 AND t.name = 'holst')")
     );
     // an order, an inequality and a literal that reads as a number
     // narrow nothing there
@@ -1868,8 +2229,8 @@ fn a_plan_names_its_sums_over_a_column() {
     let one = |text: &str, mean, column: &str| {
         vec![(text.to_string(), mean, "t".to_string(), column.to_string())]
     };
-    assert_eq!(sums("/t/*::x @| sum"), one("SUM(x)", false, "x"));
-    assert_eq!(sums("/t/*[::g = 3]::x @| mean"), one("AVG(x)", true, "x"));
+    assert_eq!(sums("/t/*::x @| sum"), one("SUM(t.x)", false, "x"));
+    assert_eq!(sums("/t/*[::g = 3]::x @| mean"), one("AVG(t.x)", true, "x"));
     assert_eq!(sums("/t/*::x @| count"), vec![]);
     assert_eq!(sums("/t/*::x @| max"), vec![]);
     assert_eq!(sums("/t/* @| count"), vec![]);
@@ -1993,6 +2354,104 @@ fn sql_with_no_translation_is_not_a_syntax_error() {
     ));
 }
 
+/// What a statement may hold beside its words, and more SQL with no
+/// translation told by its name (the review of 2026-12-17,
+/// bridges-sql B-M1: "a refusal worded for another case, or as a
+/// syntax error"). A comment is no part of the statement; a number
+/// is read as SQL writes one; an alias needs no `AS`. A comment was
+/// "trailing SQL" or "arithmetic (the '/' operator)", `.3` "expected
+/// a value", an exponent "trailing SQL after the query ('e')", a
+/// bare alias "expected FROM".
+#[test]
+fn comments_numbers_and_aliases_are_read_as_sql_writes_them() {
+    use quarb::diagnostic::{CONSTRUCT_NOT_TRANSLATED, DISTINCT_NOT_TRANSLATED};
+    for (sql, query) in [
+        ("SELECT id FROM t -- the rows", "/t/* | ::id"),
+        (
+            "SELECT id -- the key\nFROM t WHERE n > 3",
+            "/t/*[::n > 3] | ::id",
+        ),
+        ("SELECT id /* c */ FROM t", "/t/* | ::id"),
+        ("SELECT id FROM t WHERE r = .3", "/t/*[::r = 0.3] | ::id"),
+        ("SELECT id FROM t WHERE r = 3e-1", "/t/*[::r = 3e-1] | ::id"),
+        (
+            "SELECT id FROM t WHERE r = 1.5E3",
+            "/t/*[::r = 1.5e3] | ::id",
+        ),
+        // a table's name before a column is no fraction
+        ("SELECT t.id FROM t WHERE t.n = 3", "/t/*[::n = 3] | ::id"),
+        ("SELECT id k FROM t", "/t/* | ::id"),
+        (
+            "SELECT id k, n m FROM t",
+            r#"/t/* | %("k" = ::id; "m" = ::n) @| #"#,
+        ),
+        ("SELECT COUNT(*) c FROM t", "/t/* @| count"),
+    ] {
+        assert_eq!(t(sql), query, "{sql}");
+    }
+    // the alias with its keyword and without are one translation
+    assert_eq!(
+        t("SELECT id k, n m FROM t"),
+        t("SELECT id AS k, n AS m FROM t")
+    );
+    for (sql, code, reason) in [
+        (
+            "SELECT id FROM t WHERE n = 0x0A",
+            CONSTRUCT_NOT_TRANSLATED,
+            "a hexadecimal literal ('0x0A'), which is a number in some dialects and bytes in \
+             others",
+        ),
+        (
+            "SELECT id FROM t WHERE n NOT BETWEEN 3 AND 10",
+            CONSTRUCT_NOT_TRANSLATED,
+            "the NOT BETWEEN predicate",
+        ),
+        (
+            "SELECT id FROM t ORDER BY n, id DESC",
+            CONSTRUCT_NOT_TRANSLATED,
+            "an ORDER BY of more than one key",
+        ),
+        (
+            "SELECT id FROM t WHERE (n, g) = (10, 'a')",
+            CONSTRUCT_NOT_TRANSLATED,
+            "a row value, '(a, b)', in a comparison",
+        ),
+        (
+            "SELECT id FROM t WHERE n > 1 - 3",
+            CONSTRUCT_NOT_TRANSLATED,
+            "arithmetic (the '-' operator)",
+        ),
+        (
+            "SELECT COUNT(DISTINCT n) FROM t",
+            DISTINCT_NOT_TRANSLATED,
+            "DISTINCT inside an aggregate",
+        ),
+    ] {
+        let e = quarb_sql::translate(sql).unwrap_err();
+        assert_eq!(
+            e.not_translated(),
+            Some((code, reason, false)),
+            "{sql}: {e}"
+        );
+    }
+    // what is no SQL is a syntax error still: a comment never
+    // closed, a letter after a number, an item missing
+    for sql in ["SELECT id /* never closed FROM t", "SELECT id, FROM t"] {
+        assert!(
+            matches!(
+                quarb_sql::translate(sql),
+                Err(quarb_sql::SqlError::Syntax(_))
+            ),
+            "{sql}"
+        );
+    }
+    // the negations that translate are as they were
+    assert_eq!(
+        t("SELECT id FROM t WHERE n NOT IN (1, 2)"),
+        "/t/*[::n != null && ::n != 1 && ::n != 2] | ::id"
+    );
+}
+
 /// One of the bridge's programs run on a query: whether it answered,
 /// what it wrote, what it told.
 fn program(exe: &str, args: &[&str]) -> (bool, String, String) {
@@ -2062,4 +2521,248 @@ fn two_texts_compared_say_nothing() {
         t("SELECT title FROM books WHERE pages = '512'"),
         "/books/*[::pages = \"512\"] | ::title"
     );
+}
+
+/// A strict plan over one table writes each of its columns under the
+/// table's name, in a statement and in a prefilter's condition (the
+/// review of 2026-12-17, bridges B-P1): a bare word is the
+/// database's own where it reads the word as a value
+/// (`current_date`, `user`), and the column of that name was the
+/// clock. The export prints a statement for a reader and keeps the
+/// bare names.
+#[test]
+fn a_plan_writes_a_column_under_its_table() {
+    use quarb_sql::{Dialect, TableQuoting};
+    for (q, sql) in [
+        (
+            "/log/* | ::current_date",
+            "SELECT log.current_date FROM log",
+        ),
+        (
+            "/log/*[::current_date = \"1321-09-14\"]::id",
+            "SELECT log.id FROM log WHERE log.current_date = '1321-09-14'",
+        ),
+        (
+            "/log/* | %(::id; ::current_time)",
+            "SELECT log.id, log.current_time FROM log",
+        ),
+        ("/log/*::qty @| max", "SELECT MAX(log.qty) FROM log"),
+        ("/log/* @| count", "SELECT COUNT(*) FROM log"),
+    ] {
+        assert_eq!(quarb_sql::pushdown(q, None).expect(q).sql, sql, "{q}");
+    }
+    // a join names each side as it always did
+    assert_eq!(
+        quarb_sql::pushdown(
+            "/emp/* <=> /dept/*[::id = $$0::dept] | %(::name; d = $$1::name)",
+            None
+        )
+        .expect("a join")
+        .sql,
+        "SELECT emp.name, dept.name AS d FROM emp JOIN dept ON dept.id = emp.dept"
+    );
+    // a prefilter's condition, and a JSON column in it
+    let partial = |q: &str| quarb_sql::partial_pushdown(q, Some(Dialect::Sqlite)).expect(q);
+    assert_eq!(
+        partial("/log/*[::current_date = \"1321-09-14\"] | :name").where_sql,
+        "log.current_date = '1321-09-14'"
+    );
+    assert_eq!(
+        partial("/orders/*[/payload/total:: > 150] | :name").where_sql,
+        "(json_valid(orders.payload) AND (json_extract(orders.payload, '$.total') > 150 OR \
+         json_type(orders.payload, '$.total') = 'text'))"
+    );
+    // the name is the table's as the door's fetch writes it: bare
+    // where the database reads the bare word as the quoted one
+    for (quoting, table, name) in [
+        (TableQuoting::Double, "books", "books"),
+        (TableQuoting::Double, "Books", "Books"),
+        (TableQuoting::Double, "odd name", "\"odd name\""),
+        (TableQuoting::Double, "order", "\"order\""),
+        (TableQuoting::DoubleLower, "books", "books"),
+        (TableQuoting::DoubleLower, "Books", "\"Books\""),
+        (TableQuoting::Backtick, "Books", "Books"),
+        (TableQuoting::Backtick, "odd name", "`odd name`"),
+        (TableQuoting::Bracket, "order", "[order]"),
+    ] {
+        assert_eq!(quoting.name(table), name, "{quoting:?} {table}");
+    }
+    assert_eq!(
+        quarb_sql::partial_pushdown_under(
+            "/Books/*[::pages > 300] | :name",
+            None,
+            true,
+            TableQuoting::DoubleLower
+        )
+        .expect("a prefilter")
+        .where_sql,
+        "\"Books\".pages > 300"
+    );
+    // the export keeps the bare names
+    assert_eq!(
+        export("/log/*[::qty > 3]::id").expect("an export").query,
+        "SELECT id FROM log WHERE qty > 3"
+    );
+}
+
+/// SQL Server's `AVG` over an integer column answers an integer, the
+/// sum divided as integers are; the engine's mean is a float. The
+/// plan asks the mean of the column as a float there, and writes it
+/// as ever for the dialects whose `AVG` keeps the fraction. (Found on
+/// 2026-12-18 by the SQLite fixture on the test databases: `/tracks/*
+/// | ::secs @| mean` answered 489 on SQL Server, 489.2857142857143 on
+/// the scan and on PostgreSQL, MySQL and Oracle.)
+#[test]
+fn a_mean_keeps_its_fraction_on_sql_server() {
+    use quarb_sql::Dialect;
+    let sql = |dialect| {
+        quarb_sql::pushdown("/tracks/* | ::secs @| mean", dialect)
+            .unwrap()
+            .sql
+    };
+    assert_eq!(
+        sql(Some(Dialect::Mssql)),
+        "SELECT AVG(CAST(tracks.secs AS FLOAT)) FROM tracks"
+    );
+    for dialect in [
+        None,
+        Some(Dialect::Sqlite),
+        Some(Dialect::Postgres),
+        Some(Dialect::MySql),
+        Some(Dialect::Oracle),
+    ] {
+        assert_eq!(sql(dialect), "SELECT AVG(tracks.secs) FROM tracks");
+    }
+    // the plan's record of the mean holds the text the statement has
+    let plan = quarb_sql::pushdown("/tracks/* | ::secs @| mean", Some(Dialect::Mssql)).unwrap();
+    assert!(
+        plan.sums.iter().all(|s| plan.sql.contains(&s.text)),
+        "{:?}",
+        plan.sums
+    );
+    // a sum is written as ever
+    assert_eq!(
+        quarb_sql::pushdown("/tracks/* | ::secs @| sum", Some(Dialect::Mssql))
+            .unwrap()
+            .sql,
+        "SELECT SUM(tracks.secs) FROM tracks"
+    );
+}
+
+/// The exporter tells the three differences SQL's dialects have
+/// among themselves, each in a note that names it (spec: the
+/// bridges, the tolerated differences): the place of a NULL key
+/// under ORDER BY, the case of LIKE, MIN and MAX of a text. It told
+/// the LIKE alone, and `/t/* @| sort_by(::n) | ::id` was written
+/// `ORDER BY n` with nothing said (the review of 2026-12-17,
+/// bridges-sql W-3).
+#[test]
+fn the_exporter_tells_the_three_differences_of_the_dialects() {
+    const ORDER: &str = "sort_by, top → ORDER BY: Quarb puts a null key last whichever way the \
+                         sort runs, and 'top' passes over one; SQLite and MySQL put a NULL first \
+                         and PostgreSQL last, each the other way under DESC";
+    const EXTREMES: &str = "min, max → MIN, MAX: of a text column SQL answers by its collation; \
+                            Quarb's min and max compare the values that read as numbers";
+    for (query, sql, note) in [
+        (
+            "/t/* @| sort_by(::n) | ::id",
+            "SELECT id FROM t ORDER BY n",
+            ORDER,
+        ),
+        (
+            "/t/* @| sort_by(::n) @| reverse | ::id",
+            "SELECT id FROM t ORDER BY n DESC",
+            ORDER,
+        ),
+        (
+            "/t/* @| top(3; ::n) | ::id",
+            "SELECT id FROM t ORDER BY n DESC LIMIT 3",
+            ORDER,
+        ),
+        ("/t/* | ::s @| max", "SELECT MAX(s) FROM t", EXTREMES),
+        ("/t/* | ::s @| min", "SELECT MIN(s) FROM t", EXTREMES),
+    ] {
+        let t = quarb_sql::export(query).unwrap();
+        assert_eq!(t.query, sql, "{query}");
+        assert_eq!(t.notes, [note], "{query}");
+    }
+    // a reducer that reads no extreme and a plain selection say nothing
+    for query in ["/t/* | ::n @| sum", "/t/* @| count", "/t/*[::n > 1]::id"] {
+        assert!(
+            quarb_sql::export(query).unwrap().notes.is_empty(),
+            "{query}"
+        );
+    }
+}
+
+/// The translators take their text alike (the review of 2026-12-17,
+/// bridges-sql W-6): the operand, or standard input where none is
+/// given, and a second operand is refused with the usage line.
+/// `jq2quarb` and `xpath2quarb` read no standard input and answered
+/// the usage line for it; `sql2quarb` passed over a second operand
+/// in silence.
+#[test]
+fn the_programs_take_an_operand_or_standard_input() {
+    use std::io::Write;
+    let piped = |exe: &str, text: &str| -> (Option<i32>, String) {
+        let mut child = std::process::Command::new(exe)
+            .env("QUARB_LOCALE", "C")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let two = |exe: &str, a: &str, b: &str| -> (Option<i32>, String, String) {
+        let out = std::process::Command::new(exe)
+            .args([a, b])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    for (exe, text, written, usage, second) in [
+        (
+            env!("CARGO_BIN_EXE_sql2quarb"),
+            "SELECT id FROM t",
+            "/t/* | ::id\n",
+            "usage: sql2quarb [--lenient] [STATEMENT]",
+            "SELECT n FROM t",
+        ),
+        (
+            env!("CARGO_BIN_EXE_quarb2sql"),
+            "/t/* | ::id",
+            "SELECT id FROM t\n",
+            "usage: quarb2sql [--lenient] [QUERY]",
+            "/t/* @| count",
+        ),
+    ] {
+        // the operand, and the same text on standard input with the
+        // line break a shell closes it with
+        let (ok, out, _) = program(exe, &[text]);
+        assert!(ok, "{exe}");
+        assert_eq!(out, written, "{exe}");
+        assert_eq!(
+            piped(exe, &format!("{text}\n")),
+            (Some(0), written.to_string()),
+            "{exe}"
+        );
+        // a second operand
+        let (code, out, err) = two(exe, text, second);
+        assert_eq!(code, Some(2), "{exe}");
+        assert_eq!(out, "", "{exe}");
+        assert_eq!(err, format!("{usage}\n"), "{exe}");
+    }
 }

@@ -17,7 +17,7 @@
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use quarb::{AstAdapter, NodeId, QueryResult};
+use quarb::{ArborAdapter, NodeId, QueryResult};
 use quarb_maildir::MaildirAdapter;
 use std::path::PathBuf;
 
@@ -222,9 +222,11 @@ fn main() -> std::process::ExitCode {
     };
     // (the one teller: an engine error under a context, "opening
     // mailbox", is its line too, the context in front of the message)
+    // (through the mask, both ways: a mailbox's address holds a
+    // password, and a context or a driver's words may quote it)
     match quarb::diagnostic::told(e.as_ref()) {
-        Some(line) => eprintln!("{line}"),
-        None => eprintln!("Error: {e:?}"),
+        Some(line) => eprintln!("{}", quarb::target::masked(&line)),
+        None => eprintln!("Error: {}", quarb::target::masked(&format!("{e:?}"))),
     }
     std::process::ExitCode::FAILURE
 }
@@ -378,10 +380,22 @@ fn run() -> anyhow::Result<()> {
                 now: Some((since.as_secs() as i64, since.subsec_nanos())),
                 ..Default::default()
             };
-            match quarb::Query::parse_with(&q, &quarb::Defs::default(), &a, &run)?
-                .run(&a, &run)?
-                .result
-            {
+            let out =
+                quarb::Query::parse_with(&q, &quarb::Defs::default(), &a, &run)?.run(&a, &run)?;
+            // What the run tells beside its answer, as `qua` tells it
+            // at its own default level: the errors and the warnings,
+            // on standard error, after the answer. (The outcome's
+            // result alone was taken: `qm query '= %(a = 1) | :b'`
+            // printed an empty line and no word, where `qua` prints
+            // null and the warning UNKNOWN_FIELD. The review of
+            // 2026-12-17, frontends W5.)
+            let told: Vec<String> = quarb::take_at_mount()
+                .into_iter()
+                .chain(out.diagnostics)
+                .filter(|d| d.severity.shown_at(quarb::Severity::Warning))
+                .map(|d| quarb::target::masked(&d.to_string()).into_owned())
+                .collect();
+            match out.result {
                 QueryResult::Values(vs) => {
                     for v in vs {
                         println!("{v}");
@@ -392,6 +406,9 @@ fn run() -> anyhow::Result<()> {
                         println!("{}", a.locator(n));
                     }
                 }
+            }
+            for line in told {
+                eprintln!("{line}");
             }
         }
     }

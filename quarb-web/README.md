@@ -25,8 +25,8 @@ The prefix `web:` stands before a directory of built pages or an
 archive of one. The root holds `sites`, a site holds `pages`, and
 the pages stand there as on the disk. A hyperlink in a page's body
 is the edge `->link` to the page it names, and `<-link` walks it
-back. A page carries `::path`, `::title`, `::in-degree`,
-`::out-degree`, `::redlinks` and `::pagerank`, and a page that
+back. A page carries `::path`, `::title`, `:::in-degree`,
+`:::out-degree`, `:::redlinks` and `:::pagerank`, and a page that
 nothing links to carries the trait `<orphan>`. The third query
 above finds a paragraph anywhere on the site and goes up to its
 page with `\\?page`.

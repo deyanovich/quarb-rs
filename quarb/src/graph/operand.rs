@@ -9,7 +9,7 @@ use super::*;
 /// value's own, several as a list, a node result the nodes'.
 pub(crate) fn subcontext_traced(
     body: &Query,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     trace: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
@@ -53,7 +53,7 @@ pub(crate) fn subcontext_traced(
 
 /// A node's default scalar (its name), used when an aggregation runs
 /// over an unprojected context.
-pub(crate) fn node_scalar(adapter: &impl AstAdapter, node: NodeId) -> Value {
+pub(crate) fn node_scalar(adapter: &impl ArborAdapter, node: NodeId) -> Value {
     adapter.name(node).map_or(Value::Null, Value::Str)
 }
 
@@ -64,7 +64,7 @@ pub(crate) fn node_scalar(adapter: &impl AstAdapter, node: NodeId) -> Value {
 /// members cleared (a path reads the node, not the group), deduped.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rel_nodes(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     steps: &[PathElem],
     anchor: &Anchor,
@@ -73,6 +73,10 @@ pub(crate) fn rel_nodes(
     scope: Scope<'_, GraphExt>,
     node_level: bool,
 ) -> Vec<NodeId> {
+    // (the root in a run that has no source is no node)
+    if crate::graph::navigate::rootless(anchor, steps) {
+        return Vec::new();
+    }
     rel_taking(
         adapter,
         node,
@@ -93,7 +97,7 @@ pub(crate) fn rel_nodes(
 /// aside for the walk and gone when the walk returns.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rel_arrived_captured(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     steps: &[PathElem],
     anchor: &Anchor,
@@ -102,6 +106,15 @@ pub(crate) fn rel_arrived_captured(
     scope: Scope<'_, GraphExt>,
     node_level: bool,
 ) -> Vec<(GraphExt, Option<crate::pipeline::Captured>)> {
+    // The placeholder of a head met as an operand, in a run that has
+    // no source: the commands after it run on a thread that stands
+    // on no node, as the head's own thread does.
+    if crate::graph::navigate::rootless(anchor, steps) {
+        let mut at = GraphExt::continuing(adapter.root());
+        at.unplaced = true;
+        at.head = true;
+        return vec![(at, None)];
+    }
     rel_taking(
         adapter,
         node,
@@ -112,7 +125,7 @@ pub(crate) fn rel_arrived_captured(
         scope,
         node_level,
         |e| {
-            let captured = crate::pipeline::with_run(|s| s.walk_captures.get(&e.node).cloned());
+            let captured = e.captured.as_deref().cloned();
             (e, captured)
         },
     )
@@ -123,7 +136,7 @@ pub(crate) fn rel_arrived_captured(
 /// read, the arrivals for an operand's pipe, one list either way.
 #[allow(clippy::too_many_arguments)]
 fn rel_taking<T>(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     steps: &[PathElem],
     anchor: &Anchor,
@@ -139,6 +152,11 @@ fn rel_taking<T>(
         bound
     };
     let mut nodes = Vec::new();
+    // (a path in a query that opens with an expression head: no
+    // source, nothing to start from, the run refused)
+    if crate::graph::navigate::refused_without_source(anchor, steps) {
+        return nodes;
+    }
     let inner = Scope {
         members: &[],
         ..scope
@@ -168,7 +186,7 @@ fn rel_taking<T>(
 /// reference, the invoking position — deduplicated, in
 /// walk order. The node side of the cross-thread read.
 pub(crate) fn operand_nodes(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     at: &Operand,
     trace: &Trace,
@@ -257,7 +275,7 @@ fn at_witness<'a>(scope: Scope<'a, GraphExt>, bound: &'a [Option<NodeId>]) -> Sc
 }
 
 pub(crate) fn eval_operand_at(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     operand: &Operand,
     trace: &Trace,
@@ -269,7 +287,7 @@ pub(crate) fn eval_operand_at(
 }
 
 pub(crate) fn operand_value_at(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     expr: &Operand,
     trace: &Trace,
@@ -281,7 +299,7 @@ pub(crate) fn operand_value_at(
 }
 
 pub(crate) fn eval_pred_expr_at(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     e: &PredExpr,
     trace: &Trace,
@@ -303,7 +321,7 @@ pub(crate) fn eval_pred_expr_at(
 /// 2026-11-10; see `eval_join_condition`). `nulls` carries what the
 /// reading met of a `!=` on a null key, and which reading it is.
 pub(crate) fn eval_join_condition_at<'a>(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     e: &'a PredExpr,
     trace: &Trace,

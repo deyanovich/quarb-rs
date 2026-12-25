@@ -240,7 +240,7 @@ fn an_array_function_after_an_iterated_path_is_per_element() {
     // one array: as before
     assert_eq!(
         quarb_jq::translate(".nums | add").unwrap().query,
-        "/nums/*:: @| sum"
+        "/nums/*:: @| @ | (\"text\" <<= ($_ $| type) ? ($_ | join(\"\")) : ($_ | sum))"
     );
     assert_eq!(values(".nums | add"), vec!["14"]);
 }
@@ -277,4 +277,46 @@ fn jq_with_no_translation_is_not_a_syntax_error() {
         quarb_jq::translate(".a ~ 1"),
         Err(quarb_jq::JqError::Syntax(..))
     ));
+}
+
+/// More valid jq with no translation, told by its name (the review
+/// of 2026-12-17, bridges-sql B-M1). Each was a syntax error, three
+/// of them "at offset 0": a filter in parentheses, a literal as a
+/// filter, a comparison outside `select`, a function of two
+/// arguments. A place where no jq stands is a syntax error still,
+/// and names where it stands.
+#[test]
+fn more_jq_with_no_translation_is_told_by_its_name() {
+    use quarb::diagnostic::{CONSTRUCT_NOT_TRANSLATED, FUNCTION_NOT_TRANSLATED};
+    for (jq, code, reason) in [
+        (
+            ".books[] | (.tags | length)",
+            CONSTRUCT_NOT_TRANSLATED,
+            "a filter in parentheses where a step or a function is read",
+        ),
+        (
+            r#".a | "x""#,
+            CONSTRUCT_NOT_TRANSLATED,
+            "a literal as a filter (it answers the literal once for each input)",
+        ),
+        (
+            ".books | length > 3",
+            CONSTRUCT_NOT_TRANSLATED,
+            "a comparison outside select (the '>' operator: it answers true or false for each \
+             input)",
+        ),
+        (
+            r#"select(any(.tags[]; . == "verse"))"#,
+            FUNCTION_NOT_TRANSLATED,
+            "a function of more than one argument (the ';' between them)",
+        ),
+    ] {
+        let e = quarb_jq::translate(jq).unwrap_err();
+        assert_eq!(e.not_translated(), Some((code, reason, false)), "{jq}: {e}");
+    }
+    let e = quarb_jq::translate(".a | )").unwrap_err();
+    assert!(
+        matches!(e, quarb_jq::JqError::Syntax(5, _)),
+        "the offset of what stands there: {e}"
+    );
 }

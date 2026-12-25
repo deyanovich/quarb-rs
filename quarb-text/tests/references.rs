@@ -5,7 +5,7 @@
 //! `cit` nodes resolved against them; a paragraph that is no
 //! reference stays prose.
 
-use quarb::{AstAdapter, QueryResult};
+use quarb::{ArborAdapter, QueryResult};
 use quarb_text::{Block, Container, TextModel};
 
 fn values(m: &TextModel, q: &str) -> Vec<String> {

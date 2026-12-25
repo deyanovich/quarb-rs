@@ -111,3 +111,45 @@ fn the_streamed_table_answers_as_the_thread_path() {
         "#(@(x; y; z);\n  %(2; \"q\"; null);\n  %(3; null; true))"
     );
 }
+
+/// The streamed count and the streamed table take the walk's own
+/// steps (the review of 2026-12-17, graph R1 and B4): the step onto
+/// a text a node holds as a property, read under a notation (spec:
+/// Grafting, "A step that names what holds the text under a notation
+/// reaches a text the node holds as a property where no child of the
+/// name stands"). They walked by a copy of the steps that listed
+/// children alone: `/row/payload<json> @| count` answered 0 in
+/// silence where the collected form answers the cells that parse and
+/// tells the others.
+#[test]
+fn the_streamed_forms_step_onto_a_property_under_a_notation() {
+    let d = fixture();
+    std::fs::write(
+        d.join("p.csv"),
+        "id,payload\n1,\"{\"\"k\"\": 1}\"\n2,\"{\"\"k\"\": 2}\"\n3,plain\n",
+    )
+    .unwrap();
+    for (streamed, collected) in [
+        (
+            "/row/payload<json> @| count",
+            "/row/payload<json> | 1 @| count",
+        ),
+        (
+            "/row/payload<json>/k @| count",
+            "/row/payload<json>/k | 1 @| count",
+        ),
+        ("/row/payload<json> @| #", "/row/payload<json> | % @| #"),
+    ] {
+        let s = qua(&d, &[streamed, "p.csv"]);
+        let c = qua(&d, &[collected, "p.csv"]);
+        assert!(s.2, "{streamed}: {}", s.1);
+        assert_eq!((&s.0, &s.1), (&c.0, &c.1), "{streamed}");
+        assert!(s.1.contains("NOT_IN_NOTATION"), "{streamed}: {}", s.1);
+    }
+    assert_eq!(qua(&d, &["/row/payload<json> @| count", "p.csv"]).0, "2");
+    assert_eq!(
+        qua(&d, &["/row/payload<json> @| #", "p.csv"]).0,
+        "#(@(k);\n  %(1);\n  %(2))"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

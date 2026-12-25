@@ -41,7 +41,7 @@ const fn op(name: &'static str, doc: &'static str, required: bool) -> OperandSpe
 
 const CHILDREN: OperandSpec = op(
     "...",
-    "the children, each a quarq (a node answered, a constructor's answer, a q(…) literal)",
+    "the children, each a quarq (a node answered, a constructor's result, a q(…) literal)",
     false,
 );
 
@@ -526,11 +526,20 @@ impl Form {
             "session-push" => Form::Command(Command::SessionPush(String::new())),
             "trait" => Form::Trait(crate::syntax::ast::TraitClause { alts: Vec::new() }),
             "predicate" => Form::Predicate(Predicate::Expr(truthy())),
-            "compare" => Form::PredExpr(PredExpr::Compare(null(), CmpOp::Eq, null())),
+            "compare" => Form::PredExpr(PredExpr::Compare(
+                null(),
+                CmpOp::Eq,
+                null(),
+                crate::syntax::ast::Site::default(),
+            )),
             "and" => Form::PredExpr(PredExpr::And(Box::new(truthy()), Box::new(truthy()))),
             "or" => Form::PredExpr(PredExpr::Or(Box::new(truthy()), Box::new(truthy()))),
             "not" => Form::PredExpr(PredExpr::Not(Box::new(truthy()))),
-            "chain" => Form::PredExpr(PredExpr::Chain(Vec::new(), Vec::new())),
+            "chain" => Form::PredExpr(PredExpr::Chain(
+                Vec::new(),
+                Vec::new(),
+                crate::syntax::ast::Site::default(),
+            )),
             "literal" => Form::Operand(null()),
             "projection" => Form::Projection(Projection::Property(None)),
             "path" => Form::Operand(Operand::Rel {
@@ -743,12 +752,17 @@ impl Form {
                     Form::Predicate(positional)
                 }
             },
-            Form::PredExpr(PredExpr::Compare(_, op, _)) => {
+            Form::PredExpr(PredExpr::Compare(_, op, _, _)) => {
                 count(2, "two operands")?;
                 let mut it = children.into_iter();
                 let l = it.next().expect("two").into_operand()?;
                 let r = it.next().expect("two").into_operand()?;
-                Form::PredExpr(PredExpr::Compare(l, op, r))
+                Form::PredExpr(PredExpr::Compare(
+                    l,
+                    op,
+                    r,
+                    crate::syntax::ast::Site::fresh(1),
+                ))
             }
             Form::PredExpr(PredExpr::And(..)) | Form::PredExpr(PredExpr::Or(..)) => {
                 count(2, "two conditions")?;
@@ -767,7 +781,7 @@ impl Form {
                     as_pred_expr(c).map_err(|c| cannot(&c))?,
                 )))
             }
-            Form::PredExpr(PredExpr::Chain(_, ops)) => {
+            Form::PredExpr(PredExpr::Chain(_, ops, _)) => {
                 if children.len() != ops.len() + 1 {
                     return Err(format!(
                         "a chain node over {} operators holds {} operands; {} given",
@@ -780,7 +794,8 @@ impl Form {
                     .into_iter()
                     .map(Form::into_operand)
                     .collect::<Result<Vec<_>, _>>()?;
-                Form::PredExpr(PredExpr::Chain(operands, ops))
+                let site = crate::syntax::ast::Site::fresh(ops.len());
+                Form::PredExpr(PredExpr::Chain(operands, ops, site))
             }
             Form::PredExpr(PredExpr::Truthy(_)) => {
                 count(1, "one operand")?;

@@ -77,9 +77,23 @@ fn novisad() -> serde_json::Value {
     )
 }
 
+/// A vertex whose id holds a colon, as an application that names
+/// its vertices by kind writes one.
+fn homer() -> serde_json::Value {
+    vertex(
+        "poet:homer",
+        "Poet",
+        serde_json::json!({"name": "Homer", "work": "Iliad"}),
+    )
+}
+
 fn answer(query: &str) -> String {
     let q = query.replace('`', "");
-    if q.contains("MATCH (m:Person)") && q.contains("count(m)") {
+    if q.contains("MATCH (m:Poet)") && q.contains("count(m)") {
+        results(vec![serde_json::json!({"c": 1})])
+    } else if q.contains("MATCH (m:Poet)") {
+        results(vec![serde_json::json!({"m": homer()})])
+    } else if q.contains("MATCH (m:Person)") && q.contains("count(m)") {
         results(vec![serde_json::json!({"c": 2})])
     } else if q.contains("MATCH (m:Person)") && q.contains("WHERE") && q.contains("Ada") {
         results(vec![serde_json::json!({"m": ada()})])
@@ -159,7 +173,7 @@ fn serve(listener: TcpListener) {
         let body = String::from_utf8_lossy(&buf[headers_end..]).into_owned();
 
         let resp = if first.starts_with("GET /propertygraph/statistics/summary") {
-            r#"{"status":"200 OK","payload":{"graphSummary":{"nodeLabels":["City","Person"],"edgeLabels":["LIVES_IN","MENTORS"]}}}"#
+            r#"{"status":"200 OK","payload":{"graphSummary":{"nodeLabels":["City","Person","Poet"],"edgeLabels":["LIVES_IN","MENTORS"]}}}"#
                 .to_string()
         } else if first.starts_with("POST /openCypher") {
             let query = body
@@ -201,7 +215,7 @@ fn bottled_neptune() {
     .unwrap();
 
     // Catalog via the summary API.
-    assert_eq!(values(&a, "/*:name"), ["City", "Person"]);
+    assert_eq!(values(&a, "/*:name"), ["City", "Person", "Poet"]);
     assert_eq!(values(&a, "/Person:::n-rows"), ["2"]);
 
     // ?key= names nodes; properties project.
@@ -219,6 +233,14 @@ fn bottled_neptune() {
 
     // Hinted resolution against the ?key= property.
     assert_eq!(values(&a, "/Person/Ada::city-->City::country"), ["NO"]);
+
+    // A vertex's identifier is its `~id`, one step, written as a
+    // step writes a name: bare where a bare step spells it, in
+    // quotes where it holds a colon (the user's ruling of
+    // 2026-12-23, L123). The second was `poet:homer` until 0.80.
+    assert_eq!(values(&a, "/Person/Ada | :dpid"), ["p1"]);
+    assert_eq!(values(&a, "/Poet/Homer::work"), ["Iliad"]);
+    assert_eq!(values(&a, "/Poet/Homer | :dpid"), [r#""poet:homer""#]);
 
     drop(a);
     drop(handle);

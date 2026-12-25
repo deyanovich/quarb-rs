@@ -159,8 +159,8 @@ fn a_membership_criterion_belongs_to_a_node_constructor() {
 fn an_aliased_node_forwards_base_provenance() {
     let a = ops(MODEL);
     // An aliased node IS its base row under a role: it answers the
-    // base's provenance (none here — sqlite records none), never a
-    // model:/ derivation stamp.
+    // base's provenance (none here — sqlite records none), as its
+    // base row answers it.
     assert_eq!(values(&a, "/deploys/deploy[::rev = 'b2']:source"), vec![""]);
 }
 
@@ -172,7 +172,7 @@ fn an_aliased_node_forwards_base_provenance() {
 /// with foreign keys, a declared reference and a relation.
 #[test]
 fn a_one_label_read_under_a_model_is_the_whole_reads_share() {
-    use quarb::AstAdapter;
+    use quarb::ArborAdapter;
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
         r#"

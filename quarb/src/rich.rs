@@ -99,9 +99,9 @@ pub fn html_of(
                 &cell_text,
             ))
         }
-        // a list of records: the record grid
+        // a list of records: the record grid, as `pretty` draws it
         [Value::List(items)] if items.iter().all(|i| matches!(i, Value::Record(_))) => {
-            Some(table_html(items, None, &cell_text))
+            Some(crate::value::table::table_html_plain(items, None))
         }
         // a list of scalars, or a stream of them: one row across
         [Value::List(inner)] if inner.iter().all(is_scalar) => {
@@ -126,6 +126,9 @@ fn cell_text(v: &Value) -> String {
     match v {
         Value::Str(s) => s.clone(),
         Value::Float(f) => crate::value::pretty_float(*f, 6),
+        // (a built-in currency with the decimals of its minor unit,
+        // as `pretty` draws it)
+        Value::Quantity { .. } => crate::value::quantity::currency_filled(v, v.display_form(), '.'),
         other => other.display_form(),
     }
 }
@@ -184,31 +187,30 @@ pub fn table_grid(t: &Table) -> String {
         out.push_str("</th>");
     }
     out.push_str("</tr>\n</thead>\n<tbody>\n");
-    for i in 0..t.n_rows() {
+    // the columns that the grid of `pretty` aligns, numbers and
+    // quantities of one unit mark under mark
+    let rows: Vec<Vec<Value>> = (0..t.n_rows())
+        .map(|i| (0..width).map(|j| t.cell(i, j)).collect())
+        .collect();
+    let aligned = crate::value::table::aligned_columns(&rows, width, &cell_text, None, None);
+    for (i, row) in rows.iter().enumerate() {
         out.push_str("<tr>");
-        for j in 0..width {
-            let v = t.cell(i, j);
-            let mut classes: Vec<&str> = Vec::new();
-            if j < t.index {
-                classes.push("index");
-            }
-            match &v {
-                Value::Null => {
-                    classes.push("null");
-                    out.push_str(&format!("<td class=\"{}\"></td>", classes.join(" ")));
-                }
+        for (j, v) in row.iter().enumerate() {
+            let index = if j < t.index { "index" } else { "" };
+            match v {
+                Value::Null if index.is_empty() => out.push_str("<td class=\"null\"></td>"),
+                Value::Null => out.push_str("<td class=\"index null\"></td>"),
                 other => {
-                    let c = cell_class(other);
-                    if !c.is_empty() {
-                        classes.push(c);
-                    }
-                    if classes.is_empty() {
-                        out.push_str("<td>");
-                    } else {
-                        out.push_str(&format!("<td class=\"{}\">", classes.join(" ")));
-                    }
-                    out.push_str(&escape(&cell_text(other)));
-                    out.push_str("</td>");
+                    let class = match aligned[j].right {
+                        true => "num",
+                        false => cell_class(other),
+                    };
+                    crate::value::table::push_cell(
+                        &mut out,
+                        &[index, class],
+                        aligned[j].text(i),
+                        &|| cell_text(other),
+                    );
                 }
             }
         }

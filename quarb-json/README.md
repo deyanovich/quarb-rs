@@ -34,10 +34,12 @@ $ qua "/shelves/2/keeper::'\$ref'--> | %(::name; ::since)" library.json
 
 The file is at <https://data.quarb.org/adapters/library.json>.
 
-Ordinals count from one, and the root has no name. A node's trait
-is its JSON type: `<object>`, `<array>`, `<string>`, `<number>`,
-`<boolean>` or `<null>`, the last four with `<scalar>` beside it.
-`:::type` and `:::length` are metadata. A property named `$ref`
+Ordinals count from one, and the root has no name. A scalar's trait
+is its JSON type, `<string>`, `<number>`, `<boolean>` or `<null>`,
+with `<scalar>` beside it, and an array's is `<list>`. An object
+carries no trait: its `:kind` is `node`, and `<!*>` selects it.
+`:::type` and `:::length` are metadata, and `:::type` answers
+`object` and `array` for the two containers. A property named `$ref`
 holds a JSON Pointer, and the resolution arrow `-->` follows it. A
 `.jsonl` or `.ndjson` file is JSON Lines, its lines the children of
 the root. The prefix `json2:` takes the property reading: objects

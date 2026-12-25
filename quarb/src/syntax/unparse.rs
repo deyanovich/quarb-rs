@@ -37,6 +37,13 @@ pub fn unparse(query: &Query) -> String {
         }
         return out;
     }
+    // The head whose expression is left out, `= .f(0) | …`: its
+    // first command stands after the sign with no pipe of its own
+    // (the user's ruling of 2026-12-18, AS169). It printed
+    // `^ | .f(0) | …`, the query that stands at the root.
+    if query.head && query.correlations.is_empty() && !query.pipeline.is_empty() {
+        return format!("= {}", headless(&query.pipeline));
+    }
     // (A projector glued to a path, `//x:%(::a)`,
     // `/plays/*::("title")`, is the first command of the pipeline
     // since AS177 and prints after the pipe, `//x | %(::a)`. While
@@ -64,7 +71,9 @@ pub fn unparse(query: &Query) -> String {
         return headless(&query.pipeline);
     }
     // `session(--pretty=always) | …` — the session command heads the
-    // query on the root (draft 166), its words bare
+    // query on the root (draft 166), its words bare, its settings
+    // with a space between them as every command's options have
+    // (L125)
     if let [branch] = query.branches.as_slice()
         && branch.steps.is_empty()
         && branch.projection.is_none()
@@ -96,7 +105,7 @@ pub fn unparse(query: &Query) -> String {
         let mut out = if opts.is_empty() {
             "session".to_string()
         } else {
-            format!("session({})", opts.join("; "))
+            format!("session({})", opts.join(" "))
         };
         for command_ast in rest {
             out.push(' ');
@@ -151,7 +160,7 @@ pub(crate) fn branch(b: &Branch) -> String {
     // so they reprint whenever set.
     let mut out = String::new();
     if !universal_head(&b.anchor, &b.steps) {
-        out.push_str(&anchor(&b.anchor));
+        out.push_str(&anchor_before(&b.anchor, &b.steps));
     }
     for e in &b.steps {
         glue(&mut out, &elem(e));
@@ -236,6 +245,32 @@ fn universal_head(a: &crate::syntax::ast::Anchor, steps: &[PathElem]) -> bool {
             steps.first(),
             Some(PathElem::Step(s)) if matches!(s.axis, crate::syntax::ast::Axis::Universal)
         )
+}
+
+/// An anchor before its steps. The root's `^` and a parent step's
+/// `\` written together are the metadata step, and with the
+/// ancestors' `\\` a spelling that is refused, so a path that
+/// climbs from the root keeps a space between the two: `^ \name`,
+/// which reaches nothing, as the root has no parent (spec: the
+/// Metadata Step, "the parent operator means nothing after the
+/// anchor").
+///
+/// (They were written together: `^ \footnote` and `^/..` printed
+/// `^\footnote` and `^\`, the first another query with another
+/// answer and the second one that does not parse. The review of
+/// 2026-12-17, syntax B3.)
+fn anchor_before(a: &crate::syntax::ast::Anchor, steps: &[PathElem]) -> String {
+    use crate::syntax::ast::{Anchor, Axis};
+    let mut out = anchor(a);
+    if matches!(a, Anchor::Root)
+        && matches!(
+            steps.first(),
+            Some(PathElem::Step(s)) if matches!(s.axis, Axis::Parent | Axis::Ancestor(_))
+        )
+    {
+        out.push(' ');
+    }
+    out
 }
 
 /// An anchor's canonical spelling; empty for the default.
@@ -330,9 +365,14 @@ pub(crate) fn group(g: &Group) -> String {
         quant.push_str(&quant_text(q));
     }
     let preds: String = g.predicates.iter().map(predicate).collect();
+    // (a group whose first alternative is a path with a regex literal
+    // after it takes the space that keeps `(/` from opening one, as
+    // a parenthesis around an operand does: [`needs_gap`])
+    let inner = alts.join("|");
+    let gap = if path_before_a_regex(&inner) { " " } else { "" };
     format!(
-        "({}){}{}{}{}",
-        alts.join("|"),
+        "({gap}{}){}{}{}{}",
+        inner,
         quant,
         trait_suffix(&g.traits),
         preds,
@@ -829,7 +869,7 @@ pub(crate) fn pred_expr(e: &PredExpr) -> String {
             PredExpr::Truthy(_) | PredExpr::Not(_) => format!("!{}", pred_expr(a)),
             _ => format!("!{}", parens(&pred_expr(a))),
         },
-        PredExpr::Compare(l, op, r) => {
+        PredExpr::Compare(l, op, r, _) => {
             // a side that is a coalescence keeps its parentheses: `??`
             // holds looser than a comparison, so `(::m ?? "-") = "-"`
             // printed as `::m ?? "-" = "-"`, which does not read back
@@ -876,7 +916,7 @@ pub(crate) fn pred_expr(e: &PredExpr) -> String {
         // `(1 < (null ?? 2) < 3)` printed `1 < null ?? 2 < 3`, which
         // answers otherwise, and `[(::zz ?? ::n)]` printed a bracket
         // that is not read)
-        PredExpr::Chain(operands, ops) => {
+        PredExpr::Chain(operands, ops, _) => {
             let mut out = held(&operands[0], ARITH);
             for (op, o) in ops.iter().zip(&operands[1..]) {
                 out.push(' ');
@@ -920,6 +960,20 @@ fn needs_gap(inner: &str) -> bool {
         // node-id anchor (`[( (!::x) ?? true)]` printed without the
         // space did not read back)
         || inner.starts_with("(!")
+        || path_before_a_regex(inner)
+}
+
+/// A path that opens a parenthesis with a regex literal anywhere
+/// after it: `(/` to the regex's own `/)` would lex as one regex
+/// literal, and a space after the parenthesis keeps the path a
+/// path. (The rule stood in the piped operand's arm alone and looked
+/// at its head: a comparison, a null default, a concatenation, a
+/// conditional, a command's expression and a path group over such a
+/// path printed without the space and did not read back. The review
+/// of 2026-12-17, syntax B10.) The parentheses written by hand ask
+/// this alone, so their canonical text moves nowhere else.
+fn path_before_a_regex(inner: &str) -> bool {
+    inner.starts_with('/') && inner.contains("/)")
 }
 
 /// `#(--width=3)` / `#(--header=@(a; b; c))` — the reshape's
@@ -1032,7 +1086,7 @@ fn operand_in(o: &Operand) -> String {
         } => {
             let mut out = String::new();
             if !universal_head(a, steps) {
-                out.push_str(&anchor(a));
+                out.push_str(&anchor_before(a, steps));
             }
             for e in steps {
                 glue(&mut out, &elem(e));
@@ -1556,19 +1610,22 @@ fn operand_in(o: &Operand) -> String {
             // would lex as one regex literal from `(/` to the regex's
             // own `/)`: a space after the parenthesis keeps the path
             // a path
-            let open = if head.starts_with('/') && head.contains("/)") {
-                "( "
-            } else {
-                "("
-            };
-            format!("{open}{head} {})", tail.join(" "))
+            // (the regex may stand in the tail: the whole text is
+            // asked)
+            let inner = format!("{head} {}", tail.join(" "));
+            let gap = if path_before_a_regex(&inner) { " " } else { "" };
+            format!("({gap}{inner})")
         }
-        Operand::Cond { cond, then, other } => format!(
-            "({} ? {} : {})",
-            pred_expr(cond),
-            operand(then),
-            operand(other)
-        ),
+        Operand::Cond { cond, then, other } => {
+            let inner = format!(
+                "{} ? {} : {}",
+                pred_expr(cond),
+                operand(then),
+                operand(other)
+            );
+            let gap = if path_before_a_regex(&inner) { " " } else { "" };
+            format!("({gap}{inner})")
+        }
         Operand::ThreadOrdinal => "$THREAD".to_string(),
         Operand::GroupOrdinal => "$thread".to_string(),
         Operand::ThreadCount => "$NTHREADS".to_string(),
@@ -1938,7 +1995,7 @@ fn opener_text(e: &Operand) -> Option<String> {
     }
     let on_the_topic = |p: &PredExpr| match first(p) {
         PredExpr::Compare(l, ..) => matches!(l, Operand::Topic),
-        PredExpr::Chain(operands, _) => matches!(operands.first(), Some(Operand::Topic)),
+        PredExpr::Chain(operands, _, _) => matches!(operands.first(), Some(Operand::Topic)),
         _ => false,
     };
     let text = match e {
@@ -2171,7 +2228,10 @@ pub(crate) fn command(st: &Command) -> String {
             if delimited {
                 format!("| {text}")
             } else {
-                format!("| ({text})")
+                // (a path here with a regex after it takes the
+                // space that keeps it a path)
+                let gap = if path_before_a_regex(&text) { " " } else { "" };
+                format!("| ({gap}{text})")
             }
         }
         Command::ExprPush { name, expr } => match name {

@@ -58,6 +58,18 @@ fn a_line_is_read_once_for_every_host() {
     );
     assert_eq!(line("remount"), Read::Remount);
     assert_eq!(line("remount;"), Read::Remount);
+    // any other statement of the model grammar is a model cell (the
+    // user's ruling of 2026-12-22, IM107), and a path whose first
+    // step bears such a word is a query
+    assert_eq!(
+        line("unit cubit = 0.45 m;"),
+        Read::Model("unit cubit = 0.45 m;".to_string())
+    );
+    assert_eq!(
+        line("ref /books/*::author --> /authors/row[::name = $];"),
+        Read::Model("ref /books/*::author --> /authors/row[::name = $];".to_string())
+    );
+    assert_eq!(line("/unit::x"), query("/unit::x", false));
     assert_eq!(
         line("unmount books authors;"),
         Read::Unmount(vec!["books".to_string(), "authors".to_string()])

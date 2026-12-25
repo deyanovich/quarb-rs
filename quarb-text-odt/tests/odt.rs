@@ -10,7 +10,7 @@
 
 use std::io::Write;
 
-use quarb::{AstAdapter, QueryResult};
+use quarb::{ArborAdapter, QueryResult};
 use quarb_text::Block;
 use quarb_text_odt::{blocks, declares_text, parse};
 
@@ -207,6 +207,24 @@ fn outline_levels_come_from_the_style_chain() {
     assert_eq!(b.len(), 7);
 }
 
+/// The spaces a `text:s` counts are one space of the paragraph,
+/// whatever the count, and none for a count of zero. (They were
+/// written out before they were folded: a count of a thousand
+/// million was a gigabyte asked of the machine, and the count below,
+/// past what a text may hold, ended the process on a panic. The
+/// review of 2026-12-17.)
+#[test]
+fn a_count_of_spaces_sizes_nothing() {
+    let body = r#"<text:p>Sing,<text:s/>goddess,<text:s text:c="3"/>the<text:s text:c="0"/>wrath<text:s text:c="18446744073709551615"/>of<text:s text:c="4000000000"/>Achilles</text:p>"#;
+    let b = blocks(&package(&content(body), &styles(""), None)).unwrap();
+    assert_eq!(b.len(), 1);
+    assert!(
+        matches!(&b[0], Block::Paragraph { text } if text == "Sing, goddess, thewrath of Achilles"),
+        "{:?}",
+        b[0]
+    );
+}
+
 #[test]
 fn tracked_changes_read_as_the_accepted_view() {
     let body = r#"<text:tracked-changes>
@@ -359,5 +377,151 @@ fn a_callouts_place_counts_characters_after_folding() {
             "//*<noteref> | .t(::) | ->footnote | .at($-::at) | $.t | substr(..($.at))"
         ),
         ["Μῆνιν ἄειδε"]
+    );
+}
+
+/// One cell of an OpenDocument table.
+fn odt_cell(attributes: &str, text: &str) -> String {
+    format!("<table:table-cell{attributes}><text:p>{text}</text:p></table:table-cell>")
+}
+
+/// A cell that spans is repeated across its span (Readings, Tables
+/// Denormalize into Lists; the specification's The Table: "spans
+/// repeated across their cells"). OpenDocument declares both spans
+/// on the cell and writes a covered place wherever it covers: those
+/// are no cells of their rows. The spans were not read, and a
+/// covered place was an empty cell, null in the table.
+#[test]
+fn a_spanning_cell_is_repeated_across_its_span() {
+    let covered = "<table:covered-table-cell/>";
+    let body = format!(
+        "<table:table table:name=\"plays\"><table:table-column table:number-columns-repeated=\"3\"/>\
+         <table:table-header-rows><table:table-row>{}{}{}</table:table-row></table:table-header-rows>\
+         <table:table-row>{}{}{}</table:table-row>\
+         <table:table-row>{}{}{covered}</table:table-row>\
+         <table:table-row>{}{}{covered}</table:table-row>\
+         <table:table-row>{}{}{}</table:table-row></table:table>",
+        odt_cell("", "Title"),
+        odt_cell("", "Year"),
+        odt_cell("", "Genre"),
+        odt_cell("", "Hamlet"),
+        odt_cell("", "1600"),
+        odt_cell(" table:number-rows-spanned=\"2\"", "tragedy"),
+        odt_cell("", "Macbeth"),
+        odt_cell("", "1606"),
+        odt_cell("", "Twelfth Night"),
+        odt_cell(" table:number-columns-spanned=\"2\"", "not dated"),
+        odt_cell("", "The Tempest"),
+        odt_cell("", "1611"),
+        odt_cell("", "romance"),
+    );
+    let m = parse(&package(&content(&body), &styles(""), None)).unwrap();
+    let cell = |row: u32, column: &str| {
+        values(&m, &format!("//*<tabula> | # | cell({row}; \"{column}\")"))
+    };
+    assert_eq!(cell(1, "Genre"), ["tragedy"]);
+    assert_eq!(cell(2, "Genre"), ["tragedy"]);
+    assert_eq!(cell(3, "Year"), ["not dated"]);
+    assert_eq!(cell(3, "Genre"), ["not dated"]);
+    // the row span ends where a cell of its own stands again
+    assert_eq!(cell(4, "Genre"), ["romance"]);
+    // The rows hold the cells that are written: none under the row
+    // span, one for the column span, named by its first column.
+    assert_eq!(
+        values(&m, "//*<row> | (//*<cell> @| count)"),
+        ["3", "2", "2", "3"]
+    );
+    assert_eq!(
+        values(&m, "//*<row>[2]//*<cell> | ::"),
+        ["Title: Macbeth", "Year: 1606"]
+    );
+    assert_eq!(
+        values(&m, "//*<row>[3]//*<cell> | ::lemma"),
+        ["Title", "Year"]
+    );
+}
+
+/// A header cell that spans columns names each of them, so a cell
+/// below stands under its own column's name. And a covered place
+/// that no span covers is the empty cell it always was.
+#[test]
+fn a_spanning_header_names_each_of_its_columns() {
+    let covered = "<table:covered-table-cell/>";
+    let body = format!(
+        "<table:table table:name=\"plays\">\
+         <table:table-header-rows><table:table-row>{}{covered}{}</table:table-row></table:table-header-rows>\
+         <table:table-row>{}{covered}{}</table:table-row></table:table>",
+        odt_cell(" table:number-columns-spanned=\"2\"", "Play"),
+        odt_cell("", "Year"),
+        odt_cell("", "Hamlet"),
+        odt_cell("", "1600"),
+    );
+    let m = parse(&package(&content(&body), &styles(""), None)).unwrap();
+    // (the empty place holds its column, and is no cell to read)
+    assert_eq!(values(&m, "//*<cell> | ::"), ["Play: Hamlet", "Year: 1600"]);
+    assert_eq!(values(&m, r#"//*<tabula> | # | cell(1; 3)"#), ["1600"]);
+}
+
+/// Where a caption paragraph goes (ruled 2026-12-21, lang's L54 and
+/// L87, for Word and for OpenDocument alike): it is the lemma of the
+/// table directly before it where that table has no caption
+/// paragraph yet, and of the table directly after it otherwise. One
+/// that no table takes stays a paragraph. The style declares the
+/// paragraph a caption: `Caption` and the styles derived from it,
+/// which is how LibreOffice and pandoc both write one. The table had
+/// no lemma, and its caption was a paragraph.
+#[test]
+fn a_caption_paragraph_is_the_lemma_of_its_table() {
+    let st = styles(
+        r#"<style:style style:name="Caption" style:family="paragraph"/>
+           <style:style style:name="TableCaption" style:family="paragraph" style:parent-style-name="Caption"/>
+           <style:style style:name="Table" style:family="paragraph" style:parent-style-name="Caption"/>"#,
+    );
+    let table = |cell: &str| {
+        format!(
+            r#"<table:table table:name="T"><table:table-header-rows><table:table-row>
+               <table:table-cell><text:p>Title</text:p></table:table-cell></table:table-row>
+               </table:table-header-rows><table:table-row>
+               <table:table-cell><text:p>{cell}</text:p></table:table-cell></table:table-row>
+               </table:table>"#
+        )
+    };
+    let caption =
+        |style: &str, text: &str| format!(r#"<text:p text:style-name="{style}">{text}</text:p>"#);
+    let body = [
+        r#"<text:p>Before.</text:p>"#.to_string(),
+        // above its table, as pandoc writes it
+        caption("TableCaption", "Plays and their acts"),
+        table("Hamlet"),
+        // after a table that has its caption: the next table's, as
+        // LibreOffice's Insert Caption writes it
+        caption("Table", "Table 2: Poems"),
+        table("Venus and Adonis"),
+        // a caption that no table takes
+        caption("Caption", "A caption no table takes"),
+        r#"<text:p>Between.</text:p>"#.to_string(),
+        // below its table
+        table("Faust"),
+        caption("Caption", "Below its table"),
+        // between two tables: the one above has none, and takes it
+        table("King Lear"),
+        caption("Caption", "Between two tables"),
+        table("Othello"),
+    ]
+    .concat();
+    let m = parse(&package(&content(&body), &st, None)).unwrap();
+    assert_eq!(
+        values(&m, r#"//*<tabula> | ::lemma ?? "none""#),
+        [
+            "Plays and their acts",
+            "Table 2: Poems",
+            "Below its table",
+            "Between two tables",
+            "none"
+        ]
+    );
+    assert_eq!(
+        values(&m, "//paragraph::"),
+        ["Before.", "A caption no table takes", "Between."]
     );
 }

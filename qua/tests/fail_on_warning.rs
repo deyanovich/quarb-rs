@@ -98,3 +98,62 @@ fn a_warning_is_a_failing_status_under_the_switch() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A warning told where the tool answers without a run counts as one
+/// raised: `--expand`, `--expand-1`, `--highlight` (the switch's
+/// help: "End with status 3 where the run answered and raised a
+/// warning", "whatever `--diagnostics` shows"). The notes were
+/// printed there uncounted, so one command line ended with 0 or with
+/// 3 by whether a file it does not read was named after the query
+/// (the review of 2026-12-17, frontends W4).
+#[test]
+fn a_warning_told_without_a_run_is_a_failing_status_too() {
+    let d = fixture("early");
+    std::fs::write(d.join("works.json"), r#"{"works":[{"books":24}]}"#).unwrap();
+    let lenient = [
+        "--jq",
+        "--lenient",
+        "--fail-on-warning",
+        "--expand",
+        ".works | sort_by(.books)",
+    ];
+    // no file named: the translation, its warning, status 3
+    let (status, out, err) = run(&d, &lenient);
+    assert!(err.contains("warning LENIENT_TRANSLATION (jq)"), "{err}");
+    assert!(!out.is_empty());
+    assert_eq!(status, Some(3), "{err}");
+    // the same lines and the same status with the file named
+    let mut named = lenient.to_vec();
+    named.push("works.json");
+    assert_eq!(run(&d, &named), (status, out.clone(), err.clone()));
+    // without the switch: status 0, the same lines
+    let plain: Vec<&str> = lenient
+        .iter()
+        .copied()
+        .filter(|a| *a != "--fail-on-warning")
+        .collect();
+    assert_eq!(run(&d, &plain), (Some(0), out, err));
+    // the level shown does not decide it
+    let mut quiet = lenient.to_vec();
+    quiet.push("--diagnostics=error");
+    let (status, _, err) = run(&d, &quiet);
+    assert!(!err.contains("warning"), "{err}");
+    assert_eq!(status, Some(3), "{err}");
+    // the highlighted query
+    let (status, _, err) = run(
+        &d,
+        &[
+            "--jq",
+            "--lenient",
+            "--fail-on-warning",
+            "--highlight",
+            ".works | sort_by(.books)",
+        ],
+    );
+    assert!(err.contains("warning LENIENT_TRANSLATION (jq)"), "{err}");
+    assert_eq!(status, Some(3), "{err}");
+    // an expansion that raises nothing ends with 0
+    let (status, out, err) = run(&d, &["--fail-on-warning", "--expand", "= 1"]);
+    assert_eq!((status, out.as_str(), err.as_str()), (Some(0), "= 1\n", ""));
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -212,13 +212,13 @@ fn a_quantified_push_has_an_iteration() {
     );
     // a walk in the push's body: the walk is nearest in its guard
     assert_eq!(
-        rows("= 1 | .v(0) | .v((^/a(/*){1;4}[$iter = $iter2] | :name)){3} | @."),
+        rows("^ | 1 | .v(0) | .v((^/a(/*){1;4}[$iter = $iter2] | :name)){3} | @."),
         [r#"@(0; "b"; "c"; "d")"#]
     );
     // a push inside that: its own round, then the outer push's
     assert_eq!(
         rows(
-            "= 1 | .v(0) | .v(^/a(/*){1;4}[$iter = $iter2] | .w(0) | .w($iter * 10 + $iter2){2} \
+            "^ | 1 | .v(0) | .v(^/a(/*){1;4}[$iter = $iter2] | .w(0) | .w($iter * 10 + $iter2){2} \
              | $.w){2} | @."
         ),
         ["@(0; 21; 22)"]
@@ -262,8 +262,8 @@ fn a_read_with_no_quantifier_around_it_is_refused() {
             ),
         "{e}"
     );
-    assert_eq!(rows("= q($iter) | .f | ^/a(/*){1;2} | &$.f"), ["1", "2"]);
-    let e = refused("= q($iter) | .f | ^/a/b | &$.f");
+    assert_eq!(rows("^ | q($iter) | .f | ^/a(/*){1;2} | &$.f"), ["1", "2"]);
+    let e = refused("^ | q($iter) | .f | ^/a/b | &$.f");
     assert!(
         !e.contains("parse error") && e.contains("none encloses it here"),
         "{e}"

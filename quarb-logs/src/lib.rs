@@ -81,72 +81,58 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A span written in a source's option, in seconds, and whether it
-/// was written in the older form of the options.
+/// A span written in a source's option, in seconds.
 ///
 /// A span in an option is span text, as a query writes it (the
 /// user's ruling of 2026-11-29, decision 10, relayed by lang:
 /// "agreed on all three"): `90min`, `1h30min`, `2w`, `PT12H`. The
 /// options took digits and one of `s`, `m`, `h`, `d`, and of those
 /// only `m` reads otherwise in span text, where a bare `m` is the
-/// metre and the minute is `min`: `since=90m` was ninety minutes
-/// and `since=90min` was refused, the reverse of a query. Digits
-/// and `m` read as minutes still, in the older form.
-fn span(s: &str) -> Option<(i64, bool)> {
-    if let Some((secs, _)) = quarb::Value::Str(s.to_string()).durational_reading() {
-        return (secs >= 0).then_some((secs, false));
-    }
-    let minutes = s.strip_suffix('m')?;
-    if minutes.is_empty() || !minutes.bytes().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    minutes
-        .parse::<i64>()
-        .ok()?
-        .checked_mul(60)
-        .map(|secs| (secs, true))
+/// metre and the minute is `min`. The older form, `since=90m` for
+/// ninety minutes, was read with a warning through 0.76 and is
+/// refused since, by the same decision ("warns through 0.76 and is
+/// refused after"): `90m` is ninety metres, a value that is no span,
+/// and takes the refusal of any such value ([`not_a_span`]). It
+/// still warned in 0.79; the code OPTION_SPAN_DEPRECATED left the
+/// inventory with it. (The review of 2026-12-17, adapters B11.)
+fn span(s: &str) -> Option<i64> {
+    let (secs, _) = quarb::Value::Str(s.to_string()).durational_reading()?;
+    (secs >= 0).then_some(secs)
 }
 
-/// Whether `s` writes a span: span text, or the older `90m`.
+/// Whether `s` writes a span.
 pub fn is_duration(s: &str) -> bool {
     span(s).is_some()
 }
 
-/// A `since=` span in seconds (see [`is_duration`]). The older form,
-/// minutes as `m`, reads as before and is told once for a spelling
-/// (OPTION_SPAN_DEPRECATED), through the mount's channel: it prints
-/// in front of the run's own lines. It is refused after 0.76.
+/// A `since=` span in seconds (see [`is_duration`]).
 pub fn duration_secs(s: &str) -> Option<i64> {
-    let (secs, older) = span(s)?;
-    if older {
-        static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
-        if !told.iter().any(|t| t == s) {
-            told.push(s.to_string());
-            let minutes = s.trim_end_matches('m');
-            quarb::raise_at_mount(quarb::Diagnostic::warning(
-                quarb::diagnostic::OPTION_SPAN_DEPRECATED,
-                format!("since={s}"),
-                format!(
-                    "'{s}' for {minutes} minutes is the older form of a span in an option; a \
-                     span is written as a query writes it, 'since={minutes}min' (a bare 'm' \
-                     is the metre). It reads as minutes through 0.76"
-                ),
-            ));
+    span(s)
+}
+
+/// What a `since=` that is no span and no instant is told, the one
+/// sentence of every log mount. Digits and `m` alone are named for
+/// what they are, since that form wrote minutes once (lang's words
+/// of 2026-12-18).
+pub fn not_a_span(s: &str) -> String {
+    let told = format!("since={s}: not a span (30min, 1h, 2d) or an ISO instant");
+    match s.strip_suffix('m') {
+        Some(n) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => {
+            format!("{told}: '{s}' is {n} metres, and minutes are written '{n}min'")
         }
+        _ => told,
     }
-    Some(secs)
 }
 
 /// A `since=` span as a service takes a relative time: digits and
-/// one of `s`, `m`, `h`, `d`. A span written so is handed over as it
+/// one of `s`, `h`, `d`. A span written so is handed over as it
 /// was written (the request a mount made for `since=1h` is the
 /// request it makes); any other span text goes in seconds (`90min`
 /// is `5400s`, `1h30min` too).
 pub fn service_span(s: &str) -> Option<String> {
     let secs = duration_secs(s)?;
     let written = s.len() >= 2
-        && s.ends_with(['s', 'm', 'h', 'd'])
+        && s.ends_with(['s', 'h', 'd'])
         && s[..s.len() - 1].bytes().all(|c| c.is_ascii_digit());
     Some(if written {
         s.to_string()
@@ -166,7 +152,7 @@ mod tests {
 
     #[test]
     fn durations_and_decoding() {
-        assert_eq!(duration_secs("30m"), Some(1800));
+        assert_eq!(duration_secs("30min"), Some(1800));
         assert_eq!(duration_ms("2s"), Some(2000));
         assert_eq!(duration_secs("x"), None);
         assert!(is_duration("7d") && !is_duration("7"));
@@ -183,20 +169,21 @@ mod tests {
         assert_eq!(service_span("soon"), None);
         // a length is no span, and neither is a word
         assert!(!is_duration("90km") && !is_duration("soon"));
-        // the older form is told once, the span text never
+        // the older form of minutes is no span: ninety metres
         let _ = quarb::take_at_mount();
-        assert_eq!(duration_secs("45m"), Some(2700));
-        assert_eq!(duration_secs("45m"), Some(2700));
+        assert_eq!(duration_secs("45m"), None);
+        assert!(!is_duration("45m"));
+        assert_eq!(service_span("45m"), None);
         assert_eq!(duration_secs("45min"), Some(2700));
-        let told: Vec<String> = quarb::take_at_mount().iter().map(|d| d.line()).collect();
-        assert_eq!(told.len(), 1, "{told:?}");
-        assert!(
-            told[0].starts_with(
-                "warning OPTION_SPAN_DEPRECATED (since=45m): '45m' for 45 minutes is the older \
-                 form of a span in an option; a span is written as a query writes it, \
-                 'since=45min' (a bare 'm' is the metre). It reads as minutes through 0.76"
-            ),
-            "{told:?}"
+        assert!(quarb::take_at_mount().is_empty());
+        assert_eq!(
+            not_a_span("45m"),
+            "since=45m: not a span (30min, 1h, 2d) or an ISO instant: '45m' is 45 metres, and \
+             minutes are written '45min'"
+        );
+        assert_eq!(
+            not_a_span("soon"),
+            "since=soon: not a span (30min, 1h, 2d) or an ISO instant"
         );
         assert_eq!(percent_decode("a%20b"), "a b");
         assert!(matches!(

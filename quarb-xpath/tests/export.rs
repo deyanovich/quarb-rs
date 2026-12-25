@@ -280,3 +280,75 @@ fn the_programs_tell_by_the_coded_lines() {
     assert!(ok, "{err}");
     assert_eq!((out.as_str(), err.as_str()), ("//(title || author)\n", ""));
 }
+
+/// The translators take their text alike (the review of 2026-12-17,
+/// bridges-sql W-6): the operand, or standard input where none is
+/// given, and a second operand is refused with the usage line.
+/// `jq2quarb` and `xpath2quarb` read no standard input and answered
+/// the usage line for it; `sql2quarb` passed over a second operand
+/// in silence.
+#[test]
+fn the_programs_take_an_operand_or_standard_input() {
+    use std::io::Write;
+    let piped = |exe: &str, text: &str| -> (Option<i32>, String) {
+        let mut child = std::process::Command::new(exe)
+            .env("QUARB_LOCALE", "C")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let two = |exe: &str, a: &str, b: &str| -> (Option<i32>, String, String) {
+        let out = std::process::Command::new(exe)
+            .args([a, b])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    for (exe, text, written, usage, second) in [
+        (
+            env!("CARGO_BIN_EXE_xpath2quarb"),
+            "//a",
+            "//a\n",
+            "usage: xpath2quarb [--lenient] [XPATH]",
+            "//b",
+        ),
+        (
+            env!("CARGO_BIN_EXE_quarb2xpath"),
+            "//a",
+            "//a\n",
+            "usage: quarb2xpath [--lenient] [QUERY]",
+            "//b",
+        ),
+    ] {
+        // the operand, and the same text on standard input with the
+        // line break a shell closes it with
+        let (ok, out, _) = program(exe, &[text]);
+        assert!(ok, "{exe}");
+        assert_eq!(out, written, "{exe}");
+        assert_eq!(
+            piped(exe, &format!("{text}\n")),
+            (Some(0), written.to_string()),
+            "{exe}"
+        );
+        // a second operand
+        let (code, out, err) = two(exe, text, second);
+        assert_eq!(code, Some(2), "{exe}");
+        assert_eq!(out, "", "{exe}");
+        assert_eq!(err, format!("{usage}\n"), "{exe}");
+    }
+}

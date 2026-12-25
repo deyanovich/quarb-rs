@@ -31,7 +31,7 @@ and `--info` shows the statement.
 
 Written after the file's name, `FILE?crosslinks=LABEL,LABEL`:
 
-- `crosslinks=` changes no answer. It holds the foreign keys of
+- `crosslinks=` changes no result. It holds the foreign keys of
   the named labels in memory, at the price of one whole read of
   their tables, and a reverse step along one is then a lookup.
 - `schema=NAME` reads the tables and views of that schema in place

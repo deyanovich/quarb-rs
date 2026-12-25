@@ -138,7 +138,7 @@ fn a_definition_is_refused_where_a_list_is_written_into_it() {
 fn what_the_data_decides_is_left_to_the_run() {
     for (q, answer, warned) in [
         // threads handed by a path
-        ("= 1 | (^/books/*::year @| sum)", "1127", false),
+        ("^ | 1 | (^/books/*::year @| sum)", "1127", false),
         // an ordinal names an item
         ("/books/* @| (@@_[1] @| count)", "1", false),
         // the top level, outside parentheses

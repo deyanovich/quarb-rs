@@ -24,6 +24,7 @@ fn mock_github() {
          [ \"$1\" = api ] || exit 2\n\
          p=\"${{2%%\\?*}}\"\n\
          f=\"{fixtures}/$(printf %s \"$p\" | tr / _).json\"\n\
+         [ -f \"$f\" ] || f=\"{fixtures}/$(printf %s \"$p\" | tr / _ | tr A-Z a-z).json\"\n\
          [ -f \"$f\" ] || {{ echo \"HTTP 404: no fixture for $p\" >&2; exit 1; }}\n\
          cat \"$f\"\n"
     )
@@ -136,4 +137,60 @@ fn mock_github() {
     };
     assert_eq!(vu("/* | :name"), ["ada"]);
     assert_eq!(vu("/ada/boiler::stars"), ["42"]);
+
+    // A name typed in another case is the user and the repository
+    // the service finds by it, under the names the service says: one
+    // node, one identifier (the mock answers a name it has no file
+    // for by the file of the name in lower case, as the service
+    // finds a login whatever its case).
+    let c = GithubAdapter::connect("github:").unwrap();
+    let vc = |q: &str| match quarb::run(q, &c).unwrap() {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+        quarb::QueryResult::Nodes(ns) => ns.iter().map(|&n| c.locator(n)).collect(),
+    };
+    // (the identifier is what the service calls the datum, one step,
+    // whole, written as a step writes a name: in quotes for its slash
+    // and its mark, where a login stands bare. The user's ruling of
+    // 2026-12-23, L123: "one that a source keeps as a single text is
+    // one step". Until 0.80 these read `ada/boiler`, `ada/boiler#3`
+    // and `ada/boiler@v1.0`.)
+    assert_eq!(vc("/Ada/Boiler | :dpid"), [r#""ada/boiler""#]);
+    assert_eq!(vc("/Ada/Boiler"), ["/ada/boiler"]);
+    assert_eq!(vc("/Ada | :id"), vc("/ada | :id"));
+    assert_eq!(vc("/Ada/Boiler | :id"), vc("/ada/boiler | :id"));
+    assert_eq!(vc("/ADA/BOILER/issues/3 | :dpid"), [r#""ada/boiler#3""#]);
+    assert_eq!(vc("/ada/boiler/pulls/2 | :dpid"), [r#""ada/boiler#2""#]);
+    assert_eq!(
+        vc("/ada/boiler/releases/* | :dpid"),
+        [r#""ada/boiler@v1.0""#]
+    );
+    assert_eq!(vc("/Ada | :dpid"), ["ada"]);
+    let m = GithubAdapter::connect("github:Ada/Boiler").unwrap();
+    let vm = |q: &str| match quarb::run(q, &m).unwrap() {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+        quarb::QueryResult::Nodes(ns) => ns.iter().map(|&n| m.locator(n)).collect(),
+    };
+    assert_eq!(vm("/* | :dpid"), [r#""ada/boiler""#]);
+    // How the nodes hold their children (spec: Digests, "The chain
+    // and the nesting"): a section's items are a set under their
+    // names, an issue under its number and a release under its tag.
+    // So are a user's repositories, a repository's sections and the
+    // forge's own children.
+    use quarb::ArborAdapter;
+    use quarb::adapter::ChildrenStand::Members;
+    let stand = |q: &str| match quarb::run(q, &a).unwrap() {
+        quarb::QueryResult::Nodes(ns) => {
+            ns.iter().map(|&n| a.children_stand(n)).collect::<Vec<_>>()
+        }
+        quarb::QueryResult::Values(_) => Vec::new(),
+    };
+    assert_eq!(stand("/ada/boiler/issues"), [Some(Members)]);
+    assert_eq!(stand("/ada/boiler/pulls"), [Some(Members)]);
+    assert_eq!(stand("/ada/boiler/releases"), [Some(Members)]);
+    assert_eq!(stand("/ada/boiler/files"), [Some(Members)]);
+    assert_eq!(stand("/ada/boiler"), [Some(Members)]);
+    assert_eq!(stand("/ada"), [Some(Members)]);
+    assert_eq!(a.children_stand(a.root()), Some(Members));
+    // an item holds nothing, and says nothing
+    assert_eq!(stand("/ada/boiler/issues/3"), [None]);
 }

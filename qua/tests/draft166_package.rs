@@ -201,7 +201,7 @@ fn the_matrix_form_of_the_table_literal() {
     );
     // the rows are of one sigil
     assert!(refuse("#(%(1; 2); @(3; 4))").contains("a list after a record row"));
-    assert!(refuse("#(@(1; 2); @(3; 4); %(5; 6))").contains("a record after a matrix row"));
+    assert!(refuse("#(@(1; 2); @(3; 4); %(5; 6))").contains("a record after a list row"));
     // a lone list of names is a header of no rows, pointing at --header
     assert!(refuse("#(@(a; b))").contains("--header"));
 }

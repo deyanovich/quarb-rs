@@ -33,11 +33,11 @@ fn a_drawing_leaves_its_html_form_on_the_outcome() {
         "{html}"
     );
     assert!(
-        html.contains("<details open class=\"node\"><summary>/ &lt;object&gt;</summary>"),
+        html.contains("<details open class=\"node\"><summary>/</summary>"),
         "{html}"
     );
     assert!(
-        html.contains("<details open class=\"node\"><summary>a &lt;object&gt;</summary>"),
+        html.contains("<details open class=\"node\"><summary>a</summary>"),
         "{html}"
     );
     assert!(

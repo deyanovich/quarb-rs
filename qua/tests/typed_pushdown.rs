@@ -77,24 +77,24 @@ fn two_columns_compared_answer_as_the_scan() {
     for (q, sql) in [
         (
             "/t/*[::a = ::b]::id",
-            "SELECT id FROM t WHERE (a = b OR (a IS NULL AND b IS NULL)) ORDER BY t.id",
+            "SELECT t.id FROM t WHERE (t.a = t.b OR (t.a IS NULL AND t.b IS NULL)) ORDER BY t.id",
         ),
         (
             "/t/*[::a != ::b]::id",
-            "SELECT id FROM t WHERE (a <> b OR (a IS NULL AND b IS NOT NULL) OR (a IS NOT NULL \
-             AND b IS NULL)) ORDER BY t.id",
+            "SELECT t.id FROM t WHERE (t.a <> t.b OR (t.a IS NULL AND t.b IS NOT NULL) OR (t.a IS NOT NULL \
+             AND t.b IS NULL)) ORDER BY t.id",
         ),
         (
             "/t/*[::a < ::b]::id",
-            "SELECT id FROM t WHERE a < b ORDER BY t.id",
+            "SELECT t.id FROM t WHERE t.a < t.b ORDER BY t.id",
         ),
         (
             "/t/*[::a > ::b]::id",
-            "SELECT id FROM t WHERE a > b ORDER BY t.id",
+            "SELECT t.id FROM t WHERE t.a > t.b ORDER BY t.id",
         ),
         (
             "/t/*[::a <= ::b]::id",
-            "SELECT id FROM t WHERE a <= b ORDER BY t.id",
+            "SELECT t.id FROM t WHERE t.a <= t.b ORDER BY t.id",
         ),
         (
             "/t/* <=>* /u/*[::code = $$0::a] | %(t = ::id; u = $$1::id)",
@@ -142,11 +142,11 @@ fn two_columns_compared_answer_as_the_scan() {
     for (q, sql) in [
         (
             "/t/*[::n = ::m]::id",
-            "SELECT id FROM t WHERE (n = m OR (n IS NULL AND m IS NULL)) ORDER BY t.id",
+            "SELECT t.id FROM t WHERE (t.n = t.m OR (t.n IS NULL AND t.m IS NULL)) ORDER BY t.id",
         ),
         (
             "/t/*[::n < ::r]::id",
-            "SELECT id FROM t WHERE n < r ORDER BY t.id",
+            "SELECT t.id FROM t WHERE t.n < t.r ORDER BY t.id",
         ),
         (
             "/t/* <=>* /u/*[::t_n = $$0::n] | %(t = ::id; u = $$1::id)",
@@ -165,7 +165,7 @@ fn two_columns_compared_answer_as_the_scan() {
     let lines = same(&dir, "/t/*[::a < ::b] @| [2] | ::id");
     assert!(
         lines.iter().any(|l| l
-            == "info PUSHED (prefilter): partial pushdown: WHERE a < b on t; the rest scans the \
+            == "info PUSHED (prefilter): partial pushdown: WHERE t.a < t.b on t; the rest scans the \
                 filtered set"),
         "{lines:?}"
     );
@@ -212,7 +212,7 @@ fn arithmetic_answers_as_the_scan() {
     // `div` is the true division: 10 div 4 is 2.5 (the plan answered 2)
     assert_eq!(
         same(&dir, "/t/* | ::n div 4"),
-        ["info PUSHED (query): pushdown: SELECT (CAST(n AS REAL) / 4) FROM t ORDER BY t.id"]
+        ["info PUSHED (query): pushdown: SELECT (CAST(t.n AS REAL) / 4) FROM t ORDER BY t.id"]
     );
     assert_eq!(
         run(&dir, &["/t/*[::id < 3] | ::n div 4", "t.db"]).1,
@@ -274,7 +274,7 @@ fn a_text_comparison_under_a_collation_stays_with_the_engine() {
     assert_eq!(
         same(&dir, "/plain/*[::name = \"holst\"]::id"),
         [
-            "info PUSHED (query): pushdown: SELECT id FROM plain WHERE name = 'holst' ORDER BY \
+            "info PUSHED (query): pushdown: SELECT plain.id FROM plain WHERE plain.name = 'holst' ORDER BY \
           plain.id"
         ]
     );

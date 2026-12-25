@@ -24,7 +24,7 @@
 //! auth; a password may also come from `QUARB_ARANGO_PASS`.
 
 use quarb::base64;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use serde_json::Value as Json;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -42,12 +42,19 @@ fn api<E: std::fmt::Display>(e: E) -> ArangoError {
     ArangoError::Api(e.to_string())
 }
 
-/// The kind word of a JSON value held by a field node (spec: Traits).
-fn json_kind(v: &Json) -> &'static str {
+/// The kind word of a JSON value held by a field node (spec: Traits):
+/// `list` for an array, and a scalar's type. An object has none: the
+/// container that holds its members under names is a node and nothing
+/// more, so it carries no trait, its kind reads `node` and `<!*>`
+/// selects it (the user's ruling of 2026-12-22, AT9: "In quarb, arrays
+/// are @-prefixed, scalars are properties, and objects are nodes",
+/// which lang reads as of the container and of no format). The word
+/// was `map` until 0.80.
+fn json_kind(v: &Json) -> Option<&'static str> {
     match v {
-        Json::Object(_) => "map",
-        Json::Array(_) => "list",
-        v => quarb::adapter::value_kind(&cell_value(v)),
+        Json::Object(_) => None,
+        Json::Array(_) => Some("list"),
+        v => Some(quarb::adapter::value_kind(&cell_value(v))),
     }
 }
 
@@ -120,10 +127,12 @@ impl ArangoAdapter {
             Some(x) => x,
             None => return Err(ArangoError::Target(quarb::target::Quoted::of(target))),
         };
-        let (creds, rest) = match rest.rsplit_once('@') {
-            Some((c, r)) => (Some(c), r),
-            None => (None, rest),
-        };
+        // (the login as every adapter parts one,
+        // `quarb::target::userinfo_of`: cut at the last `@` of the
+        // address, an `@` in a path took the host for a password's
+        // tail, and the switch that keeps a run on this machine read
+        // another host than the one connected to)
+        let (creds, rest) = quarb::target::userinfo_of(rest);
         let (hostport, db) = rest
             .split_once('/')
             .filter(|(h, d)| !h.is_empty() && !d.is_empty())
@@ -367,7 +376,7 @@ impl ArangoAdapter {
                  RETURN {{ e: e, t: DOCUMENT(e.{other_end}) }}"
             );
             let rows = quarb::fetched(
-                self.aql(&query, serde_json::json!({ "@ec": ec, "id": id })),
+                || self.aql(&query, serde_json::json!({ "@ec": ec, "id": id })),
                 || format!("arangodb: reading the edges of {id} in {ec}"),
             );
             for row in rows {
@@ -403,7 +412,7 @@ impl ArangoAdapter {
     }
 }
 
-impl AstAdapter for ArangoAdapter {
+impl ArborAdapter for ArangoAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -470,16 +479,44 @@ impl AstAdapter for ArangoAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The collections are a set under their names, a collection's
+    /// documents a set under their `_key`s, which are the data's own
+    /// keys, and a document's fields a set under their names (spec:
+    /// Digests, "The chain and the nesting"): the same data in the
+    /// store and in a JSON file nests alike.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root | Kind::Collection { .. } | Kind::Doc { .. } => {
+                Some(quarb::adapter::ChildrenStand::Members)
+            }
+            _ => None,
+        }
+    }
+
     /// The document the node is, or stands in: its `_id`,
-    /// `collection/key`, the form the store itself gives it.
+    /// `collection/key`, the form the store itself gives it, as two
+    /// steps, the collection and the key, parted at the first slash
+    /// and each written as a step writes a name, so a key that a
+    /// bare name does not spell stands in quotes,
+    /// `library/"homer:iliad"` (the user's ruling of 2026-12-23,
+    /// L123: "An identifier is steps, and every step is written as a
+    /// step writes a name, in quotes where a bare name does not spell
+    /// it, whatever the source and whoever made the identifier").
+    /// Until 0.80 the `_id` stood as the store writes it.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         let nodes = self.nodes.borrow();
         let mut at = Some(node);
         while let Some(id) = at {
             let n = &nodes[id.0 as usize];
             if let Kind::Doc { id, .. } = &n.kind {
+                let dpid = match id.split_once('/') {
+                    Some((collection, key)) => {
+                        format!("{}/{}", quarb::step_name(collection), quarb::step_name(key))
+                    }
+                    None => quarb::step_name(id),
+                };
                 return quarb::Provenance {
-                    dpid: Some(id.clone()),
+                    dpid: Some(dpid),
                     ..quarb::Provenance::default()
                 };
             }
@@ -499,7 +536,9 @@ impl AstAdapter for ArangoAdapter {
                 }
                 t
             }
-            Kind::Field { value } => vec![json_kind(value).to_string()],
+            // (an object among a document's fields carries no trait:
+            // `json_kind`)
+            Kind::Field { value } => json_kind(value).map(String::from).into_iter().collect(),
         }
     }
 
@@ -527,6 +566,11 @@ impl AstAdapter for ArangoAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a keyed container carried until 0.80, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(|| quarb::adapter::keyed_trait_renamed("map"));
+        }
         // (the trait a list node carried until 0.79, for the
         // engine's note: KIND_RENAMED)
         if key == quarb::adapter::KINDS_RENAMED {
@@ -550,7 +594,7 @@ impl AstAdapter for ArangoAdapter {
                 let name = self.collections[*index].clone();
                 drop(nodes);
                 let rows = quarb::fetched_opt(
-                    self.aql("RETURN LENGTH(@@c)", serde_json::json!({ "@c": name })),
+                    || self.aql("RETURN LENGTH(@@c)", serde_json::json!({ "@c": name })),
                     || "arangodb: counting a collection".to_string(),
                 )?;
                 rows.first().map(cell_value)
@@ -590,7 +634,7 @@ impl AstAdapter for ArangoAdapter {
             return Some(n);
         }
         let rows = quarb::fetched_opt(
-            self.aql("RETURN DOCUMENT(@id)", serde_json::json!({ "id": id })),
+            || self.aql("RETURN DOCUMENT(@id)", serde_json::json!({ "id": id })),
             || format!("arangodb: reading document {id}"),
         )?;
         let doc = rows.first().filter(|d| !d.is_null())?;
@@ -646,5 +690,137 @@ mod tests {
         };
         assert!(err.contains("ada:***@") && !err.contains("secret"), "{err}");
         assert!(ArangoAdapter::connect("arango://hostonly").is_err());
+    }
+
+    /// A database whose one collection and one document are read
+    /// already, so that no step of a query asks the server: a
+    /// collection whose documents are kept is not listed again.
+    fn read() -> ArangoAdapter {
+        let node = |kind: Kind, name: Option<&str>, parent: Option<u64>| Node {
+            kind,
+            name: name.map(str::to_string),
+            parent: parent.map(NodeId),
+            children: RefCell::new(None),
+        };
+        let a = ArangoAdapter {
+            base: String::new(),
+            auth: None,
+            collections: vec!["library".to_string()],
+            edge_collections: Vec::new(),
+            nodes: RefCell::new(vec![
+                node(Kind::Root, None, None),
+                node(Kind::Collection { index: 0 }, Some("library"), Some(0)),
+            ]),
+            by_id: RefCell::new(HashMap::new()),
+            edge_props: RefCell::new(HashMap::new()),
+        };
+        let epic = a
+            .intern(&serde_json::json!({
+                "_id": "library/epic", "_key": "epic", "_rev": "1",
+                "shelf": {"title": "Iliad", "lines": 15693},
+                "authors": ["Homer", {"name": "Herodotus"}],
+            }))
+            .unwrap();
+        *a.nodes.borrow()[1].children.borrow_mut() = Some(vec![epic]);
+        a
+    }
+
+    /// An object among a document's fields carries no trait: it is a
+    /// node and nothing more, so its kind reads `node`, a word that is
+    /// no trait, and `<!*>` selects it (the user's ruling of
+    /// 2026-12-22, AT9: "In quarb, arrays are @-prefixed, scalars are
+    /// properties, and objects are nodes", which lang reads as of the
+    /// container and of no format). A list keeps `list`, a scalar its
+    /// type, and a document `document` with its collection. It carried
+    /// `map` until 0.80: `:kind` answered "map", `<map>` selected it
+    /// and `<!*>` selected nothing.
+    #[test]
+    fn an_embedded_object_carries_no_trait() {
+        let a = read();
+        let run = |q: &str| match quarb::run(q, &a).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect::<Vec<_>>(),
+            quarb::QueryResult::Nodes(ns) => ns.iter().map(|n| a.locator(*n)).collect(),
+        };
+        // an object under a key and an object in a list
+        for map in ["/library/epic/shelf", "/library/epic/authors/2"] {
+            assert_eq!(
+                run(&format!("{map} | @(:kind; :traits)")),
+                [r#"@("node"; @())"#],
+                "{map}"
+            );
+        }
+        assert_eq!(
+            run("//*<!*>"),
+            ["/library/epic/shelf", "/library/epic/authors/2"]
+        );
+        // a list keeps `list`, a scalar its type, a document its words
+        assert_eq!(
+            run("/library/epic/authors | @(:kind; :traits)"),
+            [r#"@("list"; @("list"))"#]
+        );
+        assert_eq!(
+            run("/library/epic/shelf/* | @(:kind; :traits)"),
+            [r#"@("string"; @("string"))"#, r#"@("number"; @("number"))"#]
+        );
+        assert_eq!(
+            run("/library/epic | @(:kind; :traits)"),
+            [r#"@("document"; @("document"; "library"))"#]
+        );
+        // the old word and the kind's word are no traits
+        assert_eq!(run("//*<map> @| count"), ["0"]);
+        assert_eq!(run("//*<node> @| count"), ["0"]);
+    }
+
+    /// How the nodes hold their children (spec: Digests, "The chain
+    /// and the nesting"): the collections, a collection's documents
+    /// and a document's fields are sets under their names. An object
+    /// among the fields and a list say nothing: their traits decide.
+    #[test]
+    fn the_children_stand_as_the_store_holds_them() {
+        use quarb::adapter::ChildrenStand;
+        let a = read();
+        let epic = a.children(NodeId(1))[0];
+        // the database, the collection, the document
+        for node in [NodeId(0), NodeId(1), epic] {
+            assert_eq!(a.children_stand(node), Some(ChildrenStand::Members));
+        }
+        let fields = a.children(epic);
+        assert!(!fields.is_empty());
+        for field in fields {
+            assert_eq!(a.children_stand(field), None);
+        }
+    }
+
+    /// A document answers its collection and its key, a step each,
+    /// written as a step writes a name: a key that a bare step does
+    /// not spell stands in quotes, as the second's here, which holds
+    /// a colon (the user's ruling of 2026-12-23, L123: "An identifier
+    /// is steps, and every step is written as a step writes a name,
+    /// in quotes where a bare name does not spell it, whatever the
+    /// source and whoever made the identifier"). Until 0.80 the
+    /// `_id` stood as the store writes it, `library/homer:iliad`. A
+    /// node below a document answers the document's, and a
+    /// collection none.
+    #[test]
+    fn a_document_answers_its_collection_and_its_key() {
+        let a = read();
+        let epic = a.children(NodeId(1))[0];
+        let keyed = a
+            .intern(&serde_json::json!({
+                "_id": "library/homer:iliad", "_key": "homer:iliad", "_rev": "1",
+                "title": "Iliad",
+            }))
+            .unwrap();
+        *a.nodes.borrow()[1].children.borrow_mut() = Some(vec![epic, keyed]);
+        let run = |q: &str| match quarb::run(q, &a).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            quarb::QueryResult::Nodes(ns) => ns.iter().map(|n| a.locator(*n)).collect(),
+        };
+        assert_eq!(
+            run("/library/* | :dpid"),
+            ["library/epic", r#"library/"homer:iliad""#]
+        );
+        assert_eq!(run("/library/epic/shelf | :dpid"), ["library/epic"]);
+        assert_eq!(run("/library | :dpid"), [""]);
     }
 }

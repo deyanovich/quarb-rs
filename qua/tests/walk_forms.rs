@@ -461,3 +461,265 @@ fn edges_refuses_what_is_written_on_a_group() {
         ["1"]
     );
 }
+
+/// A history mounted by name keeps the promise it carries when it is
+/// mounted alone (spec: Model Files, Acyclic links: "a history
+/// mounted from a repository, carries the promise without a
+/// declaration"). Eighteen merges in a row, each of two parents that
+/// meet again one commit back: the walk of thirty-six steps to the
+/// first commit folds by node under the promise, where history by
+/// history 2^18 walks lead there. Under a mount's name beside a
+/// second source the frontier bound refused that walk (0.79.0).
+#[test]
+fn a_history_mounted_by_name_keeps_its_promise() {
+    let dir = std::env::temp_dir().join(format!("quarb-walkforms-{}-history", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .env("GIT_AUTHOR_NAME", "Ada")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.org")
+            .env("GIT_COMMITTER_NAME", "Ada")
+            .env("GIT_COMMITTER_EMAIL", "ada@example.org")
+            .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "book 0"]);
+    for i in 1..=18 {
+        git(&["checkout", "-q", "-b", "side"]);
+        git(&["commit", "-q", "--allow-empty", "-m", &format!("side {i}")]);
+        git(&["checkout", "-q", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", &format!("book {i}")]);
+        git(&[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            &format!("merge {i}"),
+            "side",
+        ]);
+        git(&["branch", "-q", "-D", "side"]);
+    }
+    std::fs::write(dir.join("notes.json"), r#"{"note": "Iliad"}"#).unwrap();
+    let qua = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+            .env("QUARB_LOCALE", "C")
+            .current_dir(&dir)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let walk = r#"/commits/*[::subject = "merge 18"](->parent){36} @| collapse | ::subject"#;
+    assert_eq!(qua(&[walk, "git:repo"]), "book 0");
+    assert_eq!(
+        qua(&[&format!("/r{walk}"), "r=git:repo", "n=notes.json"]),
+        "book 0"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A graph of two links, `p` in the table `pe` and `u` in `ue`, with
+/// three models: one that promises nothing, one that promises `p`
+/// acyclic, one that promises both.
+fn two_links(tag: &str, nodes: &[&str], pe: &[(&str, &str)], ue: &[(&str, &str)]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("quarb-walkforms-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = |edges: &[(&str, &str)]| {
+        edges
+            .iter()
+            .map(|(a, b)| format!(r#"{{"from": "{a}", "to": "{b}"}}"#))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let names: Vec<String> = nodes
+        .iter()
+        .map(|n| format!(r#"{{"name": "{n}"}}"#))
+        .collect();
+    std::fs::write(
+        dir.join("g.json"),
+        format!(
+            r#"{{"nodes": [{}], "pe": [{}], "ue": [{}]}}"#,
+            names.join(", "),
+            rows(pe),
+            rows(ue)
+        ),
+    )
+    .unwrap();
+    let refs = "ref /pe/*::from --> /nodes/*[::name = $];\n\
+                ref /pe/*::to --> /nodes/*[::name = $];\n\
+                ref /ue/*::from --> /nodes/*[::name = $];\n\
+                ref /ue/*::to --> /nodes/*[::name = $];\n";
+    let model = |p: &str, u: &str| {
+        format!("{refs}edge /pe/*: ::from -- ::to as p{p};\nedge /ue/*: ::from -- ::to as u{u};\n")
+    };
+    std::fs::write(dir.join("plain.model"), model("", "")).unwrap();
+    std::fs::write(dir.join("p.model"), model(" acyclic", "")).unwrap();
+    std::fs::write(dir.join("both.model"), model(" acyclic", " acyclic")).unwrap();
+    dir
+}
+
+/// The acyclic promise is of a link walked one way (spec: Model
+/// Files, Acyclic links): a return that closes over a link with no
+/// promise, over the promised link walked back, or to a node the walk
+/// around the group reached over a link with none breaks no promise,
+/// and the walk answers as under the model that promises nothing.
+/// Each was refused "a cycle under the promise", naming a link the
+/// data keeps acyclic (the review of 2026-12-17, fix F24; 0.79.0
+/// too).
+#[test]
+fn a_return_over_a_step_with_no_promise_breaks_none() {
+    // a diamond of p from A to D and on to E, and u from E back to B:
+    // p has no cycle, and a walk over both returns to B
+    let d = two_links(
+        "oneway",
+        &["A", "B", "C", "D", "E"],
+        &[("A", "B"), ("A", "C"), ("B", "D"), ("C", "D"), ("D", "E")],
+        &[("E", "B")],
+    );
+    let same = |query: &str| {
+        let plain = lines(&d, "plain.model", query);
+        assert_eq!(lines(&d, "p.model", query), plain, "{query}");
+        plain
+    };
+    // a link with no promise closes the return: the way by C goes on
+    // to B, by the label and by the wildcard, which is folded by node
+    // and round until it meets `u`
+    for query in [
+        format!("{FROM_A}(->p|->u){{4}} | ::name"),
+        format!("{FROM_A}(->p|->u){{4}} @| collapse | ::name"),
+        format!("{FROM_A}(->*){{4}} @| collapse | ::name"),
+    ] {
+        assert_eq!(same(&query), ["B"], "{query}");
+    }
+    same(&format!("{FROM_A}(->*){{1;5}} @| collapse | ::name"));
+    same(&format!("{FROM_A}(->*)+! | ::name"));
+    // the promised link walked back: every edge returns in two steps
+    assert_eq!(
+        same(&format!("{FROM_A}(->p|<-p){{2}} @| collapse | ::name")),
+        ["D"]
+    );
+    same(&format!("{FROM_A}(--p){{1;3}} @| collapse | ::name"));
+    // walked backward alone the link is under its promise
+    assert_eq!(
+        same(&format!(
+            r#"/nodes/*[::name = "E"](<-p){{3}} @| collapse | ::name"#
+        )),
+        ["A"]
+    );
+    // The walk around the group came by a link with no promise: the
+    // node the promised walk meets was visited over `u`.
+    let w = two_links(
+        "around",
+        &["A", "B", "C"],
+        &[("A", "B"), ("B", "C")],
+        &[("B", "A")],
+    );
+    let from_b = r#"/nodes/*[::name = "B"]"#;
+    let query = format!("{from_b}(->u(->p)+){{1}} | ::name");
+    assert_eq!(lines(&w, "plain.model", &query), [""; 0], "{query}");
+    assert_eq!(lines(&w, "p.model", &query), [""; 0], "{query}");
+    assert_eq!(
+        lines(&w, "p.model", &format!("{from_b}->u(->p)+ | ::name")),
+        ["B", "C"]
+    );
+    // Two promised links that close a return between them stay a
+    // refusal (whether each promise is of its own link is an open
+    // ruling, 2026-12-18): it names the link the return closes over.
+    let e = refused(
+        &w,
+        &[],
+        "both.model",
+        &format!("{FROM_A}(->p|->u){{2}} | ::name"),
+    );
+    assert!(
+        e.contains("a cycle under the promise 'edge /ue/*: ::from -- ::to as u acyclic'"),
+        "{e}"
+    );
+    assert!(
+        e.contains("the walk from /nodes/1 returns to /nodes/1 after 2 steps"),
+        "{e}"
+    );
+}
+
+/// A group's guard is asked of a walk once, with the walk's own
+/// counters: "One sequence of edges that divides between nested
+/// repetitions in more than one way is one walk and one thread, and
+/// its counters are those of the division with the fewest outer
+/// repetitions" (spec, Def. Walk). Over the chain A, B, C, D the
+/// walk to C under `((->x){1;2}){1;2}` is one repetition of two
+/// steps or two of one, and its `$iter` is 1. The guard was asked of
+/// each division, so `[$iter = 2]` kept C by the second, a round
+/// that is not the walk's. (The review of 2026-12-17, graph B5.)
+#[test]
+fn a_guard_is_asked_of_a_walk_and_not_of_each_division() {
+    let d = fixture(
+        "divisions",
+        &[("A", "B", 10), ("B", "C", 10), ("C", "D", 10)],
+    );
+    let run = |q: &str| lines(&d, "plain.model", &format!("{FROM_A}{q}"));
+    let facts = " | %(n = ::name; i = $iter; s = $steps)";
+    // the walks and their counters, as before
+    assert_eq!(
+        run(&format!("((->x){{1;2}}){{1;2}}{facts}")),
+        [
+            r#"%(n = "B"; i = 1; s = 1)"#,
+            r#"%(n = "C"; i = 1; s = 2)"#,
+            r#"%(n = "D"; i = 2; s = 3)"#,
+        ]
+    );
+    // the guard reads those counters
+    assert_eq!(
+        run(&format!("((->x){{1;2}}){{1;2}}[$iter = 2]{facts}")),
+        [r#"%(n = "D"; i = 2; s = 3)"#]
+    );
+    assert_eq!(
+        run(&format!("((->x){{1;2}}){{1;2}}[$iter = 1]{facts}")),
+        [r#"%(n = "B"; i = 1; s = 1)"#, r#"%(n = "C"; i = 1; s = 2)"#]
+    );
+    // and answers as the same condition after a pipe does
+    for guard in ["$iter = 1", "$iter = 2", "$iter > 1", "$steps = 2"] {
+        assert_eq!(
+            run(&format!("((->x){{1;2}}){{1;2}}[{guard}]::name")),
+            run(&format!("((->x){{1;2}}){{1;2}} | [{guard}] | ::name")),
+            "{guard}"
+        );
+        assert_eq!(
+            run(&format!("((->x)+)+[{guard}]::name")),
+            run(&format!("((->x)+)+ | [{guard}] | ::name")),
+            "{guard}"
+        );
+    }
+    // every walk of `((->x)+)+` is one repetition at the fewest
+    assert!(run("((->x)+)+[$iter > 1]::name").is_empty());
+    // a floor of two: the division of two repetitions is the fewest
+    // that answers, and the guard reads it
+    assert_eq!(
+        run(&format!("((->x){{1;2}}){{2}}[$iter = 2]{facts}")),
+        [r#"%(n = "C"; i = 2; s = 2)"#, r#"%(n = "D"; i = 2; s = 3)"#]
+    );
+    // under the proximal reach: the nearest walk the guard admits
+    assert_eq!(run("((->x){1;2}){1;2}[$iter = 2]?::name"), ["D"]);
+    // without a guard the reach is as it was
+    assert_eq!(run("((->x)+)+!::name"), ["D"]);
+    assert_eq!(run("((->x)+)+?::name"), ["B", "C", "D"]);
+}

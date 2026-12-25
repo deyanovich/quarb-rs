@@ -9,9 +9,40 @@
 use std::io::Read;
 
 fn main() {
+    // (the help was read as the thing to translate: `--help` ended in
+    // a refusal of a query or a statement. Lang's finding of
+    // 2026-12-18.)
+    const HELP: &str = concat!(
+        "sql2quarb: translate a SQL SELECT statement to a Quarb query.\n",
+        "\n",
+        "usage: sql2quarb [--lenient] [STATEMENT]\n",
+        "\n",
+        "The statement is the operand, or standard input where none is given. The\n",
+        "query goes to standard output, notes to standard error.\n",
+        "  --lenient   taken as the other translators take it (this one has no\n",
+        "              nearest form to write yet)\n",
+        "  -h, --help  this text",
+    );
+    if std::env::args().skip(1).any(|a| a == "--help" || a == "-h") {
+        println!("{HELP}");
+        return;
+    }
     // the translators' common switch: no lenient form here yet
-    let lenient = std::env::args().skip(1).any(|a| a == "--lenient");
-    let input = match std::env::args().skip(1).find(|a| a != "--lenient") {
+    let mut lenient = false;
+    let mut statement = None;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--lenient" => lenient = true,
+            _ if statement.is_none() => statement = Some(arg),
+            // (a second operand was passed over in silence, where
+            // the five other translators refuse one)
+            _ => {
+                eprintln!("usage: sql2quarb [--lenient] [STATEMENT]");
+                std::process::exit(2);
+            }
+        }
+    }
+    let input = match statement {
         Some(a) => a,
         None => {
             let mut s = String::new();

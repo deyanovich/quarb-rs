@@ -5,7 +5,7 @@
 //! and the `| conllu` round trip.
 
 use quarb::koine::{Render, render_nodes};
-use quarb::{AstAdapter, QueryResult, Value};
+use quarb::{ArborAdapter, QueryResult, Value};
 
 /// Two documents: `d1` holds a paragraph of two sentences — one
 /// with a multiword range at ids 9–10 (the numeric-compare case)

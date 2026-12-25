@@ -138,15 +138,15 @@ fn it_binds_nothing() {
 fn a_literal_operand_is_the_regex_literal_with_a_named_group() {
     assert_eq!(
         refusal(r#"= "ab12" | captures((/[a-z]+/))"#),
-        r#"error SYNTAX (query): parse error: 'captures((/[a-z]+/))' answers the pattern's named groups as a record, and this pattern names none: name a group, '(?<name>…)'"#
+        r#"error SYNTAX (query): parse error: 'captures((/[a-z]+/))' answers the pattern's named groups as a record, and this pattern names none: name a group, '(?<name>…)' (at character 21)"#
     );
     assert_eq!(
         refusal(r#"= "ab12" | captures("(?<w>[a-z]+)")"#),
-        r#"error SYNTAX (query): parse error: 'captures("(?<w>[a-z]+)")': a literal is never read as a regular expression but the regex literal, written with its own parentheses, 'captures((/(?<name>…)/))'; a pattern read from the data is 'captures(::pattern)'"#
+        r#"error SYNTAX (query): parse error: 'captures("(?<w>[a-z]+)")': a literal is never read as a regular expression but the regex literal, written with its own parentheses, 'captures((/(?<name>…)/))'; a pattern read from the data is 'captures(::pattern)' (at character 35)"#
     );
     assert_eq!(
         refusal(r#"= "ab12" | captures((/(?<w>a/))"#),
-        r#"error SYNTAX (query): parse error: bad regex '/(?<w>a/': unclosed group"#
+        r#"error SYNTAX (query): parse error: bad regex '/(?<w>a/': unclosed group (at character 21)"#
     );
     assert_eq!(
         refusal(r#"= "ab12" | captures"#),

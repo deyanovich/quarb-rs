@@ -40,6 +40,15 @@ fn dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// The ancestry digest of the first and of the second row of
+/// `lib.csv`, which an entry of the provenance layer bears after `**`
+/// where the session asks for it (spec: Digests), as the session
+/// printed them.
+const OF_ROW: [&str; 2] = [
+    "cfe46be356ac5c0cae7130396522cc2e9aff00e044ba97a67e53b507636ed6f5",
+    "08c53d35ccf07eaee6c15ea542b08f964edd082d8c23cb9c31c27b7e5fd233f7",
+];
+
 fn quai(dir: &std::path::Path, args: &[&str], lines: &str) -> (String, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_quai"))
         .args(args)
@@ -95,23 +104,23 @@ fn a_notebook_shows_the_layer_where_the_session_asks() {
          &3  session(--prov)\n\n\
          &4  /lib/row[1] | %(t = ::title; n = 1)\n\
          \x20   %(t = \"The Iliad\"; n = 1)\n\
-         \x20       t  /lib/row[1]::title{at}\n\
+         \x20       t  lib:/row[1]::title{at}\n\
          \x20       n\n\n\
          &5  /lib/row::title\n\
          \x20   The Iliad\n\
-         \x20       /lib/row[1]::title{at}\n\
+         \x20       lib:/row[1]::title{at}\n\
          \x20   The Odyssey\n\
-         \x20       /lib/row[2]::title{at}\n\n\
+         \x20       lib:/row[2]::title{at}\n\n\
          &6  session(--prov=off) | /lib/row[1]::title\n\
          \x20   The Iliad\n\n\
          &7  /lib/row[1]::title\n\
          \x20   The Iliad\n\n\
          &8  session(--prov) | /lib/row[2]::title\n\
          \x20   The Odyssey\n\
-         \x20       /lib/row[2]::title{at}\n\n\
+         \x20       lib:/row[2]::title{at}\n\n\
          &9  /lib/row[2]::pages\n\
          \x20   430\n\
-         \x20       /lib/row[2]::pages{at}\n"
+         \x20       lib:/row[2]::pages{at}\n"
     );
     assert!(out.starts_with(&want), "{out}\n{err}");
     let _ = std::fs::remove_dir_all(&d);
@@ -131,8 +140,8 @@ fn a_typed_session_shows_the_layer() {
     assert!(
         out.contains(&format!(
             "%(t = \"The Odyssey\"; p = \"430\")\n\
-             \x20   t  /row[2]::title{at}\n\
-             \x20   p  /row[2]::pages{at}\n"
+             \x20   t  lib:/row[2]::title{at}\n\
+             \x20   p  lib:/row[2]::pages{at}\n"
         )),
         "{out}\n{err}"
     );
@@ -181,27 +190,50 @@ fn a_reproducible_session_prints_no_instant_of_the_machine() {
     std::fs::write(
         d.join("nb.quai"),
         "    mount lib=lib.csv;\n\n\
-         \x20   session(--reproducible; --prov)\n\n\
+         \x20   session(--reproducible --prov --ancestry-digest)\n\n\
          \x20   /lib/row[1] | %(t = ::title; n = 1)\n\n\
          \x20   /lib/row[2]:provenance\n\n\
          \x20   session(--reproducible=off)\n\n\
-         \x20   /lib/row[2]::title\n",
+         \x20   /lib/row[2]::title\n\n\
+         \x20   session(--prov=off)\n\n\
+         \x20   /lib/row[1]::title\n\n\
+         \x20   session\n\n\
+         \x20   session(--ancestry-digest=off)\n\n\
+         \x20   /lib/row[1]::title\n",
     )
     .unwrap();
     let (out, err) = quai(&d, &["--run", "nb.quai"], "");
-    let want = "&1  mount lib=lib.csv;\n\n\
-                &2  session(--reproducible; --prov)\n\n\
-                &3  /lib/row[1] | %(t = ::title; n = 1)\n\
-                \x20   %(t = \"The Iliad\"; n = 1)\n\
-                \x20       t  /lib/row[1]::title\n\
-                \x20       n\n\n\
-                &4  /lib/row[2]:provenance\n\
-                \x20   ?/lib/row[2]\n\
-                \x20       /lib/row[2]\n\n\
-                &5  session(--reproducible=off)\n\n\
-                &6  /lib/row[2]::title\n\
-                \x20   The Odyssey\n\
-                \x20       /lib/row[2]::title@2001-09-09T01:46:40Z\n";
-    assert!(out.starts_with(want), "{out}\n{err}");
+    // (a digest that the session asks for is the data's own and
+    // stays: a line of the provenance layer ends in it, and so does
+    // the provenance string a query reads. With the place no longer
+    // asked the session shows the digests alone, each entry its
+    // instant and its digest, and with no digest asked nothing.)
+    let [one, two] = OF_ROW;
+    let want = format!(
+        "&1  mount lib=lib.csv;\n\n\
+         &2  session(--reproducible --prov --ancestry-digest)\n\n\
+         &3  /lib/row[1] | %(t = ::title; n = 1)\n\
+         \x20   %(t = \"The Iliad\"; n = 1)\n\
+         \x20       t  lib:/row[1]::title**{one}\n\
+         \x20       n\n\n\
+         &4  /lib/row[2]:provenance\n\
+         \x20   ?lib:/row[2]**{two}\n\
+         \x20       lib:/row[2]**{two}\n\n\
+         &5  session(--reproducible=off)\n\n\
+         &6  /lib/row[2]::title\n\
+         \x20   The Odyssey\n\
+         \x20       lib:/row[2]::title@2001-09-09T01:46:40Z**{two}\n\n\
+         &7  session(--prov=off)\n\n\
+         &8  /lib/row[1]::title\n\
+         \x20   The Iliad\n\
+         \x20       @2001-09-09T01:46:40Z**{one}\n\n\
+         &9  session\n\
+         \x20   %(pretty = \"off\"; precision = 6; diagnostics = \"warning\"; \
+         ancestry-digest = true)\n\n\
+         &10  session(--ancestry-digest=off)\n\n\
+         &11  /lib/row[1]::title\n\
+         \x20   The Iliad\n"
+    );
+    assert!(out.starts_with(&want), "{out}\n{err}");
     let _ = std::fs::remove_dir_all(&d);
 }

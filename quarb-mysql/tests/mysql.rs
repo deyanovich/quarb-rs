@@ -401,3 +401,41 @@ fn a_blob_cell_is_a_bytes_value() {
         std::panic::resume_unwind(e);
     }
 }
+
+/// The key the rows of a `top` are fetched by: the table's one key
+/// column, where the scan reads the command's column as a number.
+#[test]
+#[ignore = "needs QUARB_MYSQL pointing at a music database"]
+fn the_rows_of_a_top_are_fetched_by_the_key() {
+    let config = std::env::var("QUARB_MYSQL").expect("QUARB_MYSQL connection URL");
+    let door = quarb_mysql::PlanDoor::connect(&config).unwrap();
+    let key = |table: &str, column: &str| door.top_rows_key(table, Some(column)).unwrap();
+    assert_eq!(key("tracks", "secs"), Some(("`id`".to_string(), None)));
+    assert_eq!(key("tracks", "price"), Some(("`id`".to_string(), None)));
+    assert_eq!(key("tracks", "title"), None);
+    assert_eq!(key("tracks", "nosuch"), None);
+    assert_eq!(key("nosuch", "secs"), None);
+    // for a cut of the first rows: the key alone
+    assert_eq!(
+        door.top_rows_key("tracks", None).unwrap(),
+        Some(("`id`".to_string(), None))
+    );
+}
+
+/// What a column refers to, for a plan that follows the reference in
+/// its statement: the far table and its key, by the catalog's one
+/// declared key.
+#[test]
+#[ignore = "needs QUARB_MYSQL pointing at a music database"]
+fn the_door_names_what_a_column_refers_to() {
+    let config = std::env::var("QUARB_MYSQL").expect("QUARB_MYSQL");
+    let door = quarb_mysql::PlanDoor::connect(&config).unwrap();
+    let target = |table: &str, column: &str| door.reference_target(table, column).unwrap();
+    let to = |table: &str, key: &str| Some((table.to_string(), key.to_string()));
+    assert_eq!(target("tracks", "album_id"), to("albums", "id"));
+    assert_eq!(target("albums", "artist_id"), to("artists", "id"));
+    assert_eq!(target("invoices", "track_id"), to("tracks", "id"));
+    assert_eq!(target("tracks", "title"), None);
+    assert_eq!(target("tracks", "nosuch"), None);
+    assert_eq!(target("nosuch", "album_id"), None);
+}

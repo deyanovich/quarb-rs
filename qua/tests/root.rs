@@ -91,6 +91,18 @@ fn a_path_no_node_matches_refuses_at_mount() {
     let (_, err, ok) = qua(&dir, &["//*", "j.json?root=/zz"]);
     assert!(!ok);
     assert!(err.contains("root: no node at \"/zz\""), "{err}");
+    // A step written in quotes, as a query's path writes a name, is
+    // no name of a root's, and the refusal says how a root's names
+    // are written (the specification: "PATH is a name path, as
+    // :name-path answers one"; lang's note of 2026-12-23).
+    let (_, err, ok) = qua(&dir, &["//*", "j.json?root='a'"]);
+    assert!(!ok);
+    assert_eq!(
+        err.trim(),
+        "error SOURCE_NOT_OPENED (mount): mount 'j.json?root='a'': root: no node at \"'a'\" \
+         (''a'' names nothing under /); a root's names are written as they stand, with no \
+         quotes, as ':name-path' prints them. Check the source: qua man SOURCE_NOT_OPENED"
+    );
     let (_, err, ok) = qua(&dir, &["--root", "/a", "//*", "x=j.json", "y=j.json"]);
     assert!(!ok);
     assert!(err.contains("one mounted source"), "{err}");

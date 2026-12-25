@@ -8,6 +8,24 @@
 use std::io::Read;
 
 fn main() {
+    // (the help was read as the thing to translate: `--help` ended in
+    // a refusal of a query or a statement. Lang's finding of
+    // 2026-12-18.)
+    const HELP: &str = concat!(
+        "quarb2xpath: translate a Quarb query to an XPath 1.0 expression.\n",
+        "\n",
+        "usage: quarb2xpath [--lenient] [QUERY]\n",
+        "\n",
+        "The query is the operand, or standard input where none is given. The\n",
+        "expression goes to standard output, notes and warnings to standard error.\n",
+        "  --lenient   write a construct that has no exact form in its nearest one, with a\n",
+        "              warning that names what differs (without it such a one is refused)\n",
+        "  -h, --help  this text",
+    );
+    if std::env::args().skip(1).any(|a| a == "--help" || a == "-h") {
+        println!("{HELP}");
+        return;
+    }
     let mut lenient = false;
     let mut query = None;
     for arg in std::env::args().skip(1) {

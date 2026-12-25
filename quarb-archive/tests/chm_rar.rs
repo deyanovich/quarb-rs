@@ -4,10 +4,10 @@
 //! checked in) and RAR behind the `rar` feature (a tiny archive
 //! from the unrar crate's own test data).
 
-use quarb::{AstAdapter, QueryResult};
+use quarb::{ArborAdapter, QueryResult};
 use quarb_archive::ArchiveAdapter;
 
-fn values<A: AstAdapter>(a: &A, q: &str) -> Vec<String> {
+fn values<A: ArborAdapter>(a: &A, q: &str) -> Vec<String> {
     match quarb::run(q, a).unwrap() {
         QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
         QueryResult::Nodes(ns) => ns.iter().map(|n| a.name(*n).unwrap_or_default()).collect(),
@@ -71,4 +71,47 @@ fn a_rar_is_read_only_with_the_feature() {
         let e = opened.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("`rar` feature"), "{e}");
     }
+}
+
+/// A member of a RAR under a password is listed from its header and
+/// not read: its value is null and READING names it, as a zip's is
+/// (the user's ruling of 2026-12-21, lang's L28), and the members
+/// beside it are read. The library ends the archive at the read that
+/// fails, so the whole mount was refused. The file is the unrar
+/// crate's own test data, as `unicode.rar` is: one member,
+/// `.gitignore`, its data encrypted and its header plain.
+#[test]
+fn a_rar_member_under_a_password_is_listed_and_told_of() {
+    if !cfg!(feature = "rar") {
+        return;
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/crypted.rar");
+    let a = ArchiveAdapter::open(&path).unwrap();
+    let _ = quarb::take_at_mount();
+    let (result, diagnostics) = quarb::run_told_with_defs(
+        "//* | %(:path; :::size; v = ::)",
+        &quarb::Defs::default(),
+        &a,
+    )
+    .unwrap();
+    let values: Vec<String> = match result {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect(),
+        quarb::QueryResult::Nodes(_) => Vec::new(),
+    };
+    assert_eq!(
+        values,
+        [r#"%(path = "/.gitignore"; size = 18_B; v = null)"#]
+    );
+    let lines: Vec<String> = quarb::take_at_mount()
+        .iter()
+        .chain(diagnostics.iter())
+        .map(|d| d.line())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "warning READING (/.gitignore): '/.gitignore' could not be read: it is encrypted, and \
+          this reader takes no password; its value is null. Repair or unpack it: qua man READING"
+        ]
+    );
 }

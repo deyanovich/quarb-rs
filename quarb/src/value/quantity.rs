@@ -126,6 +126,72 @@ pub const CURRENCIES: &[&str] = &[
     "VUV", "WST", "XAF", "XCD", "XCG", "XOF", "XPF", "YER", "ZAR", "ZMW", "ZWG",
 ];
 
+/// The decimals of a built-in currency's minor unit, as ISO 4217
+/// gives them: two, but for the currencies that have no minor unit
+/// (the yen, the won, the franc of the two African unions) and for
+/// the dinars and the rial of three. `None` for a unit that is no
+/// built-in currency. What `pretty` fills a currency's magnitude to
+/// (spec: Output Commands, "drawn with the decimals of its
+/// currency"; the user's ruling of 2026-12-24).
+///
+/// The list is the standard's and not the CLDR's: the CLDR's
+/// fractions give no digits to sixteen more currencies (the forint,
+/// the rupiah, the Iraqi dinar among them), for cash as it is paid.
+pub fn currency_decimals(unit: &str) -> Option<usize> {
+    if !CURRENCIES.contains(&unit) {
+        return None;
+    }
+    Some(match unit {
+        "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF" | "UGX"
+        | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
+        "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
+        _ => 2,
+    })
+}
+
+/// A quantity as `pretty` draws it, from the text it prints as, the
+/// magnitude and `_unit`, under a locale or under none: where the
+/// unit is a built-in currency the magnitude has at least the
+/// decimals of the currency's minor unit ([`currency_decimals`]),
+/// zeros filled after the mark the text is written with, and no
+/// digit dropped. Any other value, a quantity of any other unit and
+/// a magnitude in an exponent form are the text as it is.
+pub fn currency_filled(v: &crate::value::Value, printed: String, mark: char) -> String {
+    let crate::value::Value::Quantity { .. } = v else {
+        return printed;
+    };
+    let canonical = v.to_string();
+    let Some(decimals) = canonical
+        .split_once('_')
+        .and_then(|(_, unit)| currency_decimals(unit))
+    else {
+        return printed;
+    };
+    let Some((magnitude, unit)) = printed.split_once('_') else {
+        return printed;
+    };
+    if !magnitude.chars().last().is_some_and(|c| c.is_ascii_digit())
+        || magnitude.contains(['e', 'E'])
+    {
+        return printed;
+    }
+    let written = magnitude
+        .rsplit_once(mark)
+        .map_or(0, |(_, after)| after.chars().count());
+    if written >= decimals {
+        return printed;
+    }
+    let mut out = String::with_capacity(printed.len() + decimals + 1);
+    out.push_str(magnitude);
+    if written == 0 {
+        out.push(mark);
+    }
+    out.extend(std::iter::repeat_n('0', decimals - written));
+    out.push('_');
+    out.push_str(unit);
+    out
+}
+
 /// The GOST 8.417 designations (spec: Cyrillic Designations): each
 /// a built-in alias of an SI symbol, read always, printed under the
 /// Russian locale.
@@ -617,6 +683,44 @@ pub fn is_name_char(c: char) -> bool {
     c.is_alphabetic() || is_currency_symbol(c) || c == '%'
 }
 
+/// Whether `unit` is the written form of a unit that only divides:
+/// `1`, then one division or more, each by a unit's name with its
+/// power, `1/h`, `1/m^2`, `1/m/s`. It is what the engine prints where
+/// a quotient leaves a unit under the line alone (`4_m/s div 2_m` is
+/// `2_1/s`), and it is read wherever a unit is read, so that the
+/// printed quantity reads back (the user's ruling of 2026-12-21, L89:
+/// "agreed: 1(a) ... 1(a) is not specific to the division of a number
+/// by a quantity - you can already get the same issue with 4_m/s div
+/// 2_m (result: 2_1/s)"). A product after the `1/`, `1/m*s`, is no
+/// such form: the ruling is of the unit that only divides, and
+/// nothing prints the other.
+pub(crate) fn only_divides(unit: &str) -> bool {
+    let Some(under) = unit.strip_prefix("1/") else {
+        return false;
+    };
+    under.split('/').all(|term| {
+        let (name, power) = match term.split_once('^') {
+            Some((name, power)) => (name, Some(power)),
+            None => (term, None),
+        };
+        !name.is_empty()
+            && name.chars().all(is_name_char)
+            && power.is_none_or(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
+/// Whether `unit` is shaped as a unit expression: a unit's first
+/// character (a letter, a currency sign), or the `1/` of a unit that
+/// only divides ([`only_divides`]), then letters, digits and the
+/// operators of an expression (`km/h`, `m^2`, `1/s`). That the names
+/// are units the run knows is the table's to say.
+pub(crate) fn unit_shaped(unit: &str) -> bool {
+    (unit.chars().next().is_some_and(is_name_char) || only_divides(unit))
+        && unit
+            .chars()
+            .all(|c| is_name_char(c) || c.is_ascii_digit() || matches!(c, '*' | '/' | '^'))
+}
+
 fn is_currency_symbol(c: char) -> bool {
     matches!(
         c,
@@ -1003,10 +1107,59 @@ pub fn scale_expr_with(
     }
     // an opaque unit where the moment allows one
     if OPAQUE_ALLOWED.with(|c| c.get()) {
+        // A currency's sign among the factors of a compound is the
+        // code it stands for, as the sign alone is (the word road
+        // above reads `$` as USD, and no compound): the quantity is
+        // the one its code writes, and prints "its unit as written,
+        // so that the printed value is a bare word that reads back
+        // as the same quantity" (spec: Physical Quantities). (The
+        // sign was an opaque name of its own there, so `1_$/kg` was
+        // unequal to `1_USD/kg`, and the quotient `6_$ / 2_kg`,
+        // which prints `3_$/kg`, unequal to the literal it prints
+        // as. The review of 2026-12-17, values B13.)
+        if let Some(coded) = signs_as_codes(expr) {
+            return scale_expr_with(&coded, custom);
+        }
         let unit = open.unit_with(expr, &Names(custom)).ok()?;
         return Some((unit.factor.to_f64(), open.spell(&unit.dimension)));
     }
     None
+}
+
+/// A compound unit expression with every factor that is a currency's
+/// sign (`$`, `€`: no letter in it, and a word of the dictionary for a
+/// currency's code) written as that code: `$/kg` as `USD/kg`. `None`
+/// where the expression is no compound or holds no such factor.
+fn signs_as_codes(expr: &str) -> Option<String> {
+    if !expr.contains(['*', '/', '^']) {
+        return None;
+    }
+    let mut out = String::with_capacity(expr.len() + 4);
+    let mut changed = false;
+    let mut rest = expr;
+    loop {
+        let end = rest.find(['*', '/']).unwrap_or(rest.len());
+        let term = &rest[..end];
+        let name = term.split_once('^').map_or(term, |(name, _)| name);
+        let code = (!name.is_empty() && !name.chars().any(char::is_alphabetic))
+            .then(|| crate::value::unit_words::word_symbol(name))
+            .flatten()
+            .filter(|symbol| currency_code(symbol).is_some());
+        match code {
+            Some(code) => {
+                out.push_str(code);
+                changed = true;
+            }
+            None => out.push_str(name),
+        }
+        out.push_str(&term[name.len()..]);
+        if end == rest.len() {
+            break;
+        }
+        out.push_str(&rest[end..=end]);
+        rest = &rest[end + 1..];
+    }
+    changed.then_some(out)
 }
 
 /// The written unit of a product (`mul` true) or quotient of two
@@ -1381,12 +1534,12 @@ pub fn parse_unit_text_with(
         let magnitude = value * w.factor;
         return Some((scale_by(magnitude, factor), base, magnitude, w.expr));
     }
-    if unit.is_empty()
-        || !unit
-            .chars()
-            .all(|c| is_name_char(c) || c.is_ascii_digit() || matches!(c, '*' | '/' | '^'))
-        || !unit.chars().next().is_some_and(is_name_char)
-    {
+    // (a unit that only divides opens with `1/`, `2_1/s`, `2 1/s`:
+    // the form a quotient prints, which was read here in no spelling,
+    // so `"2 1/s" = 2_Hz` was false with no word and a quantity
+    // written into a file as `2_1/s` came back a text; the ruling
+    // L89 of 2026-12-21)
+    if !unit_shaped(unit) {
         return None;
     }
     // An opaque unit reads through the underscore alone: `12_EUR`
@@ -1609,6 +1762,34 @@ fn prefix_stem(unit: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    /// Every built-in currency has the decimals of its minor unit,
+    /// two but for the ones ISO 4217 gives none or three, and no
+    /// other unit has any.
+    #[test]
+    fn a_currency_has_its_minor_units_decimals() {
+        use super::{CURRENCIES, currency_decimals};
+        for code in CURRENCIES {
+            assert!(matches!(currency_decimals(code), Some(0 | 2 | 3)), "{code}");
+        }
+        assert_eq!(currency_decimals("EUR"), Some(2));
+        assert_eq!(currency_decimals("JPY"), Some(0));
+        assert_eq!(currency_decimals("XOF"), Some(0));
+        assert_eq!(currency_decimals("KWD"), Some(3));
+        // (the standard's, where the CLDR's fractions give none)
+        assert_eq!(currency_decimals("HUF"), Some(2));
+        assert_eq!(currency_decimals("IQD"), Some(3));
+        let count = |n: usize| {
+            CURRENCIES
+                .iter()
+                .filter(|c| currency_decimals(c) == Some(n))
+                .count()
+        };
+        assert_eq!((count(0), count(3)), (16, 7));
+        for unit in ["km", "apples", "EUR/kg", "eur", ""] {
+            assert_eq!(currency_decimals(unit), None, "{unit}");
+        }
+    }
+
     #[test]
     fn standard_units_resolve_however_spelled() {
         // The ruling of 2026-10-31: kWh is an energy, keV an energy,
@@ -1857,6 +2038,62 @@ mod tests {
         assert_eq!(dimension_of("m^2*kg/s^2"), "L^2*M/T^2");
         assert_eq!(dimension_of("m/s"), "L/T");
         assert_eq!(dimension_of("1"), "1");
+    }
+
+    #[test]
+    fn a_unit_that_only_divides_opens_with_one_over() {
+        // the form a quotient prints (the user's ruling of 2026-12-21,
+        // L89 1(a)): `1`, then divisions by names with their powers
+        for unit in ["1/s", "1/h", "1/m^2", "1/m/s", "1/s^2/kg", "1/€", "1/год"] {
+            assert!(only_divides(unit), "{unit}");
+            assert!(unit_shaped(unit), "{unit}");
+        }
+        // no product after the `1/`, no number under the line, no
+        // negative power, no operator at an end, nothing but the `1`
+        for unit in [
+            "1/m*s", "1/2", "1/", "1", "1/s/", "1//s", "1/s^", "1/s^-1", "1/m2", "1*m", "2/s",
+            "10/s", "/s", "",
+        ] {
+            assert!(!only_divides(unit), "{unit}");
+            assert!(!unit_shaped(unit), "{unit}");
+        }
+        // a unit that opens with its name is shaped as before, a
+        // product in it or not
+        for unit in ["km", "km/h", "kW*h", "m*kg/s^2", "€", "%"] {
+            assert!(!only_divides(unit), "{unit}");
+            assert!(unit_shaped(unit), "{unit}");
+        }
+        // unit text: with the underscore and spaced
+        for text in ["2_1/s", "2 1/s"] {
+            let (bv, base, wv, wu) = parse_unit_text(text).unwrap();
+            assert_eq!(
+                (bv, base.as_str(), wv, wu.as_str()),
+                (2.0, "1/s", 2.0, "1/s"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            parse_unit_text("3_1/min").map(|t| (t.0, t.1)),
+            Some((0.05, "1/s".into()))
+        );
+        assert_eq!(
+            parse_unit_text("5 1/m^2").map(|t| (t.0, t.1)),
+            Some((5.0, "1/m^2".into()))
+        );
+        // the inverse of a unit of time's inverse is time
+        assert_eq!(parse_unit_text("3_1/Hz").map(|t| t.1), Some("s".into()));
+        // an opaque unit under the line reads through the underscore
+        // alone, as above it
+        assert_eq!(
+            parse_unit_text("5_1/apples").map(|t| t.1),
+            Some("1/apples".into())
+        );
+        assert_eq!(parse_unit_text("5 1/apples"), None);
+        // a fraction, a number glued to its slash, a unit alone and a
+        // product after the `1/` are no unit text, as before
+        for text in ["5 1/2", "21/s", "1/s", "2 1/s*m", "2_1/s*m", "2 /s", "2_/s"] {
+            assert_eq!(parse_unit_text(text), None, "{text}");
+        }
     }
 
     #[test]

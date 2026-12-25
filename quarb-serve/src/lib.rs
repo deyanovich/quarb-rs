@@ -7,7 +7,7 @@
 //! issue tracker, a build graph) implements a `quarb-serve`
 //! subcommand; `qua` spawns it and navigates over line-oriented
 //! JSON on stdin/stdout, one request per line, one response per
-//! line, mirroring the `AstAdapter` methods:
+//! line, mirroring the `ArborAdapter` methods:
 //!
 //! ```text
 //! → {"op":"hello","typed":true}
@@ -20,10 +20,10 @@
 //! ← {"value":{"t":"list","v":[{"t":"str","v":"key"}]}}
 //! ```
 //!
-//! **Server side** (the tool): implement `AstAdapter` over your
+//! **Server side** (the tool): implement `ArborAdapter` over your
 //! own model and hand it to [`serve`] — three lines. Non-Rust
 //! tools implement the protocol directly; it is a small fixed set
-//! of operations over JSON, one per `AstAdapter` method (plus the
+//! of operations over JSON, one per `ArborAdapter` method (plus the
 //! `hello`/`format`/`locator` session ops).
 //!
 //! **Client side** (`qua`): [`ServeAdapter::spawn`] runs a
@@ -63,7 +63,7 @@
 //! the display-string encoding (`{"t":"str"}`) — no version bump,
 //! `"serve": 1` unchanged. Records stay stringly on every wire.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use serde_json::{Value as Json, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -462,7 +462,7 @@ fn read_msg(inp: &mut impl BufRead, wire: Wire) -> Result<Option<Json>, String> 
 /// quarb_serve::serve(&vault.arbor(), |n| vault.locator(n), "my-tool");
 /// ```
 pub fn serve(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     locator: impl Fn(NodeId) -> String,
     name: &str,
 ) -> std::io::Result<()> {
@@ -502,7 +502,7 @@ pub fn serve(
 /// testable; `typed` is the session's negotiated value capability,
 /// set by the hello request's `"typed": true` field.
 fn respond(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     locator: &impl Fn(NodeId) -> String,
     name: &str,
     req: &Json,
@@ -578,7 +578,7 @@ fn respond(
 // ---------------------------------------------------------------
 
 /// A served adapter: a child process speaking the protocol,
-/// presented as an ordinary `AstAdapter`.
+/// presented as an ordinary `ArborAdapter`.
 pub struct ServeAdapter {
     child: RefCell<std::process::Child>,
     stdin: RefCell<std::process::ChildStdin>,
@@ -590,6 +590,9 @@ pub struct ServeAdapter {
     cache: RefCell<HashMap<String, Json>>,
     /// The program as the mount wrote it, for SERVE_UNANSWERED.
     command: String,
+    /// The stream is out of step and is read no more: a line that was
+    /// no message stood where an answer was due ([`Self::call`]).
+    out_of_step: std::cell::Cell<bool>,
 }
 
 /// Why a request has no answer.
@@ -599,6 +602,9 @@ enum Unanswered {
     Closed,
     /// What the program wrote is no message, in the reader's words.
     NoMessage(String),
+    /// An earlier line was no message: the stream is out of step and
+    /// the request was not sent.
+    OutOfStep,
     /// The program answered with an error, in its words.
     Refused(String),
     /// The request could not be written. A broken pipe is no such
@@ -611,6 +617,9 @@ impl From<Unanswered> for ServeError {
     fn from(unanswered: Unanswered) -> ServeError {
         match unanswered {
             Unanswered::Closed => ServeError::Protocol("server closed the stream".into()),
+            Unanswered::OutOfStep => ServeError::Protocol(
+                "the stream is out of step after a line that is no message".into(),
+            ),
             Unanswered::NoMessage(why) | Unanswered::Refused(why) => ServeError::Protocol(why),
             Unanswered::Unwritten(e) => ServeError::Io(e),
         }
@@ -668,6 +677,7 @@ impl ServeAdapter {
             wire: RefCell::new(Wire::Json),
             cache: RefCell::new(HashMap::new()),
             command: command.to_string(),
+            out_of_step: std::cell::Cell::new(false),
         };
         // `typed: true` asks for structured instant/duration/quantity
         // encodings; old servers ignore the unknown field and answer
@@ -703,13 +713,32 @@ impl ServeAdapter {
         if let Some(c) = self.cache.borrow().get(&key) {
             return Ok(c.clone());
         }
+        // A line that is no message leaves the stream out of step:
+        // the protocol carries no number of the request, so the
+        // answer the program then writes to this request would be
+        // read as the answer to the next, and so to the end of the
+        // run, each kept in the cache under the wrong request. The
+        // stream is read no more, and every request after takes its
+        // default: "short or empty", as SERVE_UNANSWERED says. (The
+        // requests went on: with one stray line before its first
+        // `name` answer a shelf of three answered null, Iliad,
+        // Odyssey, the second node under the first's name. The
+        // review of 2026-12-17, frontends B3.)
+        if self.out_of_step.get() {
+            return Err(Unanswered::OutOfStep);
+        }
         let wire = *self.wire.borrow();
         let resp = exchange(
             &mut *self.stdin.borrow_mut(),
             &mut *self.stdout.borrow_mut(),
             wire,
             req,
-        )?;
+        )
+        .inspect_err(|why| {
+            if matches!(why, Unanswered::NoMessage(_)) {
+                self.out_of_step.set(true);
+            }
+        })?;
         self.cache.borrow_mut().insert(key, resp.clone());
         Ok(resp)
     }
@@ -740,7 +769,8 @@ impl ServeAdapter {
     fn unanswered(&self, req: &Json, why: &Unanswered) {
         let op = req.pointer("/op").and_then(|v| v.as_str()).unwrap_or("");
         let what = match why {
-            Unanswered::Refused(_) | Unanswered::Unwritten(_) => return,
+            // (out of step: the line that was no message is told)
+            Unanswered::Refused(_) | Unanswered::Unwritten(_) | Unanswered::OutOfStep => return,
             Unanswered::Closed => {
                 format!("its stream closed before it answered a '{op}' request")
             }
@@ -757,7 +787,7 @@ impl ServeAdapter {
             ),
             &format!(
                 "{what}; a request left unanswered takes what its operation answers by \
-                 default, so the answer can be short or empty"
+                 default, so the result can be short or empty"
             ),
         );
     }
@@ -778,7 +808,7 @@ impl Drop for ServeAdapter {
     }
 }
 
-impl AstAdapter for ServeAdapter {
+impl ArborAdapter for ServeAdapter {
     fn root(&self) -> NodeId {
         NodeId(
             self.call_ok(json!({"op": "root"}))
@@ -1090,7 +1120,7 @@ mod tests {
     /// A two-node toy adapter with one annotated edge, for dispatch
     /// tests.
     struct Toy;
-    impl AstAdapter for Toy {
+    impl ArborAdapter for Toy {
         fn root(&self) -> NodeId {
             NodeId(0)
         }

@@ -29,25 +29,25 @@ fn answers(q: &str) -> Vec<String> {
 #[test]
 fn a_step_takes_its_name_from_a_regula() {
     assert_eq!(
-        answers(r#"= "books" | .k | /"${$.k}"/1/title::"#),
+        answers(r#"^ | "books" | .k | /"${$.k}"/1/title::"#),
         ["Anna Karenina"]
     );
-    assert_eq!(answers(r#"= "books" | .k | /"${$.k}"/* @| count"#), ["2"]);
-    assert_eq!(answers(r#"= "shelf" | .k | /"${$.k}"/a::"#), ["1"]);
+    assert_eq!(answers(r#"^ | "books" | .k | /"${$.k}"/* @| count"#), ["2"]);
+    assert_eq!(answers(r#"^ | "shelf" | .k | /"${$.k}"/a::"#), ["1"]);
     // a part of the name, a later step, the descendant axis
     assert_eq!(
-        answers(r#"= "tit" | .k | /books/*/"${$.k}le"::"#),
+        answers(r#"^ | "tit" | .k | /books/*/"${$.k}le"::"#),
         ["Anna Karenina", "Iliad"]
     );
-    assert_eq!(answers(r#"= "books" | .k | //"${$.k}" @| count"#), ["1"]);
+    assert_eq!(answers(r#"^ | "books" | .k | //"${$.k}" @| count"#), ["1"]);
     // inside a predicate's path
     assert_eq!(
-        answers(r#"= "tags" | .k | /books/*[/"${$.k}"/*:: = "epic"]/title::"#),
+        answers(r#"^ | "tags" | .k | /books/*[/"${$.k}"/*:: = "epic"]/title::"#),
         ["Iliad"]
     );
     // a name that names nothing answers nothing
     assert_eq!(
-        answers(r#"= "none" | .k | /"${$.k}"/1/title:: @| count"#),
+        answers(r#"^ | "none" | .k | /"${$.k}"/1/title:: @| count"#),
         ["0"]
     );
     // a quoted name with nothing to expand is the name it was

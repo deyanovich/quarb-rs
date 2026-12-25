@@ -4,7 +4,7 @@
 //! of XML), after the entries real producers write.
 use std::io::Write;
 
-use quarb::{AstAdapter, NodeId, QueryResult, Value};
+use quarb::{ArborAdapter, NodeId, QueryResult, Value};
 
 const NS: &str = r#"xmlns:ofd="http://www.ofdspec.org/2016""#;
 
@@ -94,7 +94,7 @@ fn sawyer(outline: bool) -> Vec<u8> {
     ])
 }
 
-fn values(q: &str, a: &impl AstAdapter) -> Vec<String> {
+fn values(q: &str, a: &impl ArborAdapter) -> Vec<String> {
     match quarb::run(q, a).unwrap() {
         QueryResult::Values(vs) => vs.iter().map(Value::to_string).collect(),
         QueryResult::Nodes(ns) => ns.iter().map(|n| a.name(*n).unwrap_or_default()).collect(),

@@ -6,7 +6,7 @@
 //! container's trait cannot be redefined; an undefined trait still
 //! matches nothing.
 
-use quarb::AstAdapter as _;
+use quarb::ArborAdapter as _;
 use quarb_json::JsonAdapter;
 use quarb_model::{ModelAdapter, parse_model};
 
@@ -38,8 +38,8 @@ fn a_declared_trait_is_decided_at_the_node() {
         r#"
         trait <entry>: items;
         trait <long>: [::pages > 100];
-        trait <titled>: <object>[::title];
-        trait <short-book>: <object && !long>[::kind = "book"];
+        trait <titled>: <!list && !scalar>[::title];
+        trait <short-book>: <!list && !scalar && !long>[::kind = "book"];
         "#,
     );
     // `entry` by name: the node's own name is what the matcher tests.
@@ -52,7 +52,7 @@ fn a_declared_trait_is_decided_at_the_node() {
     assert_eq!(values(&a, "//*<titled && !long> @| count"), ["2"]);
     assert_eq!(
         values(&a, "/items/1 | :traits"),
-        ["object, long, titled"].map(|s| s.to_string())
+        ["long, titled"].map(|s| s.to_string())
     );
     // Undefined stays silent.
     assert_eq!(values(&a, "//*<nothing> @| count"), ["0"]);
@@ -107,7 +107,7 @@ fn refusals() {
     // A built-in trait, and a derived container's trait.
     let m = ModelAdapter::new(
         JsonAdapter::parse(DOC).unwrap(),
-        parse_model("trait <object>: [::pages];").unwrap(),
+        parse_model("trait <list>: [::pages];").unwrap(),
     );
     assert!(m.check_declared_traits().is_err());
     let m = ModelAdapter::new(

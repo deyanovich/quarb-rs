@@ -39,11 +39,11 @@ fn refuse(q: &str) -> String {
 #[test]
 fn a_text_grafts_and_the_thread_walks_on() {
     assert_eq!(
-        run(r#"= "{\"t\": 1}" | graft(json) | /t::"#).unwrap(),
+        run(r#"^ | "{\"t\": 1}" | graft(json) | /t::"#).unwrap(),
         vec!["1"]
     );
     assert_eq!(
-        run(r#"= "[1, 2]" | graft(json) | /*::"#).unwrap(),
+        run(r#"^ | "[1, 2]" | graft(json) | /*::"#).unwrap(),
         vec!["1", "2"]
     );
     assert_eq!(
@@ -52,7 +52,7 @@ fn a_text_grafts_and_the_thread_walks_on() {
     );
     assert_eq!(run("/xml:: | graft(xml) | /r/x::").unwrap(), vec!["1"]);
     // The notation's synonyms read as the notation.
-    assert_eq!(run(r#"= "t: 1" | graft(yml) | /t::"#).unwrap(), vec!["1"]);
+    assert_eq!(run(r#"^ | "t: 1" | graft(yml) | /t::"#).unwrap(), vec!["1"]);
 }
 
 #[test]
@@ -123,13 +123,13 @@ fn the_root_is_free_and_reflection_sees_the_command() {
     // No parent: the graft is a root of its own, not a child of the
     // source's tree.
     assert_eq!(
-        run(r#"= "{\"t\": 1}" | graft(json) | \ @| count"#).unwrap(),
+        run(r#"^ | "{\"t\": 1}" | graft(json) | \ @| count"#).unwrap(),
         vec!["0"]
     );
     // The parsed document is its own tree: a path inside it is
     // spelled from its root.
     assert_eq!(
-        run(r#"= "{\"t\": 1}" | graft(json) | /t | %(p = $$_)"#).unwrap(),
+        run(r#"^ | "{\"t\": 1}" | graft(json) | /t | %(p = $$_)"#).unwrap(),
         vec!["%(p = /t)"]
     );
 }
@@ -259,7 +259,7 @@ fn a_literal_grafts_with_no_source_mounted() {
     // The bare root carries the composing layer: a literal or a
     // program's output grafts with no file behind it.
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
-        .arg(r#"= "{\"a\": [1, 2]}" | graft(json) | /a/*::"#)
+        .arg(r#"^ | "{\"a\": [1, 2]}" | graft(json) | /a/*::"#)
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();

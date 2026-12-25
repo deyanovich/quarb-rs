@@ -13,6 +13,14 @@ use quarb_session::{Doc, LocalExecutor, MemStore, Session, Source};
 use serde_json::json;
 use wasm_bindgen::prelude::*;
 
+/// An error as the page takes it. Every error this module hands to
+/// the page is made here, and its words pass through the mask here
+/// ([`quarb::target::masked`]): a source's address may hold a token,
+/// and a text that quotes it prints none.
+fn js_error(message: &str) -> JsError {
+    JsError::new(&quarb::target::masked(message))
+}
+
 /// Highlight a query as HTML `<span class="qh-…">` markup — the same
 /// token model as the terminal (`highlight_ansi`) and the JupyterLab
 /// CodeMirror extension. The playground uses it to color the input
@@ -83,7 +91,8 @@ pub fn model_cell(text: &str) -> String {
 }
 
 fn model_cell_read(text: &str) -> serde_json::Value {
-    let refused = |why: String| json!({"error": why, "mounts": [], "rest": ""});
+    let refused =
+        |why: String| json!({"error": quarb::target::masked(&why), "mounts": [], "rest": ""});
     // the cell reads as a model's text, or the parser says why not
     if let Err(e) = quarb_model::parse_model(text) {
         return refused(e.to_string());
@@ -113,11 +122,12 @@ fn model_cell_read(text: &str) -> serde_json::Value {
                 Ok(read) => read,
                 Err(e) => return refused(e.to_string()),
             };
-            let reread = read.target.starts_with('?');
+            let reread = read.target.raw().starts_with('?');
             mounts.push(json!({
                 "name": read.name,
-                "default": if reread { None } else { default_name(&read.target) },
-                "target": read.target,
+                "default": if reread { None } else { default_name(read.target.raw()) },
+                // (the page fetches it: as written)
+                "target": read.target.raw(),
                 "reread": reread,
             }));
         }
@@ -244,6 +254,64 @@ fn parse_sources(sources_json: &str) -> Result<Vec<Kept>, String> {
     Ok(kept)
 }
 
+/// Why a session's sources do not stand: the sentence the page
+/// shows and, where a source could not be read, the same failure as
+/// a diagnostic under the code every host tells it by (the user's
+/// ruling of 2026-12-22, L110: "agreed, (a)"), `SOURCE_NOT_OPENED`
+/// at the mount. The sentence names the mount and gives the
+/// reader's own words, as it did; the page fetched the target, and
+/// its failure to fetch is the page's to tell. A failure the engine
+/// raised under a code keeps it: what the options alone show wrong
+/// (an option that is not known, a value that an option does not
+/// take, an option that the source's kind does not take) is `SYNTAX`
+/// at the mount, as the session crate's reader raises it. Any other
+/// refusal is its sentence alone, as before.
+struct NotStanding {
+    why: String,
+    diagnostic: Option<quarb::Diagnostic>,
+}
+
+impl From<String> for NotStanding {
+    fn from(why: String) -> NotStanding {
+        NotStanding {
+            why,
+            diagnostic: None,
+        }
+    }
+}
+
+impl NotStanding {
+    /// A source that could not be read, in the sentence `why`;
+    /// `coded` is the engine's own error where the failure is one.
+    fn unread(why: String, coded: Option<&quarb::QuarbError>) -> NotStanding {
+        let mut diagnostic = match coded {
+            Some(e) => e.diagnostic(),
+            None => quarb::Diagnostic::error(quarb::diagnostic::SOURCE_NOT_OPENED, "mount", ""),
+        };
+        diagnostic.message = quarb::target::masked(&why).into_owned();
+        NotStanding {
+            why,
+            diagnostic: Some(diagnostic),
+        }
+    }
+
+    /// The envelope of a line that the refusal ends: the sentence as
+    /// the error, and the diagnostic, where there is one, as the
+    /// array's one item ([`error_envelope`] writes a query's error
+    /// so).
+    fn envelope(self) -> String {
+        envelope_full(
+            "",
+            vec![],
+            None,
+            Some(self.why),
+            Vec::new(),
+            None,
+            self.diagnostic.into_iter().collect(),
+        )
+    }
+}
+
 /// The mounted [`Doc`] of the kept sources, each read as the native
 /// opener reads a target ([`Doc::read`]: its format word, its mount
 /// options, the composing layer). A single source mounts path-bare
@@ -253,7 +321,7 @@ fn parse_sources(sources_json: &str) -> Result<Vec<Kept>, String> {
 /// names its root (spec: .quai).
 fn build(
     sources: &[Kept],
-) -> Result<(Doc, std::collections::HashMap<String, quarb::NodeId>), String> {
+) -> Result<(Doc, std::collections::HashMap<String, quarb::NodeId>), NotStanding> {
     let named = sources.iter().any(|s| s.named);
     let mut parts: Vec<(String, Doc)> = Vec::new();
     let mut urls: Vec<(String, String)> = Vec::new();
@@ -267,7 +335,7 @@ fn build(
                 .text
                 .as_deref()
                 .ok_or_else(|| format!("'{}': a site source needs text", s.name))?;
-            site_doc(text).map_err(|e| format!("'{}': {e}", s.name))?
+            site_doc(text).map_err(|e| NotStanding::unread(format!("'{}': {e}", s.name), None))?
         } else {
             let files: Vec<(&str, &str)> = s
                 .files
@@ -282,7 +350,13 @@ fn build(
                 url: s.url.as_deref(),
                 files: &files,
             })
-            .map_err(|e| format!("'{}': {e:#}", s.name))?
+            .map_err(|e| {
+                NotStanding::unread(
+                    format!("'{}': {e:#}", s.name),
+                    e.chain()
+                        .find_map(|cause| cause.downcast_ref::<quarb::QuarbError>()),
+                )
+            })?
         };
         // A source that knows its URL joins the acquisition story:
         // relative hrefs resolve against it, and the arrow can land
@@ -310,7 +384,7 @@ fn executor_of(
     sources: &[Kept],
     model: Option<&str>,
     now_millis: f64,
-) -> Result<LocalExecutor, String> {
+) -> Result<LocalExecutor, NotStanding> {
     // a session whose last mount was taken away has no source, as a
     // calculator's: a bare root
     let (doc, roots) = if sources.is_empty() {
@@ -324,7 +398,14 @@ fn executor_of(
         }
         None => None,
     };
+    // (one source that no mount names is mounted alone, and a
+    // provenance names it by the name the page keeps it under)
+    let apex = match sources {
+        [one] if !one.named => Some(one.name.clone()),
+        _ => None,
+    };
     Ok(LocalExecutor::new(doc, now_parts(now_millis), false)
+        .with_apex_source(apex)
         .with_model(model)
         .with_url_roots(roots))
 }
@@ -355,7 +436,7 @@ fn remount_statements(text: &str, in_file: bool) -> Option<Vec<(String, String)>
                     .iter()
                     .map(|string| {
                         let read = quarb::read_mount_string(string, &|_| true).ok()?;
-                        let options = read.target.strip_prefix('?')?;
+                        let options = read.target.raw().strip_prefix('?')?;
                         Some((read.name.unwrap_or_default(), options.to_string()))
                     })
                     .collect()
@@ -379,7 +460,7 @@ fn standing_of(sources: &[Kept]) -> Vec<quarb_session::mounting::Standing> {
         .iter()
         .map(|s| quarb_session::mounting::Standing {
             name: named.then(|| s.name.clone()),
-            target: s.url.clone().unwrap_or_else(|| s.name.clone()),
+            target: s.url.clone().unwrap_or_else(|| s.name.clone()).into(),
         })
         .collect()
 }
@@ -608,6 +689,11 @@ fn envelope_full(
     html: Option<String>,
     diagnostics: Vec<quarb::Diagnostic>,
 ) -> String {
+    // (every envelope is made here, and the error and the note it
+    // carries pass through the mask here: a source's address may
+    // hold a token, and a text that quotes it prints none)
+    let said = |text: Option<String>| text.map(|t| quarb::target::masked(&t).into_owned());
+    let (note, error) = (said(note), said(error));
     json!({
         "label": label,
         "lines": lines,
@@ -686,7 +772,11 @@ impl QuaiSession {
         model: Option<String>,
         now_millis: f64,
     ) -> Result<QuaiSession, String> {
-        let executor = Box::new(executor_of(&sources, model.as_deref(), now_millis)?);
+        // (a constructor's error is its text: the page has no array
+        // of diagnostics to read before a session stands)
+        let executor = Box::new(
+            executor_of(&sources, model.as_deref(), now_millis).map_err(|refused| refused.why)?,
+        );
         Ok(QuaiSession {
             session: Session::new(executor, Box::new(MemStore)),
             sources,
@@ -704,14 +794,14 @@ impl QuaiSession {
         let model = quarb_model::parse_model(text).map_err(|e| e.to_string())?;
         let mut incoming = Vec::new();
         for m in &model.mounts {
-            if m.target.starts_with('?') {
+            if m.target.raw().starts_with('?') {
                 return Err(
                     "a mount line either reads mounted sources again ('mount NAME=?options') \
                      or brings sources ('mount NAME=TARGET'): write the two on lines of their own"
                         .into(),
                 );
             }
-            if quarb::Environment::is_environment_target(&m.target) {
+            if quarb::Environment::is_environment_target(m.target.raw()) {
                 return Err(format!(
                     "mount '{}' names an environment ({}); a browser's session mounts sources, \
                      and an environment is mounted from a command line",
@@ -780,7 +870,7 @@ impl QuaiSession {
                     .iter()
                     .position(|o| *o == quarb_session::mounting::Origin::Brought(nth))
                     .and_then(|at| mounting.sources[at].name.clone());
-                let (target, options) = fetch_and_options(&m.target);
+                let (target, options) = fetch_and_options(m.target.raw());
                 json!({"name": name, "target": target, "options": options})
             })
             .collect();
@@ -859,11 +949,20 @@ impl QuaiSession {
                 old.files = new.files;
             }
         }
+        // (the read is this line's own work, told by no info: where
+        // the memory holds values with origins the line says that
+        // they answer none after it, the user's ruling of 2026-12-19,
+        // AS170; asked of the reading that stands, before it goes)
+        let told = if self.session.origins_at_stake() {
+            vec![quarb_session::mounting::origins_lost_info("remount")]
+        } else {
+            Vec::new()
+        };
         self.stand(
             sources,
             line,
             |stands| format!("remounted: {}", mounted_line(stands)),
-            Vec::new(),
+            told,
         )
     }
 
@@ -923,7 +1022,7 @@ impl QuaiSession {
     ) -> String {
         let executor = match executor_of(&sources, self.model.as_deref(), self.now_millis) {
             Ok(executor) => executor,
-            Err(e) => return envelope("", vec![], None, Some(e)),
+            Err(refused) => return refused.envelope(),
         };
         let executor = match self.session.session_memory() {
             Some(memory) => executor.with_session(memory),
@@ -933,8 +1032,11 @@ impl QuaiSession {
         // (asked of the reading that stands, before it is replaced:
         // the values filed with origins answer none afterwards, and
         // the info that says the sources were read again says so)
+        // (`remount` brings its own line of it and no other)
         let mut warnings = warnings;
-        if self.session.origins_at_stake() {
+        if self.session.origins_at_stake()
+            && !quarb_session::mounting::tells_origins_lost(&warnings)
+        {
             quarb_session::mounting::say_origins_lost(&mut warnings);
         }
         self.session.set_executor(Box::new(executor));
@@ -1027,11 +1129,11 @@ impl QuaiSession {
         }
         let executor = match executor_of(&self.sources, self.model.as_deref(), self.now_millis) {
             Ok(executor) => executor,
-            Err(e) => {
+            Err(refused) => {
                 for (at, options) in before {
                     self.sources[at].options = options;
                 }
-                return Some(envelope("", vec![], None, Some(e)));
+                return Some(refused.envelope());
             }
         };
         // the session's settings and what it pushed stay with it
@@ -1111,7 +1213,7 @@ impl QuaiSession {
         // the one document's error as it was: the parser's own
         QuaiSession::open(vec![one], None, now_millis).map_err(|e| {
             let own = e.strip_prefix(&format!("'{format}': ")).unwrap_or(&e);
-            JsError::new(own)
+            js_error(own)
         })
     }
 
@@ -1126,7 +1228,7 @@ impl QuaiSession {
     pub fn mount(sources_json: &str, now_millis: f64) -> Result<QuaiSession, JsError> {
         parse_sources(sources_json)
             .and_then(|sources| QuaiSession::open(sources, None, now_millis))
-            .map_err(|e| JsError::new(&e))
+            .map_err(|e| js_error(&e))
     }
 
     /// [`mount`], enriched by a `--model` file (`model_text`): the
@@ -1146,7 +1248,7 @@ impl QuaiSession {
             .and_then(|sources| {
                 QuaiSession::open(sources, Some(model_text.to_string()), now_millis)
             })
-            .map_err(|e| JsError::new(&e))
+            .map_err(|e| js_error(&e))
     }
 
     /// Run a line and render its results as exportable markup:
@@ -1162,11 +1264,11 @@ impl QuaiSession {
             return self
                 .session
                 .export_rich(line)
-                .map_err(|e| JsError::new(&format!("{e:#}")));
+                .map_err(|e| js_error(&format!("{e:#}")));
         }
         self.session
             .export(line, kind)
-            .map_err(|e| JsError::new(&format!("{e:#}")))
+            .map_err(|e| js_error(&format!("{e:#}")))
     }
 
     /// The session's `--pretty` setting from the host: `off`,
@@ -1176,7 +1278,7 @@ impl QuaiSession {
     #[wasm_bindgen(js_name = setPretty)]
     pub fn set_pretty(&self, word: &str) -> Result<(), JsError> {
         let mode = quarb::PrettyMode::parse(word).ok_or_else(|| {
-            JsError::new(&format!(
+            js_error(&format!(
                 "setPretty({word:?}): the setting is off, structures or always"
             ))
         })?;
@@ -1248,7 +1350,7 @@ impl QuaiSession {
                 }
                 Origin::Brought(nth) => {
                     let mut new = fetched[nth].clone();
-                    let (target, options) = fetch_and_options(&incoming[nth].target);
+                    let (target, options) = fetch_and_options(incoming[nth].target.raw());
                     if let Some(name) = &source.name {
                         new.name = name.clone();
                     }
@@ -1402,7 +1504,7 @@ impl QuaiSession {
     /// archive.
     pub fn archive(&self, n: usize, name: &str, now_millis: f64) -> Result<Vec<u8>, JsError> {
         self.archive_of(n, name, now_millis)
-            .map_err(|why| JsError::new(&why))
+            .map_err(|why| js_error(&why))
     }
 
     fn archive_of(&self, n: usize, name: &str, now_millis: f64) -> Result<Vec<u8>, String> {
@@ -1459,8 +1561,24 @@ impl QuaiSession {
             },
             quarb_session::Read::Stored(n) => self.replay_stored(&label, n),
             quarb_session::Read::Query { text, fresh } => self.run_query(&label, &text, fresh),
-            // (a model cell is a file's: no line reads as one)
-            quarb_session::Read::Model(_) => envelope("", vec![], None, None),
+            // A line that opens with a statement of the model grammar
+            // is a model cell in a session that holds its sources
+            // (`quai`; the user's ruling of 2026-12-22, IM107). The
+            // page applies a model when it opens the session and
+            // cannot take one after, so the line is refused here in
+            // words that say where the statement goes. (It was
+            // refused as a query.)
+            quarb_session::Read::Model(_) => envelope(
+                "",
+                vec![],
+                None,
+                Some(
+                    "a model statement on a line is taken by a session that holds its \
+                     sources; in the page the model is applied when the session opens: write \
+                     the statement in the notebook's model cell"
+                        .into(),
+                ),
+            ),
         }
     }
 
@@ -1891,9 +2009,12 @@ mod tests {
         let r = said(&s.run("session(--prov)"));
         assert!(r["error"].is_null(), "{r}");
         let r = said(&s.run(query));
+        // (the place is the mount's name, a colon and the path under
+        // it; no digest, the session asking for none)
         assert_eq!(
             r["lines"][0],
-            "%(w = \"ada\"; n = 1)\n    w  /duty/row::who@2025-07-26T03:20:00Z\n    n",
+            "%(w = \"ada\"; n = 1)\n    w  duty:/row::who@2025-07-26T03:20:00Z\
+             \n    n",
             "{r}"
         );
         assert!(r["html"].is_null(), "{r}");
@@ -2074,23 +2195,28 @@ mod tests {
     /// with the composing layer a native mount gets, so a text
     /// grafts and the thread walks into it. It was refused ("this
     /// host has none").
+    ///
+    /// The text is a literal on a pipe from the root: a query that
+    /// opens with the expression head reads no source and navigates
+    /// nowhere (the user's ruling of 2026-12-22 on the head), and
+    /// these queries walk into what they graft.
     #[test]
     fn a_text_grafts_in_the_session() {
         let mut s = QuaiSession::new("json", r#"{"a": 1}"#, 1_753_500_000_000.0).unwrap();
         let r = read(
-            s.run(r#"= "{\"scrolls\": [\"Iliad\", \"Odyssey\"]}" | graft(json) | /scrolls/*::"#),
+            s.run(r#"^ | "{\"scrolls\": [\"Iliad\", \"Odyssey\"]}" | graft(json) | /scrolls/*::"#),
         );
         assert!(r["error"].is_null(), "{r}");
         assert_eq!(lines(&r), ["Iliad", "Odyssey"], "{r}");
-        let r = read(s.run(r#"= "<p>One <b>bold</b> word" | graft(html) | //b::"#));
+        let r = read(s.run(r#"^ | "<p>One <b>bold</b> word" | graft(html) | //b::"#));
         assert_eq!(lines(&r), ["bold"], "{r}");
         let r = read(s.run(
-            r#"= "<scroll pages=\"24\"><title>Iliad</title></scroll>" | graft(xml) | /scroll/title::"#,
+            r#"^ | "<scroll pages=\"24\"><title>Iliad</title></scroll>" | graft(xml) | /scroll/title::"#,
         ));
         assert_eq!(lines(&r), ["Iliad"], "{r}");
         // a reading of a lone string, by the session's own readers
         let r = read(
-            s.run(r##"= "# Proem\n\nSing, goddess." | graft(text:markdown) | //paragraph::"##),
+            s.run(r##"^ | "# Proem\n\nSing, goddess." | graft(text:markdown) | //paragraph::"##),
         );
         assert!(r["error"].is_null(), "{r}");
         // the source's own nodes are as they were
@@ -2100,7 +2226,7 @@ mod tests {
         let sources = r#"[{"name": "a", "format": "json", "text": "{\"k\": 1}"},
                           {"name": "b", "format": "csv", "text": "x,y\n1,2\n"}]"#;
         let mut s = QuaiSession::mount(sources, 1_753_500_000_000.0).unwrap();
-        let r = read(s.run(r#"= "[1, 2, 3]" | graft(json) | /* | :: @| sum"#));
+        let r = read(s.run(r#"^ | "[1, 2, 3]" | graft(json) | /* | :: @| sum"#));
         assert_eq!(lines(&r), ["6"], "{r}");
         let r = read(s.run("/b/row | ::y"));
         assert_eq!(lines(&r), ["2"], "{r}");
@@ -2277,6 +2403,29 @@ mod tests {
         // read again once more: the line's own info alone
         let r = read(s.run("mount grain=?null=NA"));
         assert_eq!(r["diagnostics"][0]["message"], plain, "{r}");
+        // `remount` says of the origins what such a line says, and
+        // that alone, the read being its own work (the user's ruling
+        // of 2026-12-19, AS170); where the memory holds no value
+        // with origins of the reading that goes, it says nothing
+        let r = read(s.run("/grain/row[1]::port | ,p | :%origin:id"));
+        assert!(r["error"].is_null(), "{r}");
+        let r = read(s.run("remount"));
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(r["diagnostics"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["diagnostics"][0]["code"], "SOURCES_REMOUNTED", "{r}");
+        assert_eq!(r["diagnostics"][0]["severity"], "info", "{r}");
+        assert_eq!(r["diagnostics"][0]["site"], "remount", "{r}");
+        assert_eq!(
+            r["diagnostics"][0]["message"],
+            "the values in the session's memory answer no origins after the sources are read \
+             again",
+            "{r}"
+        );
+        let r = read(s.run("= $,p | :%origin:id"));
+        assert_eq!(lines(&r), ["null"], "{r}");
+        let r = read(s.run("remount"));
+        assert!(r["error"].is_null(), "{r}");
+        assert!(r["diagnostics"].as_array().unwrap().is_empty(), "{r}");
         // one source alone: nothing beside it is read again
         let sources = r#"[{"name": "grain", "format": "csv", "text": "port,tons\nPiraeus,NA\n"}]"#;
         let mut s = QuaiSession::mount(sources, 1_753_500_000_000.0).unwrap();
@@ -2331,7 +2480,7 @@ mod tests {
             r["error"]
                 .as_str()
                 .unwrap()
-                .contains("unknown option \"nulls=NA\""),
+                .contains("unknown option 'nulls='"),
             "{r}"
         );
         assert_eq!(r["label"], "", "{r}");
@@ -2371,13 +2520,17 @@ mod tests {
             "name the source to re-read, 'mount NAME=?decimal=point'; the sources: grain, ports",
             "{r}"
         );
-        // an option of another format is told so
+        // an option of another format is told so: the mount string's
+        // fault, under its code at the mount
         let r = read(s.run("mount ports=?delimiter=semicolon"));
         assert_eq!(
             r["error"],
-            "'ports': \"delimiter=semicolon\" is a CSV option, and this source is read as json",
+            "'ports': parse error: \"delimiter=semicolon\" is a CSV option, and this source is \
+             read as json",
             "{r}"
         );
+        assert_eq!(r["diagnostics"][0]["code"], "SYNTAX", "{r}");
+        assert_eq!(r["diagnostics"][0]["site"], "mount", "{r}");
         // a page grabbed as plain text is read again as what it is
         let sources = r#"[{"name": "page1", "format": "text", "text": "port,tons\nPiraeus,5\n"}]"#;
         let mut s = QuaiSession::mount(sources, 1_753_500_000_000.0).unwrap();

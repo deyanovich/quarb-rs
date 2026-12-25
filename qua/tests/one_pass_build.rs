@@ -40,12 +40,34 @@ fn fixture() -> PathBuf {
     dir
 }
 
+/// The command line of a run. A query that opens with an expression
+/// head reads no source, and the tool tells of one named beside it
+/// (SOURCE_UNREAD): such a query is run with none, the sources that
+/// follow it on the line left out.
+fn command_line<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let head = |a: &&str| {
+        let a = a.trim_start();
+        a.starts_with('=')
+            || ((a.starts_with("def ") || a.starts_with("macro ")) && quarb::opens_with_head(a))
+    };
+    // (an environment is no source: `sh=shell:`, `u=exec:DIR`)
+    let environment = |a: &str| a.contains("=shell:") || a.contains("=exec:");
+    match args.iter().rposition(head) {
+        Some(query) if args[query + 1..].iter().all(|a| !a.starts_with('-')) => {
+            let mut line = args[..=query].to_vec();
+            line.extend(args[query + 1..].iter().copied().filter(|a| environment(a)));
+            line
+        }
+        _ => args.to_vec(),
+    }
+}
+
 fn qua(dir: &Path, args: &[&str]) -> (String, String, bool) {
     let out = Command::new(env!("CARGO_BIN_EXE_qua"))
         .current_dir(dir)
         .env("QUARB_LOCALE", "C")
         .env("HOME", dir)
-        .args(args)
+        .args(command_line(args))
         .output()
         .unwrap();
     (
@@ -125,15 +147,17 @@ fn the_text_path_parses_the_cells_as_the_record_path_read_them() {
         ok(&d, &["/row @| # | :f", "widen.csv"]),
         "@(1.5; 2.0; null)"
     );
-    // ragged rows: a short row's missing cells null, a long row's
-    // extra cell dropped, as the record path read them
+    // ragged rows: a short row's missing cells null, and a long
+    // row's cells past the header kept under a positional name, `c4`,
+    // as a workbook reads them (the user's ruling of 2026-12-22,
+    // L107; the extra cell was dropped)
     assert_eq!(
         ok(&d, &["/row @| #", "ragged.csv"]),
         ok(&d, &["/row[1..] @| #", "ragged.csv"])
     );
     assert_eq!(
         ok(&d, &["/row @| #", "ragged.csv"]),
-        "#(@(a; b; c);\n  %(1; 2; null);\n  %(3; 4; 5);\n  %(7; null; 9))"
+        "#(@(a; b; c; c4);\n  %(1; 2; null; null);\n  %(3; 4; 5; 6);\n  %(7; null; 9; null))"
     );
     assert_eq!(
         ok(&d, &["/row | :::n-fields", "ragged.csv"]),
@@ -145,8 +169,8 @@ fn the_text_path_parses_the_cells_as_the_record_path_read_them() {
     );
     // the streamed and the whole read agree cell for cell, the ragged
     // file included (ruling 2026-11-06: a short row fills its tail with
-    // null, a long one drops the fields past the header, read whole or
-    // as a stream alike)
+    // null, read whole or as a stream alike; a long one keeps its
+    // fields past the header since the ruling of 2026-12-22, L107)
     for f in ["widen.csv", "order.csv", "ragged.csv"] {
         assert_eq!(
             ok(&d, &["/row @| #", f]),
@@ -430,8 +454,8 @@ fn a_many_valued_option_takes_a_list_or_repeats() {
         "/row @| #(-c=(:Age<float>; :Fare<text>)) | header",
         "/row @| #(-c=@(:Age<float>; :Fare<text>)) | header",
         "/row @| #(-c=:Age<float> -c=:Fare<text>) | header",
-        "= q(@(:Age<float>; :Fare<text>)) | .c | /row @| #(-c=$.c) | header",
-        "= q(@(:Age<float>; :Fare<text>)) | .c | /row @| # | #(-c=$.c) | header",
+        "^ | q(@(:Age<float>; :Fare<text>)) | .c | /row @| #(-c=$.c) | header",
+        "^ | q(@(:Age<float>; :Fare<text>)) | .c | /row @| # | #(-c=$.c) | header",
         "/row @| # | #(:Name; :Age; :Fare; :Note; -c=(:Age<float>; :Fare<text>)) | header",
     ] {
         assert_eq!(ok(&d, &[q, "u.csv"]), cast, "{q}");
@@ -440,7 +464,7 @@ fn a_many_valued_option_takes_a_list_or_repeats() {
     for q in [
         "/row @| #(-i=(:Note; :Name)) | header",
         "/row @| #(-i=:Note -i=:Name) | header",
-        "= q(@(:Note; :Name)) | .k | /row @| #(-i=$.k) | header",
+        "^ | q(@(:Note; :Name)) | .k | /row @| #(-i=$.k) | header",
     ] {
         assert_eq!(ok(&d, &[q, "u.csv"]), indexed, "{q}");
     }
@@ -451,7 +475,7 @@ fn a_many_valued_option_takes_a_list_or_repeats() {
     for q in [
         "/row @| # | sum(--by=:Note --by=:Name --of=:Fare)",
         "/row @| # | sum(--by=@(:Note; :Name) --of=:Fare)",
-        "= q(@(:Note; :Name)) | .k | /row @| # | sum(--by=$.k --of=:Fare)",
+        "^ | q(@(:Note; :Name)) | .k | /row @| # | sum(--by=$.k --of=:Fare)",
     ] {
         assert_eq!(ok(&d, &[q, "u.csv"]), grouped, "{q}");
     }

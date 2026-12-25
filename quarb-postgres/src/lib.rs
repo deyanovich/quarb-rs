@@ -23,7 +23,7 @@
 //! catalog is read at connect and the rows as queries ask for
 //! them. The adapter only ever issues SELECTs.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_relational::{RelationalModel, RowSpec, TableSpec};
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, Row};
@@ -43,6 +43,15 @@ pub enum PostgresError {
     Plan(String),
     #[error("postgres runtime: {0}")]
     Runtime(#[from] std::io::Error),
+}
+
+/// A statement's refusal as the model's reads tell it, "postgres:"
+/// and the server's own words. The client's error prints "db error"
+/// for whatever a server refused, and the server's sentence is the
+/// error inside it: a whole read of a table whose column had been
+/// renamed was told as "loading table 'authors': db error".
+fn said(e: tokio_postgres::Error) -> String {
+    PostgresError::Postgres(e).to_string()
 }
 
 impl From<tls::ConnectError> for PostgresError {
@@ -110,6 +119,12 @@ async fn open(config: &str) -> Result<Client, PostgresError> {
 /// A PostgreSQL database, materialized as an arbor.
 pub struct PostgresAdapter {
     model: RelationalModel,
+    /// The connection and the catalog the adapter was made of, for
+    /// the door a session's cell asks over them
+    /// ([`PostgresAdapter::door`]).
+    rt: std::rc::Rc<tokio::runtime::Runtime>,
+    client: std::rc::Rc<Client>,
+    catalog: std::rc::Rc<Catalog>,
 }
 
 /// Whether `data_type` (as `information_schema` spells it) arrives
@@ -170,6 +185,79 @@ fn cell(row: &Row, i: usize) -> Result<Value, tokio_postgres::Error> {
     Ok(value)
 }
 
+/// The catalog of the mount's schema as one reading of it holds it
+/// ([`PostgresAdapter::introspect`]): the tables' specs, and beside
+/// each column its type as `information_schema` spells it (which
+/// decides the `::text` cast at fetch, and what a plan may take the
+/// column for) and as PostgreSQL names it. The adapter is made of it,
+/// and a plan's door answers its questions from it once it is held.
+pub struct Catalog {
+    specs: Vec<TableSpec>,
+    types: Vec<Vec<String>>,
+    udts: Vec<Vec<String>>,
+}
+
+/// A column's facts for a plan, with its type as
+/// `information_schema` spells it.
+type TypedFact = ((String, bool, bool, bool), String);
+
+/// What a plan may take a column for, by its type: whether it is
+/// numeric, whether it is JSON, and whether its text compares as the
+/// engine reads it.
+fn column_facts(data_type: &str, udt: &str) -> (bool, bool, bool) {
+    let numeric = matches!(
+        data_type,
+        "smallint" | "integer" | "bigint" | "numeric" | "real" | "double precision"
+    );
+    let json = matches!(data_type, "json" | "jsonb");
+    // A `char(n)` answers its padding and compares
+    // without it ('Mars    ' = 'Mars'); a `citext`
+    // compares without its case. Neither compares as the
+    // engine reads it.
+    // A bytea holds bytes, which to the engine have no
+    // text (spec: Bytes): PostgreSQL reads a text literal
+    // beside one as bytes and matches them, so no text
+    // comparison of such a column is the scan's.
+    let exact = data_type != "character" && udt != "citext" && data_type != "bytea";
+    (numeric, json, exact)
+}
+
+impl Catalog {
+    /// The facts of every column of `tables`, each a table the arbor
+    /// lists under that very spelling: what the door's statement over
+    /// the same views answers ([`column_catalog_on`]).
+    fn facts_of(&self, tables: &[&str]) -> Vec<(String, bool, bool, bool)> {
+        let typed = self.typed_facts_of(tables);
+        typed.into_iter().map(|(fact, _)| fact).collect()
+    }
+
+    /// [`facts_of`](Self::facts_of), each with the column's type as
+    /// `information_schema` spells it.
+    fn typed_facts_of(&self, tables: &[&str]) -> Vec<TypedFact> {
+        let mut out = Vec::new();
+        for table in tables {
+            let Some(t) = self.specs.iter().position(|s| s.name == *table) else {
+                continue;
+            };
+            for (i, name) in self.specs[t].columns.iter().enumerate() {
+                let (numeric, json, exact) = column_facts(&self.types[t][i], &self.udts[t][i]);
+                out.push((
+                    (name.clone(), numeric, json, exact),
+                    self.types[t][i].clone(),
+                ));
+            }
+        }
+        out
+    }
+
+    /// A column's type as `information_schema` spells it.
+    fn data_type(&self, table: &str, column: &str) -> Option<&str> {
+        let t = self.specs.iter().position(|s| s.name == table)?;
+        let i = self.specs[t].columns.iter().position(|c| c == column)?;
+        Some(self.types[t][i].as_str())
+    }
+}
+
 impl PostgresAdapter {
     /// Hold the crosslinks of these labels in memory (the mount's
     /// `crosslinks=order,customer`, written in the URL's query
@@ -206,29 +294,117 @@ impl PostgresAdapter {
         // Introspect the catalog now; keep the runtime, client, and
         // connection driver alive inside the fetcher so each table's
         // rows can stream on first touch.
-        let (client, specs, types) = rt.block_on(async {
+        let (client, catalog) = rt.block_on(async {
             let client = open(config).await?;
-            let (specs, types) = Self::introspect(&client).await?;
-            Ok::<_, PostgresError>((client, specs, types))
+            let catalog = Self::introspect(&client).await?;
+            Ok::<_, PostgresError>((client, catalog))
         })?;
+        Ok(Self::over(
+            std::rc::Rc::new(rt),
+            std::rc::Rc::new(client),
+            std::rc::Rc::new(catalog),
+            filter,
+        ))
+    }
+
+    /// The adapter over the connection a plan's door holds, with the
+    /// catalog the door read where it read one
+    /// (`SQL-OPTIMIZATION.md`, section 7, item 2). A query whose plan
+    /// was declined, and one that sends a prefilter ahead of the
+    /// engine, asked the door its questions and then connected a
+    /// second time for the adapter, which read the catalog again: two
+    /// connections and two readings for one run.
+    pub fn from_door(
+        door: PlanDoor,
+        filter: Option<(String, String)>,
+    ) -> Result<Self, PostgresError> {
+        let PlanDoor {
+            rt,
+            client,
+            catalog,
+            ..
+        } = door;
+        let catalog = match catalog.into_inner() {
+            Some(held) => held,
+            None => std::rc::Rc::new(rt.block_on(Self::introspect(&client))?),
+        };
+        Ok(Self::over(rt, client, catalog, filter))
+    }
+
+    /// The door of a session's cell, over the adapter that stands:
+    /// its connection, and the catalog it read at the mount, so a
+    /// plan's questions of the catalog are lookups and its statement
+    /// goes over the session's own connection
+    /// (`SQL-OPTIMIZATION.md`, section 7, item 6). What a door asks
+    /// of the rows (whether a column holds a nan) it asks anew.
+    pub fn door(&self) -> PlanDoor {
+        PlanDoor {
+            rt: self.rt.clone(),
+            client: self.client.clone(),
+            catalog: std::cell::OnceCell::from(self.catalog.clone()),
+            nans: Default::default(),
+        }
+    }
+
+    /// [`door`](Self::door) with no catalog held: its first question
+    /// reads the database's catalog as it stands now, where a
+    /// session asks whether the one it holds is stale.
+    pub fn door_anew(&self) -> PlanDoor {
+        PlanDoor {
+            rt: self.rt.clone(),
+            client: self.client.clone(),
+            catalog: std::cell::OnceCell::new(),
+            nans: Default::default(),
+        }
+    }
+
+    /// The relational model behind the adapter, on which a session
+    /// sets a cell's prefilter (`RelationalModel::filter_listing`).
+    pub fn model(&self) -> &RelationalModel {
+        &self.model
+    }
+
+    /// The adapter over an open connection and its catalog.
+    fn over(
+        rt: std::rc::Rc<tokio::runtime::Runtime>,
+        client: std::rc::Rc<Client>,
+        catalog: std::rc::Rc<Catalog>,
+        filter: Option<(String, String)>,
+    ) -> Self {
+        let (door_rt, door_client, door_catalog) = (rt.clone(), client.clone(), catalog.clone());
+        let specs = catalog.specs.clone();
         // One row source with an optional WHERE: the whole read, the
         // listing under a pushed-down filter, and the keyed read a
         // step makes (`WHERE key IN (…)`) all derive from it.
-        let rt = std::rc::Rc::new(rt);
-        let client = std::rc::Rc::new(client);
         let (rt2, client2) = (rt.clone(), client.clone());
         let (rt3, client3) = (rt.clone(), client.clone());
+        let (rt4, client4) = (rt.clone(), client.clone());
+        let types = catalog.clone();
+        let streamed_types = catalog;
         let model = RelationalModel::lazy_where(
             specs,
             std::rc::Rc::new(
                 move |t: usize, spec: &TableSpec, w: Option<&str>, k: Option<usize>| {
-                    rt.block_on(Self::fetch_rows(&client, spec, &types[t], w, k))
-                        .map_err(|e| e.to_string())
+                    rt.block_on(Self::fetch_rows(&client, spec, &types.types[t], w, k))
+                        .map_err(said)
                 },
             ),
             filter,
             quarb_relational::quote_double,
         )
+        // A whole read hands its rows over as the cursor yields them:
+        // no vector of the table stands beside the model.
+        .with_row_stream(Box::new(move |t, spec, sink| {
+            rt4.block_on(Self::stream_rows(
+                &client4,
+                spec,
+                &streamed_types.types[t],
+                None,
+                None,
+                sink,
+            ))
+            .map_err(said)
+        }))
         // the exact count of a table not read (the pushdown scanning
         // round, 2026-11-06)
         .with_counter(Box::new(move |_, spec| {
@@ -244,7 +420,7 @@ impl PostgresAdapter {
                     .await?;
                 Ok::<_, tokio_postgres::Error>(row.get::<_, i64>(0).max(0) as usize)
             })
-            .map_err(|e| e.to_string())
+            .map_err(said)
         }))
         // The planner's estimate, with nothing run: `EXPLAIN` gives
         // the rows it expects and their average width.
@@ -256,7 +432,7 @@ impl PostgresAdapter {
             );
             let rows = rt2
                 .block_on(client2.query(sql.as_str(), &[]))
-                .map_err(|e| e.to_string())?;
+                .map_err(said)?;
             let line: String = rows.first().ok_or("an empty plan")?.get(0);
             let n = quarb_relational::plan_number(&line, "rows=").ok_or("no row estimate")?;
             Ok(quarb_relational::planner_estimate(
@@ -265,51 +441,135 @@ impl PostgresAdapter {
                 false,
             ))
         }));
-        Ok(PostgresAdapter { model })
+        PostgresAdapter {
+            model,
+            rt: door_rt,
+            client: door_client,
+            catalog: door_catalog,
+        }
     }
 
-    /// The catalog: every public table's spec, plus its columns'
-    /// catalog types (which decide the `::text` casts at fetch).
-    async fn introspect(
-        client: &Client,
-    ) -> Result<(Vec<TableSpec>, Vec<Vec<String>>), tokio_postgres::Error> {
-        let names: Vec<String> = client
-            .query(
-                &format!(
-                    "SELECT table_name FROM information_schema.tables \
-                 WHERE table_schema = {SCHEMA} AND table_type = 'BASE TABLE' \
-                 ORDER BY table_name"
-                ),
-                &[],
+    /// The catalog: every table's spec in the mount's schema, plus
+    /// its columns' catalog types (which decide the `::text` casts at
+    /// fetch).
+    ///
+    /// Read set-based: four statements for the whole schema, sent
+    /// together, whatever the number of its tables. It was one
+    /// statement for the tables' names and then three for every
+    /// table, each awaited before the next: 1 + 3T statements at two
+    /// round trips each, which over a link of 100 ms was 126 s for a
+    /// schema of 200 tables (`SQL-OPTIMIZATION.md`, sections 5.1 and
+    /// 5.3). The statements read the views the loop read, with the
+    /// table's name selected in place of the test on it, so the
+    /// tables listed, their columns and their keys are the same:
+    /// base tables of the mount's schema, a primary key by its
+    /// ordinal positions, a foreign key of one column.
+    async fn introspect(client: &Client) -> Result<Catalog, tokio_postgres::Error> {
+        let tables = format!(
+            "SELECT table_name FROM information_schema.tables \
+             WHERE table_schema = {SCHEMA} AND table_type = 'BASE TABLE' \
+             ORDER BY table_name"
+        );
+        // Columns, in ordinal order, with their catalog types. (The
+        // view lists a view's columns too: a table that is no base
+        // table is left out below.)
+        let columns = format!(
+            "SELECT table_name, column_name, data_type, udt_name \
+             FROM information_schema.columns \
+             WHERE table_schema = {SCHEMA} \
+             ORDER BY table_name, ordinal_position"
+        );
+        // The primary keys (a key of one column names the rows).
+        let primary = format!(
+            "SELECT tc.table_name, kcu.column_name \
+             FROM information_schema.table_constraints tc \
+             JOIN information_schema.key_column_usage kcu \
+               ON tc.constraint_name = kcu.constraint_name \
+              AND tc.table_schema = kcu.table_schema \
+              AND tc.table_name = kcu.table_name \
+             WHERE tc.table_schema = {SCHEMA} \
+               AND tc.constraint_type = 'PRIMARY KEY' \
+             ORDER BY tc.table_name, kcu.ordinal_position"
+        );
+        // Declared foreign keys. Read straight from `pg_catalog`:
+        // `conkey`/`confkey` are parallel column-number arrays, so
+        // unnesting them together (`WITH ORDINALITY` keeps them in
+        // lockstep) pairs each referencing column with its own
+        // referenced column. Keying on `conrelid` (the owning
+        // table) also avoids the information_schema hazard that
+        // constraint names collide across tables. A key of
+        // several columns declares no reference
+        // (`quarb_relational::one_column_keys`, said here in the
+        // query: `conkey` of length one).
+        let foreign = format!(
+            "SELECT c.relname, a.attname, cf.relname, af.attname \
+             FROM pg_catalog.pg_constraint con \
+             JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_catalog.pg_class cf ON cf.oid = con.confrelid \
+             JOIN LATERAL unnest(con.conkey, con.confkey) \
+                  WITH ORDINALITY AS k(conkey, confkey, ord) ON true \
+             JOIN pg_catalog.pg_attribute a \
+               ON a.attrelid = con.conrelid AND a.attnum = k.conkey \
+             JOIN pg_catalog.pg_attribute af \
+               ON af.attrelid = con.confrelid AND af.attnum = k.confkey \
+             WHERE con.contype = 'f' AND n.nspname = {SCHEMA} \
+               AND array_length(con.conkey, 1) = 1 \
+             ORDER BY c.relname, con.oid, k.ord"
+        );
+        // (polled together, the client sends the four in one go and
+        // reads their answers as they come: no statement waits for
+        // the one before it)
+        let (table_rows, column_rows, primary_rows, foreign_rows) =
+            futures_util::future::try_join4(
+                client.query(tables.as_str(), &[]),
+                client.query(columns.as_str(), &[]),
+                client.query(primary.as_str(), &[]),
+                client.query(foreign.as_str(), &[]),
             )
-            .await?
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
+            .await?;
 
-        let mut specs = Vec::new();
-        let mut all_types = Vec::new();
-        for name in names {
-            // Columns, in ordinal order, with their catalog types.
-            let cols = client
-                .query(
-                    &format!(
-                        "SELECT column_name, data_type, udt_name \
-                     FROM information_schema.columns \
-                     WHERE table_schema = {SCHEMA} AND table_name = $1 \
-                     ORDER BY ordinal_position"
-                    ),
-                    &[&name],
-                )
-                .await?;
-            let columns: Vec<String> = cols.iter().map(|r| r.get(0)).collect();
-            let types: Vec<String> = cols.iter().map(|r| r.get(1)).collect();
+        let names: Vec<String> = table_rows.iter().map(|r| r.get(0)).collect();
+        let at: std::collections::HashMap<&str, usize> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
+        // each table's rows of the three answers, in the answers'
+        // order (a table's own order within it)
+        let mut cols_of: Vec<Vec<&tokio_postgres::Row>> = vec![Vec::new(); names.len()];
+        for r in &column_rows {
+            if let Some(&t) = at.get(r.get::<_, &str>(0)) {
+                cols_of[t].push(r);
+            }
+        }
+        let mut pk_of: Vec<Vec<String>> = vec![Vec::new(); names.len()];
+        for r in &primary_rows {
+            if let Some(&t) = at.get(r.get::<_, &str>(0)) {
+                pk_of[t].push(r.get(1));
+            }
+        }
+        let mut fk_of: Vec<Vec<(String, String, String)>> = vec![Vec::new(); names.len()];
+        for r in &foreign_rows {
+            if let Some(&t) = at.get(r.get::<_, &str>(0)) {
+                fk_of[t].push((r.get(1), r.get(2), r.get(3)));
+            }
+        }
+
+        let mut specs = Vec::with_capacity(names.len());
+        let mut all_types = Vec::with_capacity(names.len());
+        let mut all_udts = Vec::with_capacity(names.len());
+        for (t, name) in names.iter().enumerate() {
+            let cols = &cols_of[t];
+            let columns: Vec<String> = cols.iter().map(|r| r.get(1)).collect();
+            let types: Vec<String> = cols.iter().map(|r| r.get(2)).collect();
+            all_udts.push(cols.iter().map(|r| r.get::<_, String>(3)).collect());
             // The type as PostgreSQL names it (`varchar`, `int4`,
             // `timestamptz`; an array's element type behind its
             // underscore), the cells' type trait.
             let column_types: Vec<String> = cols
                 .iter()
-                .map(|r| r.get::<_, String>(2).trim_start_matches('_').to_string())
+                .map(|r| r.get::<_, String>(3).trim_start_matches('_').to_string())
                 .collect();
             // a json or jsonb column declares its cells' notation
             // (spec: Grafting)
@@ -321,95 +581,45 @@ impl PostgresAdapter {
                 .collect();
 
             // The primary key (single-column keys name the rows).
-            let pk_rows = client
-                .query(
-                    &format!(
-                        "SELECT kcu.column_name \
-                     FROM information_schema.table_constraints tc \
-                     JOIN information_schema.key_column_usage kcu \
-                       ON tc.constraint_name = kcu.constraint_name \
-                      AND tc.table_schema = kcu.table_schema \
-                      AND tc.table_name = kcu.table_name \
-                     WHERE tc.table_schema = {SCHEMA} AND tc.table_name = $1 \
-                       AND tc.constraint_type = 'PRIMARY KEY' \
-                     ORDER BY kcu.ordinal_position"
-                    ),
-                    &[&name],
-                )
-                .await?;
-            let pk = (pk_rows.len() == 1).then(|| {
-                let col: String = pk_rows[0].get(0);
-                columns.iter().position(|c| *c == col)
-            });
-            let pk = pk.flatten();
+            let pk_cols = &pk_of[t];
+            let pk = (pk_cols.len() == 1)
+                .then(|| columns.iter().position(|c| *c == pk_cols[0]))
+                .flatten();
             // (the declared primary key's columns, in the key's
             // order: the rows come by ordinal position)
-            let key: Vec<usize> = pk_rows
+            let key: Vec<usize> = pk_cols
                 .iter()
-                .filter_map(|r| {
-                    let col: String = r.get(0);
-                    columns.iter().position(|c| *c == col)
-                })
+                .filter_map(|col| columns.iter().position(|c| c == col))
                 .collect();
 
-            // Declared foreign keys. Read straight from `pg_catalog`:
-            // `conkey`/`confkey` are parallel column-number arrays, so
-            // unnesting them together (`WITH ORDINALITY` keeps them in
-            // lockstep) pairs each referencing column with its own
-            // referenced column. Keying on `conrelid` (the owning
-            // table) also avoids the information_schema hazard that
-            // constraint names collide across tables. A key of
-            // several columns declares no reference
-            // (`quarb_relational::one_column_keys`, said here in the
-            // query: `conkey` of length one).
-            let fk_rows = client
-                .query(
-                    &format!(
-                        "SELECT a.attname, cf.relname, af.attname \
-                     FROM pg_catalog.pg_constraint con \
-                     JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
-                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                     JOIN pg_catalog.pg_class cf ON cf.oid = con.confrelid \
-                     JOIN LATERAL unnest(con.conkey, con.confkey) \
-                          WITH ORDINALITY AS k(conkey, confkey, ord) ON true \
-                     JOIN pg_catalog.pg_attribute a \
-                       ON a.attrelid = con.conrelid AND a.attnum = k.conkey \
-                     JOIN pg_catalog.pg_attribute af \
-                       ON af.attrelid = con.confrelid AND af.attnum = k.confkey \
-                     WHERE con.contype = 'f' AND n.nspname = {SCHEMA} \
-                       AND c.relname = $1 \
-                       AND array_length(con.conkey, 1) = 1 \
-                     ORDER BY con.oid, k.ord"
-                    ),
-                    &[&name],
-                )
-                .await?;
             let mut fks = Vec::new();
-            for r in &fk_rows {
-                let from: String = r.get(0);
-                let target: String = r.get(1);
-                let to: String = r.get(2);
-                if let Some(idx) = columns.iter().position(|c| *c == from) {
-                    fks.push((idx, target, to));
+            for (from, target, to) in &fk_of[t] {
+                if let Some(idx) = columns.iter().position(|c| c == from) {
+                    fks.push((idx, target.clone(), to.clone()));
                 }
             }
 
             specs.push(TableSpec {
-                name,
+                name: name.clone(),
                 columns,
                 pk,
                 key,
                 fks,
                 json_columns,
                 column_types,
+                stored: None,
             });
             all_types.push(types);
         }
-        Ok((specs, all_types))
+        Ok(Catalog {
+            specs,
+            types: all_types,
+            udts: all_udts,
+        })
     }
 
-    /// Stream one table's rows: native types bare, the rest cast to
-    /// text; row order follows the key when one names rows.
+    /// One table's rows as a vector: native types bare, the rest
+    /// cast to text; row order follows the key when one names rows.
     async fn fetch_rows(
         client: &Client,
         spec: &TableSpec,
@@ -417,6 +627,21 @@ impl PostgresAdapter {
         where_sql: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<RowSpec>, tokio_postgres::Error> {
+        let mut out = Vec::new();
+        Self::stream_rows(client, spec, types, where_sql, limit, &mut |r| out.push(r)).await?;
+        Ok(out)
+    }
+
+    /// The same rows handed over one at a time, in the same order,
+    /// as the cursor yields them.
+    async fn stream_rows(
+        client: &Client,
+        spec: &TableSpec,
+        types: &[String],
+        where_sql: Option<&str>,
+        limit: Option<usize>,
+        sink: &mut dyn FnMut(RowSpec),
+    ) -> Result<(), tokio_postgres::Error> {
         let select: Vec<String> = spec
             .columns
             .iter()
@@ -458,18 +683,18 @@ impl PostgresAdapter {
             )
             .await?;
         futures_util::pin_mut!(stream);
-        let mut out = Vec::new();
+        let mut i = 0i64;
         while let Some(r) = futures_util::TryStreamExt::try_next(&mut stream).await? {
             let values = (0..spec.columns.len())
                 .map(|c| cell(&r, c))
                 .collect::<Result<Vec<_>, _>>()?;
-            let i = out.len() as i64 + 1;
-            out.push(RowSpec {
+            i += 1;
+            sink(RowSpec {
                 rowid: Some(i),
                 values,
             });
         }
-        Ok(out)
+        Ok(())
     }
 
     /// A human-readable locator: `/table/key` for rows.
@@ -511,14 +736,35 @@ async fn column_catalog_on(
     client: &Client,
     tables: &[&str],
 ) -> Result<Vec<(String, bool, bool, bool)>, PostgresError> {
+    let typed = column_catalog_typed(client, tables).await?;
+    Ok(typed.into_iter().map(|(fact, _)| fact).collect())
+}
+
+/// [`column_catalog_on`], each column with its type as
+/// `information_schema` spells it.
+async fn column_catalog_typed(
+    client: &Client,
+    tables: &[&str],
+) -> Result<Vec<TypedFact>, PostgresError> {
     let mut catalog = Vec::new();
     for table in tables {
         let cols = client
             .query(
+                // The table as the arbor lists it: a base table of
+                // the schema, under this very spelling. The catalog
+                // lists a view's columns too, and a statement reads
+                // a view, which the scan does not list: a name the
+                // scan has no table for has no column here, and a
+                // plan over it is not run (the review of 2026-12-17,
+                // bridges B-P2).
                 &format!(
-                    "SELECT column_name, data_type, udt_name FROM information_schema.columns \
-                     WHERE table_schema = {SCHEMA} AND table_name = $1 \
-                     ORDER BY ordinal_position"
+                    "SELECT c.column_name, c.data_type, c.udt_name \
+                     FROM information_schema.columns c \
+                     JOIN information_schema.tables t \
+                       ON t.table_schema = c.table_schema AND t.table_name = c.table_name \
+                     WHERE c.table_schema = {SCHEMA} AND c.table_name = $1 \
+                       AND t.table_type = 'BASE TABLE' \
+                     ORDER BY c.ordinal_position"
                 ),
                 &[table],
             )
@@ -526,22 +772,9 @@ async fn column_catalog_on(
         for r in &cols {
             let name: String = r.get(0);
             let data_type: String = r.get(1);
-            let numeric = matches!(
-                data_type.as_str(),
-                "smallint" | "integer" | "bigint" | "numeric" | "real" | "double precision"
-            );
-            let json = matches!(data_type.as_str(), "json" | "jsonb");
-            // A `char(n)` answers its padding and compares
-            // without it ('Mars    ' = 'Mars'); a `citext`
-            // compares without its case. Neither compares as the
-            // engine reads it.
-            // A bytea holds bytes, which to the engine have no
-            // text (spec: Bytes): PostgreSQL reads a text literal
-            // beside one as bytes and matches them, so no text
-            // comparison of such a column is the scan's.
             let udt: String = r.get(2);
-            let exact = data_type != "character" && udt != "citext" && data_type != "bytea";
-            catalog.push((name, numeric, json, exact));
+            let (numeric, json, exact) = column_facts(&data_type, &udt);
+            catalog.push(((name, numeric, json, exact), data_type));
         }
     }
     Ok(catalog)
@@ -564,26 +797,18 @@ pub fn float_sum_forms(
     PlanDoor::connect(config)?.float_sum_forms(sums)
 }
 
-/// [`float_sum_forms`], over a connection that is open and the
-/// tables' specs as its door read them.
-async fn float_sum_forms_on(
-    client: &Client,
-    specs: &[TableSpec],
+/// [`float_sum_forms`], by the catalog its door holds: a column's
+/// type and a table's key are looked up there. (A statement asked
+/// the type of each summed column, beside the reading of the
+/// catalog that the key had already cost.)
+fn float_sum_forms_by(
+    catalog: &Catalog,
     sums: &[quarb_relational::FloatSum<'_>],
-) -> Result<Vec<Option<String>>, PostgresError> {
+) -> Vec<Option<String>> {
+    let specs = catalog.specs.as_slice();
     let mut forms = Vec::new();
     for s in sums {
-        let row = client
-            .query_opt(
-                &format!(
-                    "SELECT data_type FROM information_schema.columns \
-                     WHERE table_schema = {SCHEMA} AND table_name = $1 AND column_name = $2"
-                ),
-                &[&s.table, &s.column],
-            )
-            .await?;
-        let data_type: Option<String> = row.map(|r| r.get(0));
-        let value = match data_type.as_deref() {
+        let value = match catalog.data_type(s.table, s.column) {
             Some("double precision") => s.column_sql.to_string(),
             Some("real") => format!("({})::float8", s.column_sql),
             _ => {
@@ -605,7 +830,7 @@ async fn float_sum_forms_on(
             None => None,
         });
     }
-    Ok(forms)
+    forms
 }
 
 pub fn raw_query(
@@ -722,9 +947,12 @@ async fn ordered_statement_on(
 /// sum. [`column_catalog`], [`float_sum_forms`] and [`raw_query`]
 /// are this door opened for one question.)
 pub struct PlanDoor {
-    rt: tokio::runtime::Runtime,
-    client: Client,
-    specs: std::cell::OnceCell<Vec<TableSpec>>,
+    rt: std::rc::Rc<tokio::runtime::Runtime>,
+    client: std::rc::Rc<Client>,
+    catalog: std::cell::OnceCell<std::rc::Rc<Catalog>>,
+    /// Whether a column holds a nan, by table and column, as it was
+    /// answered ([`PlanDoor::column_catalog_asked`]).
+    nans: std::cell::RefCell<std::collections::HashMap<(String, String), bool>>,
 }
 
 impl PlanDoor {
@@ -737,30 +965,162 @@ impl PlanDoor {
         // runs while a question is asked, as the adapter's does)
         let client = rt.block_on(open(config))?;
         Ok(PlanDoor {
-            rt,
-            client,
-            specs: std::cell::OnceCell::new(),
+            rt: std::rc::Rc::new(rt),
+            client: std::rc::Rc::new(client),
+            catalog: std::cell::OnceCell::new(),
+            nans: Default::default(),
         })
     }
 
-    /// The tables' specs, read at the first question that needs a
-    /// key and kept.
-    fn specs(&self) -> Result<&[TableSpec], PostgresError> {
-        if self.specs.get().is_none() {
-            let (read, _) = self
+    /// The schema's catalog, read at the first question that needs
+    /// it and kept: four statements sent together
+    /// ([`PostgresAdapter::introspect`]).
+    fn catalog(&self) -> Result<&Catalog, PostgresError> {
+        if self.catalog.get().is_none() {
+            let read = self
                 .rt
                 .block_on(PostgresAdapter::introspect(&self.client))?;
-            let _ = self.specs.set(read);
+            let _ = self.catalog.set(std::rc::Rc::new(read));
         }
-        Ok(self.specs.get().expect("the specs were just read"))
+        Ok(self
+            .catalog
+            .get()
+            .expect("the catalog was just read")
+            .as_ref())
+    }
+
+    /// Read the catalog now, where the run will need it whole: a
+    /// plan in a table's key order, a plan with a float sum, and
+    /// every run that ends in the adapter ([`PostgresAdapter::from_door`]).
+    /// The door's later questions are then lookups in it.
+    pub fn hold_catalog(&self) -> Result<(), PostgresError> {
+        self.catalog().map(|_| ())
+    }
+
+    /// The columns of `table` as the door's catalog lists them, in
+    /// the catalog's order; none where it lists no such table. Read
+    /// as the adapter reads its own, so that a session holds the two
+    /// lists against each other.
+    pub fn columns_listed(&self, table: &str) -> Result<Vec<String>, PostgresError> {
+        let specs = &self.catalog()?.specs;
+        Ok(specs
+            .iter()
+            .find(|s| s.name == table)
+            .map(|s| s.columns.clone())
+            .unwrap_or_default())
+    }
+
+    /// For the prefilter of a `top` or `bottom` that answers rows
+    /// (`quarb_sql::top_rows_where`): the key column of `table` as
+    /// the door's statements write it, quoted, where a single column
+    /// is its key and the scan reads `column` as a number, with the
+    /// database's test that such a number is nan where the column
+    /// may hold one (`{}` for the column). The database's order of
+    /// the column is then the engine's. A decimal is read as its
+    /// text, which the command orders as a text: no key is answered
+    /// for one.
+    /// With no column, for a cut of the first or the last rows
+    /// (`quarb_sql::head_rows_where`): the key alone, whose order is
+    /// the table's whatever its type.
+    pub fn top_rows_key(
+        &self,
+        table: &str,
+        column: Option<&str>,
+    ) -> Result<Option<(String, Option<&'static str>)>, PostgresError> {
+        let catalog = self.catalog()?;
+        let is_nan = match column.map(|column| catalog.data_type(table, column)) {
+            None => None,
+            Some(Some("smallint" | "integer" | "bigint")) => None,
+            Some(Some("real" | "double precision")) => Some("{} = 'NaN'"),
+            Some(_) => return Ok(None),
+        };
+        let spec = catalog.specs.iter().find(|s| s.name == table);
+        let key = spec.and_then(|s| Some(quarb_relational::quote_double(&s.columns[s.pk?])));
+        Ok(key.map(|key| (key, is_nan)))
     }
 
     /// The catalog for a plan's column types: see [`column_catalog`].
+    /// From the catalog the door holds, where it holds one; else one
+    /// statement over the plan's tables, which is all an unordered
+    /// aggregate of a one-shot run asks of the catalog.
     pub fn column_catalog(
         &self,
         tables: &[&str],
     ) -> Result<Vec<(String, bool, bool, bool)>, PostgresError> {
-        self.rt.block_on(column_catalog_on(&self.client, tables))
+        match self.catalog.get() {
+            Some(held) => Ok(held.facts_of(tables)),
+            None => self.rt.block_on(column_catalog_on(&self.client, tables)),
+        }
+    }
+
+    /// The table and the key column `column` of `table` refers to,
+    /// by the one foreign key the catalog declares for it
+    /// (`quarb_relational::reference_target`): for a plan that
+    /// follows the reference in its statement.
+    pub fn reference_target(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Result<Option<(String, String)>, PostgresError> {
+        let specs = &self.catalog()?.specs;
+        Ok(quarb_relational::reference_target(specs, table, column))
+    }
+
+    /// [`column_catalog`](Self::column_catalog) for a plan that takes
+    /// the columns `numeric` for numbers. A float is no number where
+    /// it is nan, and the database orders one above every number:
+    /// its `>` holds of it, its descending order begins with it, its
+    /// MAX answers it, where the engine's comparison is false, its
+    /// order ends with it and its reducers pass over it. A column of
+    /// a type that keeps one is numeric here only where the table
+    /// holds none in it, asked of each such column once, as SQLite's
+    /// door asks whether a numeric column holds a text. (The type
+    /// was taken at its word: on a column holding a nan
+    /// `/t/*[::f > 1] | ::f` answered the nan, `@| top(4; ::f) |
+    /// ::f` began with it, and `| ::f @| max` answered it.)
+    /// PostgreSQL keeps a nan in `real`, `double precision` and
+    /// `numeric`.
+    pub fn column_catalog_asked(
+        &self,
+        tables: &[&str],
+        numeric: &[String],
+    ) -> Result<Vec<(String, bool, bool, bool)>, PostgresError> {
+        let mut out = Vec::new();
+        for table in tables {
+            let one = [*table];
+            let typed = match self.catalog.get() {
+                Some(held) => held.typed_facts_of(&one),
+                None => self.rt.block_on(column_catalog_typed(&self.client, &one))?,
+            };
+            for (mut fact, data_type) in typed {
+                let keeps_nan =
+                    matches!(data_type.as_str(), "real" | "double precision" | "numeric");
+                if fact.1 && keeps_nan && numeric.contains(&fact.0) {
+                    fact.1 = !self.holds_nan(table, &fact.0)?;
+                }
+                out.push(fact);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether `column` of `table` holds a nan: one statement, which
+    /// an index on the column answers at once (a nan is the greatest
+    /// value of its order) and a table without one by a pass over
+    /// its rows.
+    fn holds_nan(&self, table: &str, column: &str) -> Result<bool, PostgresError> {
+        let asked = (table.to_string(), column.to_string());
+        if let Some(known) = self.nans.borrow().get(&asked) {
+            return Ok(*known);
+        }
+        let sql = format!(
+            "SELECT 1 FROM {} WHERE {} = 'NaN' LIMIT 1",
+            quarb_relational::quote_double(table),
+            quarb_relational::quote_double(column)
+        );
+        let found = !self.rt.block_on(self.client.query(&sql, &[]))?.is_empty();
+        self.nans.borrow_mut().insert(asked, found);
+        Ok(found)
     }
 
     /// A plan's float sums in the form that adds in key order: see
@@ -769,9 +1129,7 @@ impl PlanDoor {
         &self,
         sums: &[quarb_relational::FloatSum<'_>],
     ) -> Result<Vec<Option<String>>, PostgresError> {
-        let specs = self.specs()?;
-        self.rt
-            .block_on(float_sum_forms_on(&self.client, specs, sums))
+        Ok(float_sum_forms_by(self.catalog()?, sums))
     }
 
     /// Run a plan's statement: see [`raw_query`].
@@ -784,7 +1142,7 @@ impl PlanDoor {
         self.rt
             .block_on(joined_by_a_unique_key(&self.client, join_left))?;
         let specs = match order.table {
-            Some(_) => Some(self.specs()?),
+            Some(_) => Some(self.catalog()?.specs.as_slice()),
             None => None,
         };
         self.rt
@@ -792,8 +1150,8 @@ impl PlanDoor {
     }
 }
 
-impl AstAdapter for PostgresAdapter {
+impl ArborAdapter for PostgresAdapter {
     // Every trait method, through the relational model: the search
     // fast paths, the plan and its estimate included.
-    quarb::forward_ast_adapter!(model);
+    quarb::forward_arbor_adapter!(model);
 }

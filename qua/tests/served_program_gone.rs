@@ -74,11 +74,11 @@ fn a_program_that_says_nothing() {
 const CLOSED: &str = "warning SERVE_UNANSWERED (source): the program of serve:echo \
     '{\"serve\":1}' stopped answering after the handshake: its stream closed before it \
     answered a 'root' request; a request left unanswered takes what its operation answers by \
-    default, so the answer can be short or empty\n";
+    default, so the result can be short or empty\n";
 const NO_MESSAGE: &str = "warning SERVE_UNANSWERED (source): the program of serve:printf \
     '{\"serve\":1}\\nloading\\n' stopped answering after the handshake: what it wrote for \
     a 'root' request is no message (bad message: expected value at line 1 column 1); a \
-    request left unanswered takes what its operation answers by default, so the answer can \
+    request left unanswered takes what its operation answers by default, so the result can \
     be short or empty\n";
 
 /// A program that answers the handshake and exits. The guide: "A
@@ -136,4 +136,79 @@ fn an_answer_that_is_an_error_stays_silent() {
          while read request; do echo '{\"error\":\"no such operation\"}'; done",
     ]);
     assert_eq!((code, out.as_str(), err.as_str()), (Some(0), "", ""));
+}
+
+/// A program that goes on answering after one line that is no
+/// message: the protocol carries no number of the request, so the
+/// stream is out of step from that line on, and the adapter reads it
+/// no more. Every request after takes its default, which is what the
+/// warning says ("short or empty"). Until 0.80 the requests went on,
+/// each given the answer to the one before it: a shelf of three
+/// answered null, Iliad, Odyssey, the second node under the first's
+/// name (the review of 2026-12-17, frontends B3).
+#[test]
+fn a_stray_line_ends_the_reading_of_the_stream() {
+    const SHELF: &str = r#"# a root with three children named Iliad, Odyssey, Aeneid; with an
+# operand, one line that is no message before the first `name` answer
+stray=$1
+told=
+while IFS= read -r line; do
+  case $line in
+    *'"op":"hello"'*) echo '{"serve":1,"name":"shelf","formats":["json"]}' ;;
+    *'"op":"root"'*) echo '{"node":0}' ;;
+    *'"op":"children"'*)
+      case $line in
+        *'"node":0'*) echo '{"nodes":[1,2,3]}' ;;
+        *) echo '{"nodes":[]}' ;;
+      esac ;;
+    *'"op":"name"'*)
+      if [ -n "$stray" ] && [ -z "$told" ]; then
+        told=1
+        echo 'loading the shelf...'
+      fi
+      case $line in
+        *'"node":1'*) echo '{"name":"Iliad"}' ;;
+        *'"node":2'*) echo '{"name":"Odyssey"}' ;;
+        *'"node":3'*) echo '{"name":"Aeneid"}' ;;
+        *) echo '{"name":null}' ;;
+      esac ;;
+    *'"op":"parent"'*)
+      case $line in
+        *'"node":0'*) echo '{"node":null}' ;;
+        *) echo '{"node":0}' ;;
+      esac ;;
+    *'"op":"traits"'*) echo '{"traits":[]}' ;;
+    *'"op":"properties"'*) echo '{"properties":[]}' ;;
+    *) echo '{"error":"unknown op"}' ;;
+  esac
+done
+"#;
+    let dir = std::env::temp_dir().join(format!("quarb-serve-stray-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shelf = dir.join("shelf.sh");
+    std::fs::write(&shelf, SHELF).unwrap();
+    let plain = format!("serve:sh {}", shelf.display());
+    let stray = format!("serve:sh {} stray", shelf.display());
+    let (code, out, err) = run(&["/* | :name", &plain]);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (Some(0), "Iliad\nOdyssey\nAeneid\n", "")
+    );
+    let (code, out, err) = run(&["/* | :name", &stray]);
+    let told = err.replace(&shelf.display().to_string(), "SHELF");
+    // (every answer after the stray line is the operation's own
+    // default: it was "null, Iliad, Odyssey", each answer read for
+    // the request before its own)
+    assert_eq!(
+        (code, out.as_str(), told.as_str()),
+        (
+            Some(0),
+            "null\nnull\nnull\n",
+            "warning SERVE_UNANSWERED (source): the program of serve:sh SHELF stray stopped \
+             answering after the handshake: what it wrote for a 'name' request is no message \
+             (bad message: expected value at line 1 column 1); a request left unanswered takes \
+             what its operation answers by default, so the result can be short or empty\n"
+        )
+    );
 }

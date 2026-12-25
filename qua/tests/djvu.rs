@@ -96,8 +96,9 @@ fn the_corpus_reading_points_at_the_text_reading() {
     assert!(!ok && out.is_empty(), "{out}");
     assert_eq!(
         err,
-        "Error: corpus: needs a prose reading, and a DjVu's is the zones of its pages — \
-         text:onegin.djvu reads them"
+        "error SOURCE_NOT_OPENED (mount): mount 'corpus:onegin.djvu': corpus: needs a prose \
+         reading, and a DjVu's is the zones of its pages — text:onegin.djvu reads them. Check \
+         the source: qua man SOURCE_NOT_OPENED"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -120,19 +121,56 @@ fn a_file_the_text_model_alone_reads_is_refused_at_a_plain_mount() {
         b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1 no real file",
     )
     .unwrap();
-    for (file, what) in [
-        ("notes.doc", "a .doc file"),
-        ("letter.rtf", "an .rtf file"),
-        ("report.hwp", "an .hwp file"),
+    // (and the marked-up texts that no plain reader takes, each of
+    // which answered "parsing JSON")
+    std::fs::write(
+        dir.join("paper.tex"),
+        "\\section{Anger}\nSing, O goddess.\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("paper.rst"), "Anger\n=====\n\nSing, O goddess.\n").unwrap();
+    std::fs::write(dir.join("paper.org"), "* Anger\nSing, O goddess.\n").unwrap();
+    std::fs::write(dir.join("paper.dj"), "# Anger\n\nSing, O goddess.\n").unwrap();
+    std::fs::write(
+        dir.join("refs.bib"),
+        "@book{homer, title = {Iliad}, author = {Homer}, year = {1900}}\n",
+    )
+    .unwrap();
+    // (the text model reads a `.tex` and a `.bib` by readers of
+    // their own; a reStructuredText, an Org and a Djot file it reads
+    // as plain prose, and the koine reads their markup, so those
+    // three are pointed at `koine:`)
+    for (file, what, model, reading) in [
+        ("notes.doc", "a .doc file", "the text model", "text"),
+        ("letter.rtf", "an .rtf file", "the text model", "text"),
+        ("report.hwp", "an .hwp file", "the text model", "text"),
+        ("paper.tex", "a .tex file", "the text model", "text"),
+        ("refs.bib", "a .bib file", "the text model", "text"),
+        ("paper.rst", "an .rst file", "the koine", "koine"),
+        ("paper.org", "an .org file", "the koine", "koine"),
+        ("paper.dj", "a .dj file", "the koine", "koine"),
     ] {
         let (out, err, ok) = qua(&dir, &["//* @| count", file]);
         assert!(!ok && out.is_empty(), "{file}: {out}");
         assert_eq!(
             err,
-            format!("Error: {file}: {what} reads through the text model — text:{file}"),
+            format!(
+                "error SOURCE_NOT_OPENED (mount): mount '{file}': {what} reads through {model} \
+                 — {reading}:{file}. Check the source: qua man SOURCE_NOT_OPENED"
+            ),
             "{file}"
         );
     }
+    // the reading named for the three reads their markup, a section
+    // and its paragraph, where `text:` reads two paragraphs
+    for file in ["paper.rst", "paper.org", "paper.dj"] {
+        assert_eq!(
+            ok(&dir, &["//* | :kind", &format!("koine:{file}")]),
+            "section\nparagraph",
+            "{file}"
+        );
+    }
+    assert_eq!(ok(&dir, &["//* | :kind", "text:refs.bib"]), "bib");
     // the reading it names reads, and so does the notation named
     assert_eq!(ok(&dir, &["//paragraph @| count", "text:notes.doc"]), "2");
     assert_eq!(
@@ -143,7 +181,9 @@ fn a_file_the_text_model_alone_reads_is_refused_at_a_plain_mount() {
     // a file that is not there is said to be not there
     let (_, err, ok_) = qua(&dir, &["//* @| count", "nosuch.doc"]);
     assert!(
-        !ok_ && err.starts_with("Error: reading nosuch.doc"),
+        !ok_ && err.starts_with(
+            "error SOURCE_NOT_OPENED (mount): mount 'nosuch.doc': reading nosuch.doc: "
+        ),
         "{err}"
     );
     let _ = std::fs::remove_dir_all(&dir);

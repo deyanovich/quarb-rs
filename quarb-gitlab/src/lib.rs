@@ -39,7 +39,7 @@
 
 use quarb::base64_decode;
 use quarb::temporal::parse_iso;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use serde_json::Value as Json;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -642,7 +642,7 @@ impl GitlabAdapter {
     }
 }
 
-impl AstAdapter for GitlabAdapter {
+impl ArborAdapter for GitlabAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -886,34 +886,78 @@ impl AstAdapter for GitlabAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// Every node here holds its children as a set under their names
+    /// (spec: Digests, "The chain and the nesting"): the forge, a
+    /// group and a user their projects, a project its sections, a
+    /// section its items (an issue and a merge request under its
+    /// number, a release under its tag, a pipeline under the number
+    /// the server gives it, which is the pipeline's own as an issue's
+    /// is), a pipeline its jobs, two of one name by their digests, and
+    /// a directory its files.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root
+            | Kind::Group { .. }
+            | Kind::Project { .. }
+            | Kind::User { .. }
+            | Kind::Section { .. }
+            | Kind::Pipeline { .. }
+            | Kind::Dir { .. } => Some(quarb::adapter::ChildrenStand::Members),
+            _ => None,
+        }
+    }
+
     /// What GitLab itself calls the datum: the full path of a group and
     /// of a project, a user's name, the full reference of an issue
     /// (`library/shelf#12`) and of a merge request (`library/shelf!3`),
     /// a release by its tag (`library/shelf@v1.0`), a pipeline and a job
     /// by their numbers under the project. Nothing is asked of the
     /// service for it.
+    ///
+    /// A path and a reference are one step each, whole, written as a
+    /// step writes a name, so in quotes for a slash and a mark,
+    /// `"library/shelf#12"` (the user's ruling of 2026-12-23, L123:
+    /// "An identifier is steps, and every step is written as a step
+    /// writes a name, in quotes where a bare name does not spell it,
+    /// whatever the source and whoever made the identifier: one that
+    /// a source keeps as a single text is one step"). A pipeline and
+    /// a job, for which the service writes no reference, are three
+    /// steps: the project's path whole, the word, the number,
+    /// `"library/shelf"/pipelines/7`. Until 0.80 each stood with no
+    /// quotes, `library/shelf#12` and `library/shelf/pipelines/7`,
+    /// the project's path two steps to a reader of the identifier.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         let nodes = self.nodes.borrow();
         let n = &nodes[node.0 as usize];
         let above = n.parent.map(|p| &nodes[p.0 as usize].kind);
         let data = n.data.borrow();
+        let under = |proj: &str, word: &str, id: i64| {
+            format!(
+                "{}/{word}/{}",
+                quarb::step_name(proj),
+                quarb::step_name(&id.to_string())
+            )
+        };
         let dpid = match &n.kind {
-            Kind::Group { path } | Kind::Project { path } => Some(path.clone()),
-            Kind::User { username } => Some(username.clone()),
-            Kind::Pipeline { proj, id } => Some(format!("{proj}/pipelines/{id}")),
+            Kind::Group { path } | Kind::Project { path } => Some(quarb::step_name(path)),
+            Kind::User { username } => Some(quarb::step_name(username)),
+            Kind::Pipeline { proj, id } => Some(under(proj, "pipelines", *id)),
             Kind::Job => match (above, data.as_ref().and_then(|d| d.get("id")?.as_i64())) {
-                (Some(Kind::Pipeline { proj, .. }), Some(id)) => Some(format!("{proj}/jobs/{id}")),
+                (Some(Kind::Pipeline { proj, .. }), Some(id)) => Some(under(proj, "jobs", id)),
                 _ => None,
             },
             Kind::Item => data
                 .as_ref()
                 .and_then(|d| d.pointer("/references/full")?.as_str())
-                .map(str::to_string)
+                .map(quarb::step_name)
                 .or_else(|| match above {
                     Some(Kind::Section {
                         proj,
                         sec: Sec::Releases,
-                    }) => n.name.as_ref().map(|tag| format!("{proj}@{tag}")),
+                    }) => n
+                        .name
+                        .as_ref()
+                        .map(|tag| quarb::step_name(&format!("{proj}@{tag}"))),
                     _ => None,
                 }),
             _ => None,

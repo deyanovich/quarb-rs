@@ -202,11 +202,14 @@ fn a_csv_declares_its_columns_and_a_documents_absent_key_is_data() {
     assert!(warned.is_empty(), "{warned:?}");
 }
 
-/// Under a model the base's properties stand with the model's own,
-/// and the labels are open: a model's edge is labeled as it
-/// declares.
+/// Under a model the base's properties stand with the model's own.
+/// The labels are open where a link of the model touches the
+/// container, a model's edge being labeled as it declares, and the
+/// source's own everywhere else. (Until 0.80 the list was open under
+/// any model, and a model that declares no link lost UNKNOWN_LABEL
+/// for every source it stood over.)
 #[test]
-fn a_model_adds_its_properties_and_opens_the_labels() {
+fn a_model_adds_its_properties_and_opens_the_labels_it_touches() {
     let d = fixture("model");
     std::fs::write(
         d.join("org.model"),
@@ -225,6 +228,23 @@ fn a_model_adds_its_properties_and_opens_the_labels() {
         "{warned:?}"
     );
     let (_, warned) = run(&d, &[m[0], m[1], "/employees/*[2]->nosuch", "org.db"]);
+    assert_eq!(
+        warned,
+        [
+            "warning UNKNOWN_LABEL (/employees): no edge of /employees is labelled 'nosuch'; \
+             the labels there: ->manager, <-manager"
+        ]
+    );
+    // a link of the model over the table opens its list
+    std::fs::write(
+        d.join("link.model"),
+        "ref /employees/*::name --> /employees/*[::name = $] as same;\n",
+    )
+    .unwrap();
+    let (_, warned) = run(
+        &d,
+        &["--model", "link.model", "/employees/*[2]->nosuch", "org.db"],
+    );
     assert!(warned.is_empty(), "{warned:?}");
 
     // a property declared under a predicate is a property of the
@@ -454,7 +474,7 @@ fn a_document_is_judged_by_the_run() {
         warned,
         [
             "warning UNKNOWN_PROPERTY (::titel): none of the 3 nodes read has the property \
-          'titel'; their properties: title, author, year, tags, pages. Spell it another way: qua man UNKNOWN_PROPERTY"
+          'titel'; their properties: title, year, tags, pages. Spell it another way: qua man UNKNOWN_PROPERTY"
         ]
     );
     // in a condition, and as a flag: the same verdict
@@ -491,7 +511,7 @@ fn a_document_is_judged_by_the_run() {
         warned,
         [
             "warning UNKNOWN_PROPERTY (::titel): the one node read has no property 'titel'; \
-          its properties: title, author, year, tags. Spell it another way: qua man UNKNOWN_PROPERTY"
+          its properties: title, year, tags. Spell it another way: qua man UNKNOWN_PROPERTY"
         ]
     );
     // a name some node has is the data's, in whatever order the
@@ -580,7 +600,7 @@ fn a_count_tells_of_the_name_it_did_not_read() {
             warned,
             [
                 "warning UNKNOWN_PROPERTY (::titel): none of the 3 nodes read has the property \
-              'titel'; their properties: title, author, year, tags, pages. Spell it another way: qua man UNKNOWN_PROPERTY"
+              'titel'; their properties: title, year, tags, pages. Spell it another way: qua man UNKNOWN_PROPERTY"
             ],
             "{q}"
         );

@@ -3,7 +3,7 @@
 //! own role — `/tables/class` and `/tables/schema` share `/tables`,
 //! steps label by the role they land on, and a ref targets a role.
 
-use quarb::AstAdapter as _;
+use quarb::ArborAdapter as _;
 use quarb_json::JsonAdapter;
 use quarb_model::{ModelAdapter, parse_model};
 

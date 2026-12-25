@@ -229,7 +229,7 @@ fn the_path_tree() {
     assert_eq!(
         lines(
             &a,
-            "/sites/it.example.org/pages/wiki/Guerra_degli_emù::in_degree"
+            "/sites/it.example.org/pages/wiki/Guerra_degli_emù:::in-degree"
         ),
         ["2"]
     );
@@ -246,16 +246,16 @@ fn the_path_tree() {
     assert_eq!(
         lines(
             &b,
-            "/sites/it.example.org/pages/wiki/Guerra_degli_emù::in_degree"
+            "/sites/it.example.org/pages/wiki/Guerra_degli_emù:::in-degree"
         ),
         ["1"]
     );
     assert_eq!(
         lines(
             &a,
-            "/sites/it.example.org/pages/wiki/Roma | %(::in_degree; ::out_degree; ::mutual_degree; ::redlinks)"
+            "/sites/it.example.org/pages/wiki/Roma | %(:::in-degree; :::out-degree; :::mutual-degree; :::redlinks)"
         ),
-        ["%(in_degree = 3; out_degree = 3; mutual_degree = 3; redlinks = 1)"]
+        ["%(in-degree = 3; out-degree = 3; mutual-degree = 3; redlinks = 1)"]
     );
     assert_eq!(lines(&a, "//redirect::title"), ["Rome"]);
     assert_eq!(lines(&a, "//redirect->redirect::title"), ["Roma"]);
@@ -318,8 +318,8 @@ fn the_path_tree() {
     let keys = a.store().keys_where(&p.where_sql, &p.params);
     assert_eq!(keys.len(), 1);
     let total: f64 = [
-        lines(&a, "//page::pagerank"),
-        lines(&a, "//category::pagerank"),
+        lines(&a, "//page:::pagerank"),
+        lines(&a, "//category:::pagerank"),
     ]
     .concat()
     .iter()
@@ -399,7 +399,7 @@ fn the_category_tree() {
     assert_eq!(
         lines(
             &a,
-            "//category[::title = \"Categoria:Città\"] | %(in = ::in_degree; n = (<-link @| count))"
+            "//category[::title = \"Categoria:Città\"] | %(in = :::in-degree; n = (<-link @| count))"
         ),
         ["%(in = 1; n = 1)"]
     );
@@ -417,7 +417,7 @@ fn the_category_tree() {
     // Below a prefix a column test walks (Scan); the same
     // candidate set, built by hand, still gives the walk's answer.
     let p = quarb_web::plan::plan(
-        "/sites/it.example.org/pages/\"Categoria:Enciclopedia\"//category[::depth = 3]::title",
+        "/sites/it.example.org/pages/\"Categoria:Enciclopedia\"//category[:::site-depth = 3]::title",
         quarb_web::db::Dialect::Sqlite,
         false,
     );
@@ -436,7 +436,7 @@ fn the_category_tree() {
     assert_eq!(
         lines(
             &scoped,
-            "/sites/it.example.org/pages/\"Categoria:Enciclopedia\"//category[::depth = 3]::title"
+            "/sites/it.example.org/pages/\"Categoria:Enciclopedia\"//category[:::site-depth = 3]::title"
         ),
         ["Categoria:Città", "Categoria:Regioni"]
     );

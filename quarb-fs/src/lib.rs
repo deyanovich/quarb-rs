@@ -26,7 +26,7 @@
 //! walk itself does not follow symlinks.
 
 use ignore::WalkBuilder;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -60,6 +60,9 @@ pub struct FsAdapter {
     /// before it was made absolute: what a message names a file by
     /// ([`written_path`](Self::written_path)).
     written: PathBuf,
+    /// The mount's rule for the encoding of a file's text
+    /// ([`with_decoding`](Self::with_decoding)).
+    decoding: quarb::source::SourceDecoding,
 }
 
 /// The entries a mount over `root` exposes, in the order the
@@ -113,33 +116,11 @@ pub fn listing(
     let include = match include {
         None => None,
         Some(pattern) => {
-            let refuse = |why: String| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("include={pattern}: {why}"),
-                )
-            };
-            if pattern.is_empty() {
-                return Err(refuse(
-                    "the option names the files a directory mount lists, as in ?include=*.txt"
-                        .to_string(),
-                ));
-            }
-            // anchored at the mount's root: in the ignore files'
-            // dialect a pattern with no slash matches at any depth,
-            // and one that opens with a slash at the root alone
-            let anchored = match pattern.strip_prefix('/') {
-                Some(_) => pattern.to_string(),
-                None => format!("/{pattern}"),
-            };
-            let mut builder = ignore::gitignore::GitignoreBuilder::new(mount);
-            builder
-                .add_line(None, &anchored)
-                .map_err(|e| refuse(format!("no pattern ({e})")))?;
-            let globs = builder
-                .build()
-                .map_err(|e| refuse(format!("no pattern ({e})")))?;
-            Some((globs, mount.to_path_buf()))
+            let refuse = |why: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, why);
+            Some((
+                include_globs(mount, pattern).map_err(refuse)?,
+                mount.to_path_buf(),
+            ))
         }
     };
     Ok(Listing {
@@ -148,6 +129,37 @@ pub fn listing(
         pending: Vec::new(),
         ready: std::collections::VecDeque::new(),
     })
+}
+
+/// The globs of `?include=PATTERN`, anchored at `mount`, or the
+/// refusal's words, which open with the option as written: an empty
+/// pattern, and one the ignore files' dialect does not take.
+fn include_globs(mount: &Path, pattern: &str) -> Result<ignore::gitignore::Gitignore, String> {
+    if pattern.is_empty() {
+        return Err(format!(
+            "include={pattern}: the option names the files a directory mount lists, as in \
+             ?include=*.txt"
+        ));
+    }
+    // anchored at the mount's root: in the ignore files' dialect a
+    // pattern with no slash matches at any depth, and one that opens
+    // with a slash at the root alone
+    let anchored = match pattern.strip_prefix('/') {
+        Some(_) => pattern.to_string(),
+        None => format!("/{pattern}"),
+    };
+    let no_pattern = |e: ignore::Error| format!("include={pattern}: no pattern ({e})");
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(mount);
+    builder.add_line(None, &anchored).map_err(no_pattern)?;
+    builder.build().map_err(no_pattern)
+}
+
+/// What is the matter with the pattern of `?include=`, where it is no
+/// pattern: asked by an opener before any directory is walked, the
+/// mount string alone showing it ([`listing`] refuses the same in
+/// the same words).
+pub fn include_fault(pattern: &str) -> Option<String> {
+    include_globs(Path::new("/"), pattern).err()
 }
 
 /// A mount's entries in the walk's order ([`listing`]).
@@ -204,6 +216,15 @@ impl Iterator for Listing {
 }
 
 impl FsAdapter {
+    /// The mount's rule for the encoding of a file's text: its
+    /// `?encoding=` option and the reporter of a format's own
+    /// declaration. With none given a file is a text where it has a
+    /// byte order mark or is UTF-8.
+    pub fn with_decoding(mut self, decoding: quarb::source::SourceDecoding) -> Self {
+        self.decoding = decoding;
+        self
+    }
+
     /// Build an adapter rooted at `root` with default options
     /// (ignore-aware, hidden entries skipped).
     pub fn new(root: impl AsRef<Path>) -> std::io::Result<Self> {
@@ -283,6 +304,7 @@ impl FsAdapter {
             index,
             root: NodeId(0),
             written: root.as_ref().to_path_buf(),
+            decoding: Default::default(),
         })
     }
 
@@ -332,40 +354,34 @@ impl FsAdapter {
     }
 }
 
-/// Map a lowercased file extension to a file-class trait.
-fn file_class(ext: &str) -> Option<&'static str> {
-    let class = match ext {
-        "rs" | "py" | "c" | "cpp" | "cc" | "h" | "hpp" | "js" | "mjs" | "cjs" | "jsx" | "ts"
-        | "go" | "java" | "rb" | "php" | "sh" | "swift" | "kt" | "lua" | "pl" | "scala" | "clj"
-        | "ex" | "hs" => "code",
-        "txt" | "md" | "rst" | "adoc" | "org" | "tex" => "text",
-        "pdf" | "doc" | "docx" | "odt" | "rtf" | "ps" | "epub" => "document",
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "tiff" | "ico" => "image",
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" => "audio",
-        "mp4" | "mkv" | "webm" | "mov" | "avi" => "video",
-        "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "tgz" | "tbz2" | "txz"
-        | "tzst" => "archive",
-        "json" | "yaml" | "yml" | "toml" | "xml" | "csv" | "ini" => "data",
-        _ => return None,
-    };
-    Some(class)
+/// Why a symbolic link has no content to read: it leads to nothing,
+/// and this is what it points at, as the link holds it (the file it
+/// names is not there, at the first step or at the end of a chain of
+/// links); or the system refuses it another way, a loop, in the
+/// system's words.
+enum DeadLink {
+    ToNothing(String),
+    Refused(std::io::Error),
 }
 
-/// The language trait for source files the code level lowers —
-/// named exactly as the code level's `:::lang` answers, so
-/// `//*<javascript>` covers the whole extension family where
-/// `*.js` names one spelling. Grows with the grammar set.
-fn source_language(ext: &str) -> Option<&'static str> {
-    match ext {
-        "rs" => Some("rust"),
-        "py" => Some("python"),
-        "js" | "mjs" | "cjs" | "jsx" => Some("javascript"),
-        "c" | "h" => Some("c"),
-        _ => None,
+/// A symbolic link whose content cannot be read. `None` for a path
+/// that is no link and for a link that leads somewhere (a
+/// directory).
+fn dead_link(path: &Path) -> Option<DeadLink> {
+    let md = std::fs::symlink_metadata(path).ok()?;
+    if !md.file_type().is_symlink() {
+        return None;
+    }
+    match std::fs::metadata(path) {
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(DeadLink::ToNothing(
+            std::fs::read_link(path).ok()?.display().to_string(),
+        )),
+        Err(e) => Some(DeadLink::Refused(e)),
     }
 }
 
-impl AstAdapter for FsAdapter {
+impl ArborAdapter for FsAdapter {
     /// The walked tree knows how many entries a step reaches;
     /// nothing is stat'ed again (the directory's catalog, before
     /// the walk, is where sizes are priced).
@@ -397,6 +413,15 @@ impl AstAdapter for FsAdapter {
 
     fn children(&self, node: NodeId) -> Vec<NodeId> {
         self.children[node.0 as usize].clone()
+    }
+
+    /// A directory's entries are a set under their file names (spec:
+    /// Digests, "The chain and the nesting"): the file system gives
+    /// them no order, and the order a listing came in is no part of
+    /// the data. A node that has children here is a directory.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        (!self.children[node.0 as usize].is_empty())
+            .then_some(quarb::adapter::ChildrenStand::Members)
     }
 
     /// A symlink to a directory of the tree lends that directory's
@@ -461,28 +486,14 @@ impl AstAdapter for FsAdapter {
         } else {
             out.push("entry".into());
         }
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            let ext = ext.to_ascii_lowercase();
-            if let Some(class) = file_class(&ext) {
-                out.push(class.into());
-            }
-            if let Some(lang) = source_language(&ext) {
-                out.push(lang.into());
-            }
-            if is_file {
-                out.push(ext.clone());
-                // The compound archive suffix: `.tar.gz`, `.tar.xz`
-                // and kin carry the inner `tar` too.
-                let inner = path
-                    .file_stem()
-                    .map(std::path::Path::new)
-                    .and_then(|s| s.extension())
-                    .and_then(|e| e.to_str())
-                    .map(str::to_ascii_lowercase);
-                if inner.as_deref() == Some("tar") && ext != "tar" {
-                    out.push("tar".into());
-                }
-            }
+        // (the class, the language, the extension: one table with
+        // an archive's members, which bear what a file bears. A
+        // directory's name gives it nothing, the class and the ending
+        // being a file's: a directory named by a host,
+        // `www.example.org`, bore `text`, `.org` being Org's ending,
+        // and `//*<text>` gathered it among the text files.)
+        if out.first().map(String::as_str) != Some("dir") {
+            quarb::adapter::file_name_traits(path, is_file, &mut out);
         }
         // A dot-name is hidden, as `ls` has it. The mount root is
         // the tree's own name and never is.
@@ -498,19 +509,86 @@ impl AstAdapter for FsAdapter {
     }
 
     /// The default projection of a file is its content: a text
-    /// where the file is UTF-8, and its bytes where it is not (spec:
-    /// Bytes; until 0.76.0 such a file answered nothing). A
-    /// directory has none.
+    /// where the file is one under the mount's rule, and its bytes
+    /// where it is not (spec: Bytes; until 0.76.0 such a file
+    /// answered nothing). A directory has none.
+    ///
+    /// The rule is the source boundary's, the one that decodes "every
+    /// byte sequence an adapter receives as text, whatever its
+    /// container" (Readings, Source Encoding): the mount's
+    /// `?encoding=`, a byte order mark, the format's own declaration,
+    /// UTF-8. A file that none of them makes a text may be binary as
+    /// well as mis-encoded, and stays its bytes. (A directory asked
+    /// UTF-8 alone: a UTF-16 file with its mark was `[bin 10_B]`
+    /// where the same file in an archive or mounted alone read
+    /// `Sing`, and `?encoding=windows-1252` changed nothing. The
+    /// review of 2026-12-17, adapters B2.)
     fn default_value(&self, node: NodeId) -> Option<Value> {
         let path = &self.paths[node.0 as usize];
         if !path.is_file() {
+            // A symbolic link whose content cannot be read has the
+            // value null, and READING says so, as it does of a file
+            // that is there and cannot be read: a link that leads to
+            // nothing in words of its own, as the composing layer has
+            // them where a path enters it, and a link that the system
+            // refuses another way, a loop, in the system's words
+            // (lang's readings of the ruling of READING, 2026-12-23:
+            // "where a path enters it and where its value is asked";
+            // "whatever the system refuses when a file's content is
+            // read for its value is the reason"). Each read null with
+            // no word, and a walk that read its siblings' texts
+            // passed it over.
+            let said = match dead_link(path) {
+                Some(DeadLink::ToNothing(points_at)) => Some(format!(
+                    "is a symbolic link to nothing (it points at '{points_at}'); its value is \
+                     null"
+                )),
+                Some(DeadLink::Refused(e)) => {
+                    Some(format!("could not be read: {e}; its value is null"))
+                }
+                None => None,
+            };
+            if let Some(said) = said {
+                quarb::warn_once_from_source(
+                    quarb::diagnostic::READING,
+                    &quarb::name_path(self, node),
+                    &format!("'{}' ", self.written_path(node).display()),
+                    &said,
+                );
+            }
             return None;
         }
-        let octets = std::fs::read(path).ok()?;
-        Some(match String::from_utf8(octets) {
-            Ok(text) => Value::Str(text),
-            Err(no_text) => Value::bin(no_text.into_bytes()),
-        })
+        // A file that is there and whose content cannot be read, for
+        // want of a permission, has the value null, and READING, the
+        // warning, names it with the reason (the user's ruling of
+        // 2026-12-21, lang's L28). It answered null with nothing
+        // said. Once a file: the message opens with the file's name
+        // as the composing layer's does of a file it could not open
+        // under its notation, so a run that asks the value and enters
+        // the file is told one of the two. (A symbolic link to nothing
+        // is no file, and is told above.)
+        let octets = match std::fs::read(path) {
+            Ok(octets) => octets,
+            Err(e) => {
+                quarb::warn_once_from_source(
+                    quarb::diagnostic::READING,
+                    &quarb::name_path(self, node),
+                    &format!("'{}' ", self.written_path(node).display()),
+                    &format!("could not be read: {e}; its value is null"),
+                );
+                return None;
+            }
+        };
+        let name = path.file_name().map(|n| n.to_string_lossy());
+        Some(
+            match self
+                .decoding
+                .decode(name.as_deref().unwrap_or_default(), &octets)
+            {
+                Ok(read) => Value::Str(read.text),
+                Err(_) => Value::bin(octets),
+            },
+        )
     }
 
     /// The `:::` keys this adapter answers (`:meta` lists the ones
@@ -525,6 +603,7 @@ impl AstAdapter for FsAdapter {
             "mode",
             "permissions",
             "fspath",
+            "encoding",
         ]
     }
 
@@ -545,6 +624,41 @@ impl AstAdapter for FsAdapter {
         let path = &self.paths[node.0 as usize];
         if key == "fspath" {
             return Some(Value::Str(self.written_path(node).display().to_string()));
+        }
+        // A file that is there and whose content cannot be read, for
+        // want of a permission: the open that its value's read begins
+        // with is refused. Such a node has no digest
+        // ([`quarb::adapter::CONTENT_UNREAD`]). A symbolic link that
+        // leads to nothing, or round to itself, is no file and has no
+        // content to read.
+        if key == quarb::adapter::CONTENT_UNREAD {
+            return (path.is_file() && std::fs::File::open(path).is_err())
+                .then_some(Value::Bool(true));
+        }
+        // The decoding record of a file that is a text under the
+        // mount's rule: the encoding that was decided and the count
+        // of what was replaced, as a member of an archive answers
+        // them (a member reads as a file does, and a file as a
+        // member). The file answered null to both unless it was
+        // grafted, and a malformed sequence in it was replaced and
+        // counted nowhere (lang's finding on the pin dev-45ea5529).
+        // The fact reads the file, as a member's does. A file that is
+        // no text under the rule answers neither, and one that cannot
+        // be read is told of where its value is asked.
+        if matches!(key, "encoding" | "replaced") {
+            if !path.is_file() {
+                return None;
+            }
+            let octets = std::fs::read(path).ok()?;
+            let name = path.file_name().map(|n| n.to_string_lossy());
+            let read = self
+                .decoding
+                .decode(name.as_deref().unwrap_or_default(), &octets)
+                .ok()?;
+            return Some(match key {
+                "encoding" => Value::Str(read.encoding),
+                _ => Value::Int(read.replaced as i64),
+            });
         }
         let md = std::fs::metadata(path).ok()?;
         match key {

@@ -130,7 +130,7 @@ fn a_table_is_strict() {
     );
     assert_eq!(
         refusal(r#"= #(@(a; b); %(1; 2); %(3; 4)) | rename(c = :a; c = :b)"#),
-        r#"error REFUSED (query): refused: rename: 'c' is already a column of the table; a name stands once in a header"#
+        r#"error REFUSED (query): refused: rename: the call gives the name 'c' to two columns; a name stands once in a header"#
     );
 }
 
@@ -283,5 +283,46 @@ fn the_canonical_text_is_the_call_as_written() {
     assert_eq!(
         canonical(r#"= #(@(a; b); %(1; 2); %(3; 4)) | rename("new name" = :a)"#),
         r#"= #(@(a; b); %(1; 2); %(3; 4)) | rename("new name" = :a)"#
+    );
+}
+
+/// Two refusals in the words of their own case (the review of
+/// 2026-12-17, commands-stdlib B10 and B11). A command written with
+/// the part it applies to is refused under its own name over a list,
+/// as it is over a table and a record: it was refused under `map`,
+/// a command nobody wrote. And a header lifted from a table with no
+/// row named its command twice.
+#[test]
+fn a_refusal_names_the_command_written() {
+    for command in [
+        "unit(min; --to=:z)",
+        "convert(min; --to=:z)",
+        "magnitude(--to=:z)",
+    ] {
+        let name = command.split('(').next().unwrap();
+        assert_eq!(
+            refusal(&format!("= @(1; 2) | {command}")),
+            format!(
+                "error REFUSED (query): refused: {name}: --to names columns, and a list has \
+                 items: --to=[rows]"
+            ),
+            "{command}"
+        );
+    }
+    // `map` written keeps its own name
+    assert_eq!(
+        refusal("= @(1; 2) | map(upper; --to=:z)"),
+        "error REFUSED (query): refused: map: --to names columns, and a list has items: \
+         --to=[rows]"
+    );
+    assert_eq!(
+        refusal("= @() | row-to-header"),
+        "error REFUSED (query): refused: row-to-header: the table has no row to lift"
+    );
+    // one new name given to two fields of a record
+    assert_eq!(
+        refusal("= %(a = 1; b = 2) | rename(x = :a; x = :b)"),
+        "error REFUSED (query): refused: rename: the call gives the name 'x' to two fields; a \
+         name stands once in a record"
     );
 }

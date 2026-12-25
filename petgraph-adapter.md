@@ -1,19 +1,19 @@
 This is a **fantastic** and very astute question. The answer is a resounding **yes, but with a very specific and careful architecture.**
 
-Exposing a `petgraph`-native interface isn't just a performance boost; it's a killer feature for Rust users who have already built their ASTs with `petgraph`. However, it must be done in a way that doesn't compromise the core, portable `AstAdapter` trait we discussed.
+Exposing a `petgraph`-native interface isn't just a performance boost; it's a killer feature for Rust users who have already built their ASTs with `petgraph`. However, it must be done in a way that doesn't compromise the core, portable `ArborAdapter` trait we discussed.
 
 Here’s the recommended strategy:
 
-### 1. The Core Portable Interface (`trait AstAdapter`)
+### 1. The Core Portable Interface (`trait ArborAdapter`)
 This remains the foundation. It's a simple, abstract interface that any AST backend must implement. This is what makes Quarb portable across different AST representations (those using `petgraph`, those using `arena-graph`, those using simple `Vec`s, etc.).
 
 ### 2. The `petgraph`-Optimized Implementation
-For users whose AST is already a `petgraph::Graph`, you provide a separate, highly optimized adapter. This wouldn't just be a simple implementation of the `AstAdapter` trait; it would be a deeper integration.
+For users whose AST is already a `petgraph::Graph`, you provide a separate, highly optimized adapter. This wouldn't just be a simple implementation of the `ArborAdapter` trait; it would be a deeper integration.
 
 **How it would work:**
 
 *   You create a special adapter, e.g., `PetgraphAdapter<N, E, Ty, Ix>`, that wraps a `&petgraph::Graph<N, E, Ty, Ix>`.
-*   This adapter implements the core `AstAdapter` trait, so it works with the main engine.
+*   This adapter implements the core `ArborAdapter` trait, so it works with the main engine.
 *   **Critically, you also provide direct helper methods that return `petgraph`'s native types** (`NodeIndex`, `EdgeIndex`). This is the key performance win.
 
 ### 3. Exposing the Power: A Separate Trait or Extension
@@ -22,7 +22,7 @@ The cleanest way is to provide a separate trait, gated by a Cargo feature flag l
 
 ```rust
 // This is enabled with the "petgraph" feature flag
-pub trait PetgraphAstAdapter {
+pub trait PetgraphArborAdapter {
     type NodeIndex;
     type EdgeIndex;
 
@@ -37,7 +37,7 @@ pub trait PetgraphAstAdapter {
 }
 ```
 
-Your `PetgraphAdapter` would then implement *both* the portable `AstAdapter` and the specialized `PetgraphAstAdapter`.
+Your `PetgraphAdapter` would then implement *both* the portable `ArborAdapter` and the specialized `PetgraphArborAdapter`.
 
 ### Benefits of This Approach:
 
@@ -98,7 +98,7 @@ Let's break down why this is such an attractive option and when it might not be.
 
 ### Why This is a Killer Feature
 
-1.  **Dramatically Less Work:** Implementing the `AstAdapter` trait for a complex, custom AST is non-trivial. The user has to correctly implement all navigation logic (`get_children`, `get_parent`, `get_outgoing_edges`). Mapping their node and edge types into a `petgraph::Graph` is often a more straightforward, mechanical process.
+1.  **Dramatically Less Work:** Implementing the `ArborAdapter` trait for a complex, custom AST is non-trivial. The user has to correctly implement all navigation logic (`get_children`, `get_parent`, `get_outgoing_edges`). Mapping their node and edge types into a `petgraph::Graph` is often a more straightforward, mechanical process.
 2.  **Instant High Performance:** They immediately leverage the optimized `petgraph` integration you provide, avoiding any performance penalty from a less-optimal generic adapter implementation.
 3.  **Future-Proofing:** Any performance improvements you make to the `petgraph` integration layer automatically benefit all users who choose this path.
 4.  **Access to a Powerful Ecosystem:** Once their data is in a `petgraph::Graph`, they can not only use Quarb but also all of `petgraph`'s built-in algorithms (e.g., finding connected components, shortest paths, etc.) on their AST.
@@ -115,7 +115,7 @@ For most modern applications, especially those running on servers or developer m
 ### When Would a User *Not* Choose This Path?
 
 1.  **Extreme Memory Constraints:** If the AST is absolutely enormous (e.g., representing an entire codebase) and memory is the primary bottleneck.
-2.  **AST is Already Graph-Based:** If their custom AST is already built on a different graph library (e.g., `arena-graph`, `gyro`). They might prefer to implement the `AstAdapter` directly for it.
+2.  **AST is Already Graph-Based:** If their custom AST is already built on a different graph library (e.g., `arena-graph`, `gyro`). They might prefer to implement the `ArborAdapter` directly for it.
 3.  **The AST is Ephemeral:** If the AST is created, used once, and immediately destroyed, the overhead of building the `petgraph` representation might not be worth it.
 4.  **Need for Absolute Synchronization:** If the underlying AST is being mutated *very frequently* and they need query results to reflect the absolute latest state without a sync step, managing two data structures becomes complex.
 
@@ -123,7 +123,7 @@ For most modern applications, especially those running on servers or developer m
 
 You should actively promote this as a primary use case. Your docs could have a section titled "For Peak Performance: Bridging to Petgraph":
 
-> "While Quarb's generic `AstAdapter` offers maximum flexibility, for Rust users seeking the highest performance with the least implementation effort, we recommend transforming your AST into a `petgraph::Graph`.
+> "While Quarb's generic `ArborAdapter` offers maximum flexibility, for Rust users seeking the highest performance with the least implementation effort, we recommend transforming your AST into a `petgraph::Graph`.
 >
 > This approach allows you to use our ready-made `PetgraphAdapter`, unlocking performance that can be orders of magnitude faster than a generic implementation.
 >

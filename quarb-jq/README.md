@@ -31,7 +31,7 @@ Quarb names them from one, so `.[1:3]` is `[2..3]`.
 `sort_by`, `min_by`, `max_by`, `group_by` and `unique_by` are
 refused, and the refusal gives the query to write by hand.
 `--lenient` takes the nearest form where there is one and warns of
-each place where the answer can differ. Where an exact translation
+each place where the result can differ. Where an exact translation
 is known to part from jq on some documents, a note on standard
 error says where: jq tells the kinds of JSON apart in a
 comparison, and Quarb compares the values.

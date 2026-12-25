@@ -5,7 +5,7 @@
 //! shape Hancom's office writes.
 use std::io::Write;
 
-use quarb::{AstAdapter, QueryResult, Value};
+use quarb::{ArborAdapter, QueryResult, Value};
 
 const NS: &str = r#"xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core""#;
 
@@ -65,7 +65,7 @@ fn package(section: &str) -> Vec<u8> {
     ])
 }
 
-fn values(q: &str, a: &impl AstAdapter) -> Vec<String> {
+fn values(q: &str, a: &impl ArborAdapter) -> Vec<String> {
     match quarb::run(q, a).unwrap() {
         QueryResult::Values(vs) => vs.iter().map(Value::to_string).collect(),
         QueryResult::Nodes(ns) => ns.iter().map(|n| a.name(*n).unwrap_or_default()).collect(),

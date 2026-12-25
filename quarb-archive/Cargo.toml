@@ -11,7 +11,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-quarb = { path = "../quarb", version = "0.79.0" }
+quarb = { path = "../quarb", version = "0.80.0" }
 # Every format a reliable pure-Rust library covers, so the crate
 # builds for wasm32: zip members deflate / deflate64 / bzip2 (the
 # bzip2 crate's default backend is libbz2-rs-sys, pure Rust) /
@@ -32,7 +32,13 @@ unrar = { version = "0.5.8", optional = true }
 libchm = "0.3.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-sevenz-rust = { version = "0.6", default-features = false }
+# A 7z whose members are under zstd is read too (ruled 2026-12-21,
+# lang's L27, "(b)": what a feature of a linked library reads). The
+# feature brings the C library of the packing, on native targets
+# alone. The library's `bzip2` feature is left off: it binds a second
+# bzip2 crate to the system's C library, which does not link in
+# this workspace beside the Rust one that the zip reader uses.
+sevenz-rust = { version = "0.6", default-features = false, features = ["zstd"] }
 
 [dev-dependencies]
 zip.workspace = true

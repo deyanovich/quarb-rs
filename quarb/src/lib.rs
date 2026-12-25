@@ -2,7 +2,7 @@
 //!
 //! Quarb is a query language for *arbors* — tree-spanned graphs. This
 //! crate is the engine: it lexes and parses a query, then evaluates
-//! it against an [`AstAdapter`] that maps some data source onto the
+//! it against an [`ArborAdapter`] that maps some data source onto the
 //! arbor model.
 //!
 //! It currently implements tree navigation in full (child, descendant,
@@ -15,8 +15,8 @@
 //! star over every edge touching a node, path patterns
 //! (`(...)` groups with subpath alternation and `+`/`*`/`{m;n}`
 //! quantifiers — expansion under the adapter's
-//! [quantifier bound](AstAdapter::quantifier_bound) and
-//! [frontier bound](AstAdapter::frontier_bound)), and the register
+//! [quantifier bound](ArborAdapter::quantifier_bound) and
+//! [frontier bound](ArborAdapter::frontier_bound)), and the register
 //! system: per-thread `| f` transforms, `@| f` whole-context
 //! aggregation, `| .` push and `| $.` recall of breadcrumbs, and
 //! `| .(expr)` subcontexts for grouped aggregation. It also does
@@ -29,9 +29,9 @@
 //! `=>`. See `doc/impl.tex`.
 //!
 //! ```
-//! # use quarb::{AstAdapter, NodeId, QueryResult, run};
+//! # use quarb::{ArborAdapter, NodeId, QueryResult, run};
 //! # struct Empty;
-//! # impl AstAdapter for Empty {
+//! # impl ArborAdapter for Empty {
 //! #     fn root(&self) -> NodeId { NodeId(0) }
 //! #     fn children(&self, _: NodeId) -> Vec<NodeId> { vec![] }
 //! #     fn name(&self, _: NodeId) -> Option<String> { None }
@@ -55,13 +55,19 @@ mod thread;
 mod value;
 // The public module paths, as they were before the layering.
 pub use graph::complete;
+pub use graph::digest::file_digest;
 pub use graph::edges::GraphDeclaration;
-pub use graph::host::{QueryResult, Traced, resolved_provenance};
+pub use graph::host::{
+    QueryResult, Traced, origin_provenance, origins_combined, resolved_provenance,
+};
 pub use graph::identity::{
     SiblingOrdinals, canonical_identity, canonical_identity_at_open, common_ancestor, is_url,
     locator_path, locator_path_held, name_path, source_modified,
 };
-pub use graph::layer::{Layer, provenance_layer};
+pub use graph::layer::{
+    Layer, ancestry_digests, digests_written, origins_bound, provenance_layer, provenance_layers,
+    source_subtree_digests,
+};
 pub use graph::mount_string::{
     MountString, format_word, read_mount_string, read_mount_string_with, requoted_target,
     split_mount_strings, target_and_options, target_source, unquoted_target,
@@ -75,7 +81,7 @@ pub use graph::{
 #[cfg(feature = "kaiv")]
 pub use pipeline::kaiv_out;
 pub use pipeline::{
-    HostNames, PrettyMode, SessionMemory, SessionStore, next_arbor, session_memory,
+    EntryDigests, HostNames, PrettyMode, SessionMemory, SessionStore, next_arbor, session_memory,
 };
 pub use pipeline::{env, library};
 pub use quarb_time::{calendar, calnames, datenames, durnames, regional};
@@ -83,30 +89,40 @@ pub use quarb_time::{calendar, calnames, datenames, durnames, regional};
 pub use quarb_time::{period, temporal, timex};
 pub use stdlib::pretty_value;
 pub use stdlib::{
-    pretty_precision, table_keys, tabulate, tabulate_in, tabulate_pretty, tabulate_with,
+    pretty_precision, table_keys, tabulate, tabulate_in, tabulate_pretty, tabulate_pretty_in,
+    tabulate_pretty_under, tabulate_with,
 };
 use syntax::{ast, lexer, parser, unparse};
 pub use syntax::{highlight, man, registry};
 pub use thread::prov::{Field, ORIGIN_CAP, Origin, Origins, Parts, Prov, Span, origin_bound};
 pub use value::encoding::{base64, base64_decode, sha256, sha256_hex};
 pub use value::pretty_float;
-// a text as a Quarb string literal that reads back as the text: what
-// a translator writes a literal with
 pub use value::split_seconds_pub;
-pub use value::table::{TABLE_CSS, table_cells, table_columns, table_html, table_html_plain};
+pub use value::table::{
+    TABLE_CSS, table_cells, table_columns, table_html, table_html_plain, table_html_under,
+};
 #[cfg(feature = "decode-formats")]
 pub use value::yaml;
 pub use value::{bibref, encoding, locale, number, quantity, table, translit};
+// (`quarb_string`: a text as a Quarb string literal that reads back
+// as the text, what a translator writes a literal with)
 pub use value::{quarb_string, quote_name, quote_text};
 
 pub use diagnostic::{Diagnostic, Severity};
 pub use error::{Kind as ErrorKind, QuarbError, Result};
 pub use graph::adapter::{
-    Ask, AstAdapter, Cap, Catalog, CatalogLookup, Cmp, Confidence, Conjunct, Estimate, ExternalRef,
-    GraftRefusal, InstantFrom, Latency, LinkBy, LinkDir, NodeId, PlanAxis, Provenance,
-    ProvenanceList, Selection, StepPlan, Surface, Unopened, derivation_source, item_index,
-    item_name,
+    ArborAdapter, Ask, Cap, Catalog, CatalogLookup, Cmp, Confidence, Conjunct, Estimate,
+    ExternalRef, GraftRefusal, InstantFrom, Latency, LinkBy, LinkDir, NodeId, PlanAxis, Provenance,
+    ProvenanceList, Selection, StepPlan, Surface, Unopened, item_index, item_name,
 };
+
+/// [`ArborAdapter`] under the name it had until 0.80, kept for one
+/// release: an adapter written against the old name compiles as it
+/// is. (The compiler tells nothing of a re-export that is marked
+/// deprecated; the macro's old name, `forward_ast_adapter!`, is told
+/// where it is used.)
+#[deprecated(since = "0.80.0", note = "renamed `ArborAdapter`")]
+pub use graph::adapter::ArborAdapter as AstAdapter;
 
 pub use pipeline::env::{EnvKind, Environment};
 pub use pipeline::library::CommandLibrary;
@@ -117,7 +133,7 @@ pub use pipeline::library::CommandLibrary;
 /// calculator's run has no adapter, knows the built-in units, and is
 /// given a model's by this. Nothing else of the adapter reaches it:
 /// the run and its refusals stay the calculator's own.
-pub fn with_units_of<R>(units: &impl AstAdapter, f: impl FnOnce() -> R) -> R {
+pub fn with_units_of<R>(units: &impl ArborAdapter, f: impl FnOnce() -> R) -> R {
     value::ambient::with_unit_scale(&|e| units.unit_scale(e), f)
 }
 
@@ -233,7 +249,7 @@ pub fn validate_step_body(body: &str) -> Result<()> {
 
 /// Whether `node` would match the step body as a step of a path:
 /// decided at the node, the predicates evaluated there, nothing walked.
-pub fn node_matches_step_body(adapter: &impl AstAdapter, node: NodeId, body: &StepBody) -> bool {
+pub fn node_matches_step_body(adapter: &impl ArborAdapter, node: NodeId, body: &StepBody) -> bool {
     graph::steps::node_matches_elem(adapter, node, &body.0)
 }
 
@@ -255,7 +271,7 @@ impl ValueExpr {
 /// property statement; the sibling of [`node_matches_step_body`]).
 /// Several values for an operand that yields several; none for a
 /// null one.
-pub fn node_value(adapter: &impl AstAdapter, node: NodeId, expr: &ValueExpr) -> Vec<Value> {
+pub fn node_value(adapter: &impl ArborAdapter, node: NodeId, expr: &ValueExpr) -> Vec<Value> {
     let ext = graph::navigate::GraphExt::continuing(node);
     let trace = graph::correlate::Correlation::default();
     let scope = pipeline::Scope::at(&ext);
@@ -319,7 +335,7 @@ impl ScopeSteps {
 
 /// Whether `node` stands in the scope: its ancestors from the root
 /// down match the scope's steps one for one, the node the last.
-pub fn node_in_scope(adapter: &impl AstAdapter, node: NodeId, scope: &ScopeSteps) -> bool {
+pub fn node_in_scope(adapter: &impl ArborAdapter, node: NodeId, scope: &ScopeSteps) -> bool {
     let root = adapter.root();
     let mut chain = Vec::with_capacity(scope.0.len() + 1);
     let mut cur = Some(node);
@@ -377,6 +393,85 @@ pub struct ClosingTable {
     /// (spec: Output Commands, draft 166), `-p=n`; `None` under
     /// `table` and `csv`, which keep every digit.
     pub pretty: Option<usize>,
+    /// `@| pretty(--locale=tag)`: the tag of the grid's own locale,
+    /// as the query writes it (the user's ruling of 2026-12-23,
+    /// L117); `None` where the command names none. The grid's
+    /// numbers are then written under the run's locale, if it has
+    /// one, and no text of it is taken for a number.
+    pub locale: Option<String>,
+    /// `@| pretty(--locale=tag --grouping)`: the digits grouped
+    /// under the grid's own locale.
+    pub grouping: bool,
+}
+
+impl ClosingTable {
+    /// The grid's own locale, the one the command names
+    /// (`--locale=tag`, its digits grouped where `--grouping`
+    /// stands beside it): under it, and under it alone, a text
+    /// that writes a number in the locale's form stands as a
+    /// number does ([`tabulate_pretty_under`],
+    /// [`table_html_under`]). `None` where the command names no
+    /// locale, and where it names the canonical form
+    /// (`--locale=C`), which is none. (A tag no table covers is
+    /// refused where the command runs, and at the run's door where
+    /// a host took the command off before it.)
+    pub fn own_locale(&self) -> Option<locale::OutputLocale> {
+        self.locale.as_deref().and_then(|tag| {
+            locale::for_tag(tag).map(|mut l| {
+                l.grouping = self.grouping;
+                l
+            })
+        })
+    }
+
+    /// The locale the closing grid's numbers are written under:
+    /// its own where the command names one ([`Self::own_locale`]),
+    /// else `run`, the locale the host prints under; `None` is no
+    /// locale. The canonical form named (`--locale=C`) is no
+    /// locale, whatever the host prints under.
+    pub fn locale_under(&self, run: Option<locale::OutputLocale>) -> Option<locale::OutputLocale> {
+        match &self.locale {
+            None => run,
+            Some(_) => self.own_locale(),
+        }
+    }
+
+    /// The two drawings of a closing `@| pretty` whose host draws
+    /// the table itself, of `rows` as [`table_rows_of`] reads them:
+    /// the text grid and the HTML grid, under the command's options
+    /// as the reference tool reads them (the backlog's WI139: the
+    /// session's host, the Python host and the playground drew the
+    /// plain grid and read none of them). A float is drawn with the
+    /// command's digits ([`Self::pretty`]: `-p=n`, else the
+    /// session's, else six); a number is written under the grid's
+    /// own locale, else under `host`, the locale the host prints
+    /// under where it has one ([`Self::locale_under`]); under the
+    /// grid's own locale alone a text that writes a number in its
+    /// form stands as a number does ([`Self::own_locale`]). In the
+    /// text grid a numeric column is right-aligned on its mark, as
+    /// `pretty` draws it everywhere; the HTML grid marks one
+    /// `class="num"`.
+    pub fn drawn(&self, rows: &[Value], host: Option<locale::OutputLocale>) -> (String, String) {
+        let columns = (!self.columns.is_empty()).then_some(self.columns.as_slice());
+        let precision = self.pretty.unwrap_or(6);
+        let own = self.own_locale();
+        let locale = self.locale_under(host);
+        let text = match (&own, &locale) {
+            (Some(l), _) => stdlib::tabulate_pretty_under(rows, columns, l, precision),
+            (None, Some(l)) => stdlib::tabulate_pretty_in(rows, columns, l, precision),
+            (None, None) => {
+                stdlib::tabulate_pretty(rows, columns, b',', &stdlib::plain_cell, precision)
+            }
+        };
+        let html = value::table::table_html_drawn(
+            rows,
+            columns,
+            precision,
+            locale.as_ref(),
+            own.is_some(),
+        );
+        (text, html)
+    }
 }
 
 /// What a run leaves for its caller.
@@ -415,6 +510,11 @@ pub struct Outcome {
 pub struct Query {
     ast: ast::Query,
     closing: Option<ClosingTable>,
+    /// The closing `@| pretty` a host took off before the run
+    /// ([`Query::without_closing`]): the command never runs, so what
+    /// it refuses and what it reads where it runs are answered for
+    /// it at the run's door.
+    taken: Option<ast::FnCall>,
     /// What the parse has to tell beside the answer: a macro's
     /// expansion runs there, and a deprecated spelling in its
     /// template is told by every run of the query.
@@ -454,6 +554,44 @@ fn heading_layer(query: &ast::Query) -> Option<bool> {
         } if name == "--prov" && word == "off" => Some(false),
         _ => None,
     })
+}
+
+/// What the session statement that heads a query says of the digests
+/// of an entry: `session(--node-digest) | …` asks for that digest
+/// and `--node-digest=off` stops asking, over `standing`, what the
+/// session asks as the run starts.
+fn heading_digests(query: &ast::Query, standing: EntryDigests) -> EntryDigests {
+    let mut asked = standing;
+    let Some(ast::Command::Func(call)) = query.pipeline.first() else {
+        return asked;
+    };
+    if call.name != "session" {
+        return asked;
+    }
+    for a in &call.args {
+        let ast::Arg::Opt { name, value } = a else {
+            continue;
+        };
+        let on = match value {
+            None => true,
+            Some(ast::Operand::Lit(Value::Str(word))) if word == "off" => false,
+            _ => continue,
+        };
+        if let Some(setting) = asked.named(name) {
+            *setting = on;
+        }
+    }
+    asked
+}
+
+/// The digests a run of `text` is asked for with its layer
+/// ([`Query::asks_digests`]), for a host that holds the text alone. A
+/// query that does not parse asks what stands.
+pub fn digests_asked(text: &str, standing: EntryDigests) -> EntryDigests {
+    lexer::lex(text)
+        .and_then(|tokens| parser::parse(&tokens))
+        .ok()
+        .map_or(standing, |q| heading_digests(&q, standing))
 }
 
 /// Whether a run of `text` is asked for the provenance layer (spec:
@@ -722,7 +860,7 @@ pub fn previous_line_in_a_file(line: &str) -> Option<String> {
 impl Query {
     /// Lex and parse `text` with the dataset at hand (data-aware
     /// macros read it at expansion time), under the ambient options.
-    pub fn parse(text: &str, adapter: &impl AstAdapter) -> Result<Query> {
+    pub fn parse(text: &str, adapter: &impl ArborAdapter) -> Result<Query> {
         Query::parse_with(text, &Defs::default(), adapter, &inherited())
     }
 
@@ -732,7 +870,7 @@ impl Query {
     pub fn parse_with(
         text: &str,
         defs: &Defs,
-        adapter: &impl AstAdapter,
+        adapter: &impl ArborAdapter,
         run: &Run,
     ) -> Result<Query> {
         let _scope = graph::run::enter(Some(run.clone()));
@@ -744,6 +882,7 @@ impl Query {
         Ok(Query {
             ast,
             closing: None,
+            taken: None,
             told: expander.take_told(),
         })
     }
@@ -772,6 +911,8 @@ impl Query {
                     .collect(),
                 delimiter,
                 pretty: (call.name == "pretty").then(|| stdlib::pretty_precision(call)),
+                locale: stdlib::closing_locale(call),
+                grouping: stdlib::closing_grouping(call),
             });
             // The command stays the command it is, marked: it reads
             // its rows and its options as ever (a node as the record
@@ -815,8 +956,16 @@ impl Query {
                     .collect(),
                 delimiter,
                 pretty: (call.name == "pretty").then(|| stdlib::pretty_precision(call)),
+                locale: stdlib::closing_locale(call),
+                grouping: stdlib::closing_grouping(call),
             });
-            self.ast.pipeline.pop();
+            // (the command never runs: what it refuses where it
+            // runs, a tag no table covers and a `--grouping` with no
+            // locale beside it, is refused at the run's door, and
+            // its digits are read there)
+            if let Some(ast::Command::Agg(call)) = self.ast.pipeline.pop() {
+                self.taken = Some(call);
+            }
         }
         self
     }
@@ -826,11 +975,41 @@ impl Query {
     /// Errors: a refusal (a feature the engine does not implement, a
     /// shell command with the gate closed, an argument of the wrong
     /// kind); a malformed query is refused at [`Query::parse`].
-    pub fn run(&self, adapter: &impl AstAdapter, run: &Run) -> Result<Outcome> {
+    pub fn run(&self, adapter: &impl ArborAdapter, run: &Run) -> Result<Outcome> {
         let (result, plan) = self.over(adapter, run, || {
             graph::host::eval_with(&self.ast, adapter, Some(run.clone()))
         })?;
-        Ok(self.outcome(result, plan))
+        let mut outcome = self.outcome(result, plan);
+        // A closing `@| pretty` taken off before the run: its digits
+        // as the command reads them where it runs, what it writes,
+        // else the session's, else six. (They were read where the
+        // command was taken off, outside the run, where no session
+        // is: `session(--precision=2)` drew a host's grid with six.)
+        if let (Some(call), Some(closing)) = (&self.taken, outcome.closing.as_mut()) {
+            closing.pretty = Some(
+                stdlib::written_precision(call)
+                    .or_else(|| run.session.as_ref().map(|s| s.borrow().precision))
+                    .unwrap_or(6),
+            );
+        }
+        Ok(outcome)
+    }
+
+    /// What a closing `@| pretty` taken off before the run
+    /// ([`Query::without_closing`]) refuses where it runs: a locale
+    /// no table covers, a tag that is not written in the query, a
+    /// `--grouping` with no locale beside it. The command never
+    /// runs under a host that draws the table itself, and such a
+    /// host drew the grid with no word (the backlog's WI139); the
+    /// refusal is the command's own, code and site and sentence, as
+    /// the tool tells it.
+    fn taken_refusal(&self) -> Result<()> {
+        match self.taken.as_ref().map(stdlib::pretty_locale) {
+            Some(Err(why)) => Err(QuarbError::refused(why)
+                .with_code(diagnostic::REFUSED)
+                .with_site("query")),
+            _ => Ok(()),
+        }
     }
 
     /// What every door onto an arbor does around its evaluation: the
@@ -842,11 +1021,12 @@ impl Query {
     /// for provenance.
     fn over<T>(
         &self,
-        adapter: &impl AstAdapter,
+        adapter: &impl ArborAdapter,
         run: &Run,
         evaluate: impl FnOnce() -> T,
     ) -> Result<(T, Option<plan::Plan>)> {
         pipeline::gate(&self.ast, &run.options())?;
+        self.taken_refusal()?;
         let plan = self.planned(adapter, run)?;
         let result = checked(evaluate())?;
         if adapter.nodes_withheld() {
@@ -901,7 +1081,7 @@ impl Query {
     /// The static plan when the run asks for it, held to the run's
     /// budget: a query the estimate puts beyond the budget is
     /// refused here, before anything runs.
-    fn planned(&self, adapter: &impl AstAdapter, run: &Run) -> Result<Option<plan::Plan>> {
+    fn planned(&self, adapter: &impl ArborAdapter, run: &Run) -> Result<Option<plan::Plan>> {
         if !run.plan && run.budget.is_none() {
             return Ok(None);
         }
@@ -923,7 +1103,7 @@ impl Query {
     /// emission (`qua --daiv`). A `None` topic is a node result.
     pub fn run_traced(
         &self,
-        adapter: &impl AstAdapter,
+        adapter: &impl ArborAdapter,
         run: &Run,
     ) -> Result<Vec<(NodeId, Option<Value>)>> {
         Ok(self
@@ -940,7 +1120,7 @@ impl Query {
     /// Held to the run's budget before anything runs, as
     /// [`Query::run`] is: this door skipped the plan, so a budget
     /// did not guard a run that asked for provenance.
-    pub fn run_traced_prov(&self, adapter: &impl AstAdapter, run: &Run) -> Result<Vec<Traced>> {
+    pub fn run_traced_prov(&self, adapter: &impl ArborAdapter, run: &Run) -> Result<Vec<Traced>> {
         let (rows, _) = self.over(adapter, run, || {
             graph::host::eval_traced_prov_with(&self.ast, adapter, Some(run.clone()))
         })?;
@@ -953,7 +1133,7 @@ impl Query {
     /// (they were left behind, and `qua --kaiv` lost every warning).
     pub fn run_traced_told(
         &self,
-        adapter: &impl AstAdapter,
+        adapter: &impl ArborAdapter,
         run: &Run,
     ) -> Result<(Vec<Traced>, Vec<String>, Vec<Diagnostic>)> {
         let rows = self.run_traced_prov(adapter, run)?;
@@ -1008,10 +1188,22 @@ impl Query {
         heading_layer(&self.ast).unwrap_or(standing)
     }
 
+    /// The digests a run of this query is asked for, each entry of
+    /// its layer bearing them (spec: The Provenance Layer, "it is
+    /// one layer whatever was asked"): `standing`, what the session
+    /// asks as the run starts, with what the session statement that
+    /// heads the query says of each. A host hands them to the run
+    /// ([`Run::entry_digests`]), and a run that asks for a digest
+    /// and for no provenance has a layer of digests
+    /// ([`Layer::digests_alone`]).
+    pub fn asks_digests(&self, standing: EntryDigests) -> EntryDigests {
+        heading_digests(&self.ast, standing)
+    }
+
     /// The static plan: what the query will touch, step by step,
     /// with what `adapter` says it would apply from its catalog —
     /// no node is read ([`plan::of`]).
-    pub fn plan(&self, adapter: &dyn AstAdapter) -> plan::Plan {
+    pub fn plan(&self, adapter: &dyn ArborAdapter) -> plan::Plan {
         plan::of(&self.ast, adapter)
     }
 
@@ -1019,7 +1211,7 @@ impl Query {
     /// stop at the first entry past it ([`Cap`]), so a listing of
     /// a hundred thousand files costs a thousand reads under
     /// `rows=1000`.
-    pub fn plan_within(&self, adapter: &dyn AstAdapter, budget: &plan::Budget) -> plan::Plan {
+    pub fn plan_within(&self, adapter: &dyn ArborAdapter, budget: &plan::Budget) -> plan::Plan {
         plan::of_within(&self.ast, adapter, budget.cap())
     }
 
@@ -1041,7 +1233,7 @@ impl Query {
 /// query ends in a projection — or an error if the query is malformed
 /// or uses a feature the engine does not implement yet. A tool
 /// choosing its options runs a [`Query`] under a [`Run`].
-pub fn run(query: &str, adapter: &impl AstAdapter) -> Result<QueryResult> {
+pub fn run(query: &str, adapter: &impl ArborAdapter) -> Result<QueryResult> {
     run_with_defs(query, &Defs::default(), adapter)
 }
 
@@ -1049,7 +1241,7 @@ pub fn run(query: &str, adapter: &impl AstAdapter) -> Result<QueryResult> {
 /// ([`Query::for_rendering`]).
 pub fn run_for_rendering(
     query: &str,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
 ) -> Result<(QueryResult, Option<ClosingTable>)> {
     let r = inherited();
     let out = Query::parse_with(query, &Defs::default(), adapter, &r)?
@@ -1060,13 +1252,19 @@ pub fn run_for_rendering(
 
 /// Like [`run`], returning `(node, topic)` pairs
 /// ([`Query::run_traced`]).
-pub fn run_traced(query: &str, adapter: &impl AstAdapter) -> Result<Vec<(NodeId, Option<Value>)>> {
+pub fn run_traced(
+    query: &str,
+    adapter: &impl ArborAdapter,
+) -> Result<Vec<(NodeId, Option<Value>)>> {
     run_traced_with_defs(query, &Defs::default(), adapter)
 }
 
 /// Like [`run_traced`], with each value's provenance
 /// ([`Query::run_traced_prov`]).
-pub fn run_traced_prov(query: &str, adapter: &impl AstAdapter) -> Result<Vec<graph::host::Traced>> {
+pub fn run_traced_prov(
+    query: &str,
+    adapter: &impl ArborAdapter,
+) -> Result<Vec<graph::host::Traced>> {
     run_traced_prov_with_defs(query, &Defs::default(), adapter)
 }
 
@@ -1078,7 +1276,7 @@ pub fn run_traced_prov(query: &str, adapter: &impl AstAdapter) -> Result<Vec<gra
 /// 2026-11-06); the lexer reads it as whitespace.
 pub fn parse_defs(text: &str) -> Result<Defs> {
     let tokens = lexer::lex(&strip_defs_comments(text))?;
-    parser::parse_defs(&tokens)
+    parser::parse_defs(&tokens).map_err(|e| sigil_advised(e, text))
 }
 
 /// Whether `text` is definitions and nothing else (`#` comments
@@ -1086,17 +1284,65 @@ pub fn parse_defs(text: &str) -> Result<Defs> {
 /// error when a definition itself is malformed.
 pub fn defs_only(text: &str) -> Result<bool> {
     let tokens = lexer::lex(&strip_defs_comments(text))?;
-    parser::defs_only(&tokens)
+    parser::defs_only(&tokens).map_err(|e| sigil_advised(e, text))
+}
+
+/// The number of the first comment line of a definitions text that
+/// follows a line ending in a pipe, where there is one. Such a line
+/// is a comment, and a legitimate one between a pipe and its
+/// command; it is also what the table's `#` written alone on the
+/// next line becomes, and the definition is then refused in the
+/// parser's words for a pipe with no command.
+pub fn hash_line_after_a_pipe(text: &str) -> Option<usize> {
+    let mut after_a_pipe = false;
+    for (n, line) in text.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('#') && !t.starts_with("#(") && !t.starts_with("#_") {
+            if after_a_pipe {
+                return Some(n + 1);
+            }
+            continue;
+        }
+        after_a_pipe = t.ends_with('|');
+    }
+    None
+}
+
+/// The refusal of a definitions text with the advice for a `#` that
+/// opens a line after a pipe ([`hash_line_after_a_pipe`]), where
+/// `text`, the definitions as their author wrote them, holds one and
+/// the refusal names no way out of its own. A text that parses is
+/// told nothing: the line is a comment.
+pub fn sigil_advised(e: QuarbError, text: &str) -> QuarbError {
+    match hash_line_after_a_pipe(text) {
+        Some(line) if e.hint().is_none() => e.with_hint(format!(
+            "; line {line} opens with '#', which starts a comment there: the '#' that makes \
+             a table of a stream is written on its pipe's line ('… @| #')"
+        )),
+        _ => e,
+    }
 }
 
 /// Blank out the `#` comment lines of a defs file, preserving line
 /// structure. Session layers that *prepend defs text to query text*
 /// (quai, the notebook kernels) must store the stripped form — the
 /// query lexer itself has no comment syntax.
+///
+/// A line that opens with `#(` or `#_` is no comment: the table
+/// constructor and the context's table open a continuation line
+/// (spec: Fragments, "`#(` on a continuation line opens a table
+/// constructor"). Every line that began with `#` was blanked, so
+/// `def &u: /people/* @|` with `#(--locale="hr") | :::nrows;` on the
+/// next line lost that line, and the statement after it was read
+/// into the body (lang's use case of 2026-12-22).
 pub fn strip_defs_comments(text: &str) -> String {
     text.lines()
         .map(|l| {
-            if l.trim_start().starts_with('#') {
+            let t = l.trim_start();
+            if t.starts_with('#') && !t.starts_with("#(") && !t.starts_with("#_") {
                 ""
             } else {
                 l
@@ -1108,7 +1354,7 @@ pub fn strip_defs_comments(text: &str) -> String {
 
 /// Like [`run`], with a pre-seeded fragment table (a `--defs` file);
 /// inline `def` statements extend it.
-pub fn run_with_defs(query: &str, defs: &Defs, adapter: &impl AstAdapter) -> Result<QueryResult> {
+pub fn run_with_defs(query: &str, defs: &Defs, adapter: &impl ArborAdapter) -> Result<QueryResult> {
     let r = inherited();
     Ok(Query::parse_with(query, defs, adapter, &r)?
         .run(adapter, &r)?
@@ -1123,7 +1369,7 @@ pub fn run_with_defs(query: &str, defs: &Defs, adapter: &impl AstAdapter) -> Res
 pub fn run_told_with_defs(
     query: &str,
     defs: &Defs,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
 ) -> Result<(QueryResult, Vec<Diagnostic>)> {
     let r = inherited();
     let outcome = Query::parse_with(query, defs, adapter, &r)?.run(adapter, &r)?;
@@ -1134,7 +1380,7 @@ pub fn run_told_with_defs(
 pub fn run_traced_with_defs(
     query: &str,
     defs: &Defs,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
 ) -> Result<Vec<(NodeId, Option<Value>)>> {
     let r = inherited();
     Query::parse_with(query, defs, adapter, &r)?.run_traced(adapter, &r)
@@ -1144,10 +1390,33 @@ pub fn run_traced_with_defs(
 pub fn run_traced_prov_with_defs(
     query: &str,
     defs: &Defs,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
 ) -> Result<Vec<graph::host::Traced>> {
     let r = inherited();
     Query::parse_with(query, defs, adapter, &r)?.run_traced_prov(adapter, &r)
+}
+
+/// [`run_traced_prov_with_defs`] for an adapter that answers through
+/// the engine where a provenance is read: a model runs a
+/// constructor's query again for the origins of the values it
+/// elevated, when the provenance of one of its nodes is first asked
+/// (the owner's rule: provenance is on demand, and a run that asks
+/// for none pays nothing).
+///
+/// The query runs under the options of the run in progress, or
+/// between two runs under those of the run that ended last, whose
+/// results a host is then reading, and that run's record is left as
+/// it was: its options, by which the rest of its provenance is
+/// resolved, and its lines. What this run tells is dropped: the
+/// model told it when it made the nodes.
+pub fn run_traced_prov_beside(
+    query: &str,
+    defs: &Defs,
+    adapter: &impl ArborAdapter,
+) -> Result<Vec<graph::host::Traced>> {
+    graph::run::beside(|run| {
+        Query::parse_with(query, defs, adapter, run)?.run_traced_prov(adapter, run)
+    })
 }
 
 /// The first operand of a calculator query that reads a document —
@@ -1175,13 +1444,28 @@ pub fn calculator_reads(query: &str) -> Option<String> {
     v.0
 }
 
+/// Whether `query` (inline defs allowed) opens with an expression
+/// head, written with its sign, `= expr`, or with a value that can
+/// only open one (spec: Expression Head). Such a query reads no
+/// source and navigates nowhere (the user's ruling of 2026-12-22),
+/// so a tool that was handed a source beside it tells that the
+/// source is not read (SOURCE_UNREAD). A text that does not parse
+/// answers `false`: the run owns its error.
+pub fn opens_with_head(query: &str) -> bool {
+    let Ok(tokens) = lexer::lex(query) else {
+        return false;
+    };
+    parser::parse_with_defs(&tokens, Defs::default()).is_ok_and(|ast| ast.head)
+}
+
 /// True if `query` (inline defs allowed) opens with an expression
 /// head or a lone root anchor and never navigates a document: every
-/// branch is a step-less, projection-less root anchor and there are
-/// no correlations. Such a query can run against a bare root with
-/// no mounted target — the calculator invocation (spec: The
-/// Expression Head). Unparseable text answers `false`; the caller's
-/// normal run path owns the error message.
+/// branch is a step-less, projection-less root anchor, there are
+/// no correlations, and a query that opens at the root named, `^ |
+/// ...`, reads nothing of it ([`reads_the_root`]). Such a query can
+/// run against a bare root with no mounted target — the calculator
+/// invocation (spec: The Expression Head). Unparseable text answers
+/// `false`; the caller's normal run path owns the error message.
 pub fn is_calculator(query: &str) -> bool {
     let Ok(tokens) = lexer::lex(query) else {
         return false;
@@ -1194,6 +1478,73 @@ pub fn is_calculator(query: &str) -> bool {
         && ast.branches.iter().all(|b| {
             matches!(b.anchor, ast::Anchor::Root) && b.steps.is_empty() && b.projection.is_none()
         })
+        && (ast.head || !reads_the_root(&ast))
+}
+
+/// Whether a query that opens at the root named, with no step and no
+/// projection after it, reads the root or steps from it: the root
+/// alone with no command, which prints it; a path in command
+/// position; and a read of the thread's node or a path from the
+/// root anywhere in a command, `^ | ::title`, `^ | %(t = ::title)`,
+/// `^ | [::x = 1]`, `^ | (/a @| count)`. Such a query needs a source
+/// as `/a` does, and a tool that was handed none refuses it in the
+/// same words. It ran on an empty root: `^ | /a` printed nothing and
+/// `^ | ::title` a null under a warning that named "the one node
+/// read". The test of a source read the query's first path alone.
+///
+/// Read up to the command that grafts: what follows walks the
+/// document that the query itself grafted, `^ | "..." | graft(json)
+/// | /a/*::`, and reads nothing of the root. A value computed at
+/// the root, `^ | 1 + 1`, and a count of its one thread, `^ |
+/// count`, read nothing of it either.
+fn reads_the_root(query: &ast::Query) -> bool {
+    use ast::visit::Visitor;
+    struct Reads(bool);
+    impl Visitor for Reads {
+        fn command(&mut self, c: &ast::Command) {
+            if matches!(c, ast::Command::Nav(_)) {
+                self.0 = true;
+            } else {
+                ast::visit::walk_command(self, c);
+            }
+        }
+        // (a path of a body's own, `(/a @| count)`: the placeholder
+        // a body opens with has no step and no projection)
+        fn branch(&mut self, b: &ast::Branch) {
+            if !b.steps.is_empty() || b.projection.is_some() {
+                self.0 = true;
+            } else {
+                ast::visit::walk_branch(self, b);
+            }
+        }
+        fn operand(&mut self, o: &ast::Operand) {
+            if matches!(
+                o,
+                ast::Operand::Rel {
+                    anchor: ast::Anchor::Current | ast::Anchor::Root,
+                    ..
+                }
+            ) {
+                self.0 = true;
+            } else {
+                ast::visit::walk_operand(self, o);
+            }
+        }
+    }
+    if query.pipeline.is_empty() {
+        return true;
+    }
+    let mut reads = Reads(false);
+    for command in &query.pipeline {
+        if matches!(command, ast::Command::Func(call) if call.name == "graft") {
+            break;
+        }
+        reads.command(command);
+        if reads.0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// The number of nodes a query keeps right after its one branch's
@@ -1360,7 +1711,7 @@ pub fn expand_first(query: &str, defs: &Defs) -> Result<Vec<String>> {
 pub fn expand_first_with(
     query: &str,
     defs: &Defs,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     run: &Run,
 ) -> Result<Vec<String>> {
     let _scope = graph::run::enter(Some(run.clone()));
@@ -1377,7 +1728,7 @@ pub fn expand_first_with(
 pub fn expand_with(
     query: &str,
     defs: &Defs,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     run: &Run,
 ) -> Result<String> {
     Ok(Query::parse_with(query, defs, adapter, run)?.canonical())
@@ -1413,8 +1764,6 @@ pub fn take_copy(query: &str) -> Option<(String, &'static str)> {
     let rendering = match name.as_str() {
         "json" => "JSON",
         "jsonl" => "JSON Lines",
-        "yaml" => "YAML",
-        "toml" => "TOML",
         "xml" => "XML",
         "csv" => "CSV",
         "pretty" => "a table",

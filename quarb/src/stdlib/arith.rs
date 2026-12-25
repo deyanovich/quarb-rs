@@ -12,8 +12,9 @@ use crate::value::Value;
 /// reading, exactly as comparisons do: "2024-02-15" + (30 | days)
 /// is an instant. Instant − Instant = Duration; Instant ± Duration
 /// = Instant; Duration ± Duration = Duration; Duration × n and
-/// Duration ÷ n scale. Anything else involving a temporal value is
-/// null (propagating).
+/// Duration ÷ n scale. A calendar offset moves an instant, and a
+/// period, which keeps its grain. Anything else involving a temporal
+/// value is null (propagating).
 pub(crate) fn temporal_arith(
     op: ArithOp,
     left: &Value,
@@ -146,6 +147,44 @@ pub(crate) fn temporal_arith(
         }
     };
     match (left, right, op) {
+        // A period is moved by a calendar offset and keeps its grain
+        // (spec: The calendar coercion; the user's ruling of
+        // 2026-12-22, L96: "(a) is clearly what the design intent was
+        // - if the result is null, then 1_y is useless"). `2025-10 +
+        // 1y` answered null, in either spelling of the offset.
+        (
+            Value::Period {
+                start,
+                grain,
+                calendar,
+            },
+            c,
+            ArithOp::Add,
+        )
+        | (
+            c,
+            Value::Period {
+                start,
+                grain,
+                calendar,
+            },
+            ArithOp::Add,
+        ) if calendar_offset(c) => Some(period_moved(*start, *grain, *calendar, c, 1)),
+        // An offset subtracted from a period moves it back, as it
+        // moves an instant back: `2025-10 - 1y` is `2024-10`. It
+        // answered null. The ruling's item said "plus"; this is the
+        // documents' reading beyond its words, recorded as the
+        // user's to strike, and the arm stands alone so that it
+        // comes out alone.
+        (
+            Value::Period {
+                start,
+                grain,
+                calendar,
+            },
+            c,
+            ArithOp::Sub,
+        ) if calendar_offset(c) => Some(period_moved(*start, *grain, *calendar, c, -1)),
         (
             Instant {
                 secs,
@@ -334,7 +373,7 @@ pub(crate) fn quantital_arith(
     // (`10_km div 2_h` is `5_km/h`, `2_m * 3_m` is `6_m^2`), and a
     // quotient of one dimension is a bare number (`10_km div 2_km`
     // is 5).
-    let compound = |mul: bool| -> Option<Value> {
+    let compound = |left: &Value, right: &Value, mul: bool| -> Option<Value> {
         let (
             Quantity {
                 value: a,
@@ -352,9 +391,8 @@ pub(crate) fn quantital_arith(
         else {
             return None;
         };
-        if !mul && *b == 0.0 {
-            return Some(Value::Null);
-        }
+        // (a zero divisor as the numbers divide: `10_km / 0_h` is
+        // `inf_km/h`)
         let value = if mul { a * b } else { a / b };
         let base = crate::value::quantity::compose_base(ba, bb, mul)?;
         if base == "1" || base.is_empty() {
@@ -403,11 +441,17 @@ pub(crate) fn quantital_arith(
             ArithOp::Add => Value::Float(a + b),
             ArithOp::Sub | ArithOp::Monus => Value::Float(a - b),
             ArithOp::Mul => Value::Float(a * b),
-            ArithOp::Div if b == 0.0 => Value::Null,
+            // A zero divisor as the numbers' own division answers it
+            // (spec: Operators, "A zero divisor follows IEEE 754:
+            // `div` gives `inf`, `-inf` or `nan` by the dividend"),
+            // since the quantity computes "as the number it is".
+            // (It was null with no word: `12_% / 0` and `6 / 0_%`
+            // beside `0.12 / 0`, which is `inf`. The review of
+            // 2026-12-17, commands-stdlib W7.)
             ArithOp::Div => Value::Float(a / b),
             // the whole quotient and the remainder of the numbers
-            // they are (`12_% mod 5` is 0.12; it was a silent null)
-            ArithOp::IDiv | ArithOp::Mod if b == 0.0 => Value::Null,
+            // they are (`12_% mod 5` is 0.12; it was a silent null),
+            // a zero divisor theirs too
             ArithOp::IDiv | ArithOp::Mod => arith(op, &Value::Float(a), &Value::Float(b), scale),
             ArithOp::MatMul => Value::Null,
         }
@@ -432,14 +476,9 @@ pub(crate) fn quantital_arith(
             },
             (false, true) => match op {
                 ArithOp::Mul => Some(rescale(left, magnitude(right)?)),
-                ArithOp::Div => {
-                    let b = magnitude(right)?;
-                    Some(if b == 0.0 {
-                        Value::Null
-                    } else {
-                        rescale(left, 1.0 / b)
-                    })
-                }
+                // (by a ratio that is zero as by the number zero:
+                // below)
+                ArithOp::Div => Some(rescale(left, 1.0 / magnitude(right)?)),
                 _ => None,
             },
             _ => None,
@@ -459,17 +498,50 @@ pub(crate) fn quantital_arith(
                     .numeric()
                     .map(|k| rescale(right, k))
                     .or(Some(Value::Null)),
-                _ => compound(true).or(Some(Value::Null)),
+                _ => compound(left, right, true).or(Some(Value::Null)),
             };
         }
+        // A quantity by a number scales it, and by zero as IEEE 754
+        // divides (spec: Operators, "A zero divisor follows IEEE
+        // 754"): `10_km / 0` is `inf_km`, what `10_km * (1 / 0)`
+        // answers, and `0_km / 0` is `nan_km`. (It was null with no
+        // word, as two quantities by a zero one and the whole
+        // quotient and the remainder by zero were, below. The review
+        // of 2026-12-17, commands-stdlib W7, read by lang on
+        // 2026-12-18.)
         ArithOp::Div if typed(left) && !typed(right) => {
             return match right.numeric() {
-                Some(k) if k != 0.0 => Some(rescale(left, 1.0 / k)),
-                _ => Some(Value::Null),
+                Some(k) => Some(rescale(left, 1.0 / k)),
+                None => Some(Value::Null),
             };
         }
         ArithOp::Div if typed(left) && typed(right) => {
-            return compound(false).or(Some(Value::Null));
+            return compound(left, right, false).or(Some(Value::Null));
+        }
+        // A number by a quantity is a quantity of the inverse
+        // dimension (the user's ruling of 2026-12-21, L17: "Any
+        // physicist would disagree with your recommendation; (b),
+        // definitely."): `6 / 2_h` is `3_1/h`, three per hour. The
+        // number is the quantity of dimension one it is, written in
+        // the unit `1`, so the quotient is the one two quantities
+        // give, `1` standing above the line where the unit only
+        // divides (spec: Arithmetic), and by a zero quantity as the
+        // numbers divide. A side with no reading keeps the null that
+        // propagates. (It was null with no word, and
+        // `10_km / 2_km / 5_h` with it, whose first division answers
+        // a bare number. A quantity of dimension one took the rule
+        // above: `6 / 2_%` is the number 300.)
+        ArithOp::Div if !typed(left) && typed(right) => {
+            let Some(k) = left.numeric() else {
+                return Some(Value::Null);
+            };
+            let one = Quantity {
+                value: k,
+                base: "1".into(),
+                written: Some((k, "1".into())),
+                glued: false,
+            };
+            return compound(&one, right, false).or(Some(Value::Null));
         }
         _ => {}
     }
@@ -579,9 +651,8 @@ pub(crate) fn quantital_arith(
                 && !typed(right)
                 && let Some(k) = right.numeric_reading()
             {
-                if k.numeric() == Some(0.0) {
-                    return Some(Value::Null);
-                }
+                // (by zero as the numbers' own `idiv` and `mod`
+                // answer, nan: `10_km mod 0` is `nan_km`)
                 let m = written.as_ref().map_or(*value, |(m, _)| *m);
                 let Some(r) = arith(op, &Value::Float(m), &k, scale).numeric() else {
                     return Some(Value::Null);
@@ -638,9 +709,6 @@ pub(crate) fn quantital_arith(
                         "'{word}' of quantities of unlike dimensions ({ba} and {bb}): \
                          arithmetic is not defined for them; convert first"
                     ));
-                    return Some(Value::Null);
-                }
-                if b == 0.0 {
                     return Some(Value::Null);
                 }
                 // the whole quotient and the remainder of the base
@@ -702,9 +770,26 @@ pub(crate) fn unknown_unit_of<'a>(text: &'a str, scale: UnitScale) -> Option<&'a
     let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
     let end = unsigned.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
     let (number, letters) = unsigned.split_at(end);
+    // (the underscore of a quantity literal stands between the two:
+    // `1_m2`, a number and a word that holds a digit, is a text as
+    // `12ab` is, and was told nothing, `= 1_m2 * 2` null with no
+    // word. Lang's finding of 2026-12-18, fix F51.)
+    let letters = letters.strip_prefix('_').unwrap_or(letters);
     let lettered = letters.chars().next().is_some_and(char::is_alphabetic)
         && !letters.contains(char::is_whitespace);
     (number.contains(|c: char| c.is_ascii_digit()) && lettered).then_some(letters)
+}
+
+/// The literal with a caret before its last digits, `5_km^2` of
+/// `5_km2`, where that is a quantity the run reads: a power written
+/// without its caret, which [`unknown_unit_of`]'s warning names.
+pub(crate) fn power_meant(text: &str, scale: UnitScale) -> Option<String> {
+    let stem = text.trim_end_matches(|c: char| c.is_ascii_digit());
+    if stem.len() == text.len() || !stem.ends_with(char::is_alphabetic) {
+        return None;
+    }
+    let written = format!("{stem}^{}", &text[stem.len()..]);
+    reads_as_an_operand(&Value::Str(written.clone()), scale).then_some(written)
 }
 
 /// What a text writes beside an arithmetic operator, where it is no
@@ -735,6 +820,8 @@ fn shaped_text(v: &Value, scale: UnitScale) -> Option<Value> {
             glued: false,
         });
     }
+    // (a unit's name alone writes no span: `span_from_units` asks
+    // the magnitude, the review of 2026-12-17, commands-stdlib B4)
     crate::temporal::parse_span(s)
         .or_else(|| crate::temporal::span_from_units(s, scale))
         .map(|(secs, nanos)| Value::seconds(secs, nanos))
@@ -916,6 +1003,52 @@ fn calendar_offset(v: &Value) -> bool {
     matches!(v, Value::Quantity { base, .. } if base == crate::value::quantity::CALENDAR_BASE)
 }
 
+/// A period moved by a calendar offset, `sign` saying which way: the
+/// period of the same grain so many months on (spec: The calendar
+/// coercion, "answers the period of the same grain so far on").
+/// `2025-10` a year on is `2026-10`, and `2025-` is `2026-`.
+///
+/// The months are counted as an instant's are ([`shift_months`]), so
+/// a period of the day or finer keeps its day and its time, and a day
+/// the target month lacks is that month's last: the day `2024-02-29`
+/// a year on is the day `2025-02-28`.
+///
+/// Null, with no word, where there is no period of that grain to
+/// answer: an offset that is no whole number of the grain, a month
+/// added to a year or half a month to any period (beside an instant
+/// the half is refused; the ruling's item keeps the two apart), and a
+/// year past the ones a period names. Null too for a period of
+/// another calendar than the Gregorian, whose months and years are
+/// not the ones an offset counts: no ruling is of it, and it answers
+/// what it answered.
+///
+/// [`shift_months`]: crate::temporal::shift_months
+fn period_moved(
+    start: i64,
+    grain: crate::period::Grain,
+    calendar: crate::calendar::Calendar,
+    c: &Value,
+    sign: i64,
+) -> Value {
+    let Value::Quantity { value: months, .. } = c else {
+        return Value::Null;
+    };
+    if calendar != Default::default() || !months.is_finite() || months.fract() != 0.0 {
+        return Value::Null;
+    }
+    let months = *months as i64;
+    if grain == crate::period::Grain::Year && months % 12 != 0 {
+        return Value::Null;
+    }
+    sign.checked_mul(months)
+        .and_then(|by| crate::temporal::shift_months(start, None, by))
+        .map_or(Value::Null, |start| Value::Period {
+            start,
+            grain,
+            calendar,
+        })
+}
+
 /// The unit of a span written in years, `yr`, `a` and their
 /// thousands: the year of 365.25 days.
 fn span_year(v: &Value) -> Option<String> {
@@ -929,6 +1062,12 @@ fn span_year(v: &Value) -> Option<String> {
     }
 }
 
+/// Whether a value is a list: a list column's cell, which a scalar
+/// over the table meets item by item.
+fn is_list(v: &Value) -> bool {
+    matches!(v, Value::List(_))
+}
+
 /// Whether a value is one of the three structures an operator
 /// broadcasts over.
 fn is_structure(v: &Value) -> bool {
@@ -937,9 +1076,9 @@ fn is_structure(v: &Value) -> bool {
 
 /// Whether a cell's type admits an arithmetic operation under the
 /// scalar it meets: a number, a quantity (a duration among them), and
-/// an instant where the operation is one an instant has. Text,
-/// booleans, periods and null do not; such a cell stays as it is when
-/// a scalar broadcasts over its structure.
+/// an instant where the operation is one an instant has, a period
+/// under a calendar offset. Text, booleans and null do not; such a
+/// cell stays as it is when a scalar broadcasts over its structure.
 ///
 /// An instant takes a span by `+` and `-` and gives a span by `-`
 /// from an instant; that is all its arithmetic. Under any other
@@ -954,14 +1093,32 @@ fn admits(op: ArithOp, cell: &Value, scalar: &Value, scalar_left: bool) -> bool 
         Value::Instant { .. } => {
             let span = matches!(scalar, Value::Quantity { base, .. } if base == "s");
             let instant = matches!(scalar, Value::Instant { .. });
+            // A calendar offset moves an instant, forward and back
+            // (`cell + 1y`, `1y + cell`, `cell - 1y`), as between two
+            // lone values. A span alone was counted, so a list of
+            // instants under `+ 1y` was left as it was, with no word,
+            // where `+ 1d` moved every one (found with L96,
+            // 2026-12-22).
+            let offset = calendar_offset(scalar);
             match op {
                 // `cell + span`, `span + cell`
-                ArithOp::Add => span,
+                ArithOp::Add => span || offset,
+                ArithOp::Sub if offset => !scalar_left,
                 // `cell - span`, and the span between two instants
                 // either way; `span - cell` is not defined
                 ArithOp::Sub | ArithOp::Monus => instant || (span && !scalar_left),
                 _ => false,
             }
+        }
+        // A period is moved by a calendar offset and keeps its grain,
+        // and takes nothing else.
+        Value::Period { .. } => {
+            calendar_offset(scalar)
+                && match op {
+                    ArithOp::Add => true,
+                    ArithOp::Sub => !scalar_left,
+                    _ => false,
+                }
         }
         _ => false,
     }
@@ -1067,12 +1224,8 @@ fn labeled_broadcast(
     if t.index != u.index || tn[t.index..] != un[u.index..] {
         return Err(format!(
             "{sym}: the tables differ in shape, {} and {} (and in their headers: {} against {})",
-            t.kind()
-                .trim_start_matches("a frame ")
-                .trim_start_matches("an array "),
-            u.kind()
-                .trim_start_matches("a frame ")
-                .trim_start_matches("an array "),
+            t.dims(),
+            u.dims(),
             tn.join(", "),
             un.join(", ")
         ));
@@ -1161,12 +1314,8 @@ pub(crate) fn broadcast(
             if t.header != u.header || t.n_rows() != u.n_rows() || t.width() != u.width() {
                 return Err(format!(
                     "{sym}: the tables differ in shape, {} and {}{}",
-                    t.kind()
-                        .trim_start_matches("a frame ")
-                        .trim_start_matches("an array "),
-                    u.kind()
-                        .trim_start_matches("a frame ")
-                        .trim_start_matches("an array "),
+                    t.dims(),
+                    u.dims(),
                     if t.header != u.header {
                         " (and in their headers)"
                     } else {
@@ -1241,7 +1390,12 @@ pub(crate) fn broadcast(
             "{sym}: a record against a table has no rule; a list goes coordinate by column, a record of one shape against a record"
         )),
         // A scalar over a table: every admitting cell, the others as
-        // they are.
+        // they are, and a list column's cell item by item (spec: The
+        // Table, List columns, "Arithmetic over the column is item by
+        // item"). (A list cell was left as it was: `#(@(n; @m); %(5;
+        // @(1; 2))) | $_ * 2` answered `%(10; @(1; 2))`, where the
+        // column alone, `$_:@m * 2`, answers `@(@(2; 4))`. Lang's
+        // finding of 2026-12-18.)
         (Value::Table(t), s) | (s, Value::Table(t)) => {
             let scalar_left = !matches!(left, Value::Table(_));
             let rows = t
@@ -1249,7 +1403,13 @@ pub(crate) fn broadcast(
                 .map(|r| {
                     r.iter()
                         .map(|cell| {
-                            if !admits(op, &cell, s, scalar_left) {
+                            Ok(if is_list(&cell) {
+                                if scalar_left {
+                                    broadcast(op, s, &cell, scale)?
+                                } else {
+                                    broadcast(op, &cell, s, scale)?
+                                }
+                            } else if !admits(op, &cell, s, scalar_left) {
                                 cell.clone()
                             } else if let Some((of_cell, of_scalar)) = unlike_under(op, &cell, s) {
                                 carried(&cell, s, of_cell, of_scalar);
@@ -1258,11 +1418,11 @@ pub(crate) fn broadcast(
                                 arith(op, s, &cell, scale)
                             } else {
                                 arith(op, &cell, s, scale)
-                            }
+                            })
                         })
-                        .collect()
+                        .collect::<Result<Vec<Value>, String>>()
                 })
-                .collect();
+                .collect::<Result<Vec<_>, String>>()?;
             Ok(Value::table(t.rebuild(rows)?))
         }
         // Two lists: of one length, item by item; a list of lists
@@ -1333,9 +1493,11 @@ pub(crate) fn broadcast(
                     Ok((k.clone(), v))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            // the keys as the values they are, and the declarations
+            // the keys as the values they are, and the declarations,
+            // each casting what was computed for its field (values W2)
             Ok(Value::Record(
-                f.with_values(fields.into_iter().map(|(_, v)| v).collect()),
+                f.with_values_cast(fields.into_iter().map(|(_, v)| v).collect())
+                    .map_err(|e| format!("{sym}: {e}"))?,
             ))
         }
         // Two records: the same field names, field by field.
@@ -1391,9 +1553,15 @@ pub(crate) fn broadcast(
         }
         (Value::Record(f), s) | (s, Value::Record(f)) => {
             let scalar_left = !matches!(left, Value::Record(_));
-            // the keys as the values they are, and the declarations
+            // the keys as the values they are, and the declarations,
+            // each casting what was computed for its field: a
+            // declared field "casts its value on build and keeps the
+            // type" (spec: Record). (`%(a<int> = 2) | $_ * 1.5`
+            // answered `%(a = 3.0)` under a header that still said
+            // `:a<int>`, where the declared column casts. The review
+            // of 2026-12-17, values W2.)
             Ok(Value::Record(
-                f.with_values(
+                f.with_values_cast(
                     f.iter()
                         .map(|(_, cell)| {
                             let v = if is_structure(cell) {
@@ -1415,7 +1583,8 @@ pub(crate) fn broadcast(
                             Ok::<_, String>(v)
                         })
                         .collect::<Result<Vec<_>, _>>()?,
-                ),
+                )
+                .map_err(|e| format!("{sym}: {e}"))?,
             ))
         }
         (l, r) => Ok(arith(op, l, r, scale)),
@@ -1545,7 +1714,7 @@ fn matmul(left: &Value, right: &Value, scale: UnitScale) -> Result<Value, String
             Ok(dot(v.iter().cloned(), w.iter().cloned(), scale))
         }
         _ => Err(format!(
-            "x is the matrix product: it takes a matrix (an array of one numeric type) or a vector (a list of numbers) on each side, not {} and {}",
+            "x is the matrix product: it takes a numeric matrix (a headerless table whose columns are all numbers) or a vector (a list of numbers) on each side, and these are {} and {}",
             kind(left),
             kind(right)
         )),
@@ -1553,6 +1722,6 @@ fn matmul(left: &Value, right: &Value, scale: UnitScale) -> Result<Value, String
 }
 
 /// A unit-expression resolver for the unital reading's criterion
-/// text — the adapter's [`crate::graph::adapter::AstAdapter::unit_scale`],
+/// text — the adapter's [`crate::graph::adapter::ArborAdapter::unit_scale`],
 /// threaded so custom units resolve where comparisons happen.
 pub(crate) type UnitScale<'a> = &'a dyn Fn(&str) -> Option<(f64, String)>;

@@ -110,7 +110,8 @@ fn no_standard_is_guessed() {
     assert!(!ok_);
     assert_eq!(
         err,
-        "Error: references=apa — references= takes gost, gb7714, din1505, iso690, cmos, ams"
+        "error SYNTAX (mount): parse error: references=apa — references= takes gost, gb7714, \
+         din1505, iso690, cmos, ams"
     );
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -231,5 +232,122 @@ fn a_serial_its_pages_and_a_volume_are_read_whole() {
         ),
         r#"%(journal = "Annalen der Physik"; volume = "17"; number = "10"; year = "1905"; pages = "891–921"; genus = "article")"#
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A place that opens with `St.` is whole under both standards
+/// (Readings: "A field is filled only where the grammar places it
+/// without doubt"). Until 0.80 ISO 690 answered the address `Gallen`
+/// (the review of 2026-12-17, values B10). The other abbreviated
+/// places read as they did.
+#[test]
+fn a_place_that_opens_with_an_abbreviation_is_whole() {
+    let d = fixture("place");
+    let mut wrong = Vec::new();
+    const PLAIN: &str = "%(:author; :title; :address; :publisher; :year)";
+    for (tag, text, shape, want) in [
+        (
+            "iso690",
+            "HOMER. Ilias. St. Gallen: Zollikofer, 1902.",
+            PLAIN,
+            "%(author = \"HOMER\"; title = \"Ilias\"; address = \"St. Gallen\"; publisher = \"Zollikofer\"; year = \"1902\")",
+        ),
+        (
+            "iso690",
+            "HOMER. Ilias. St. Gallen : Zollikofer, 1902.",
+            PLAIN,
+            "%(author = \"HOMER\"; title = \"Ilias\"; address = \"St. Gallen\"; publisher = \"Zollikofer\"; year = \"1902\")",
+        ),
+        (
+            "din1505",
+            "Homer: Ilias. St. Gallen : Zollikofer, 1902",
+            PLAIN,
+            "%(author = \"Homer\"; title = \"Ilias\"; address = \"St. Gallen\"; publisher = \"Zollikofer\"; year = \"1902\")",
+        ),
+        (
+            "iso690",
+            "GOETHE, Johann Wolfgang von. Faust. Frankfurt a. M.: S. Fischer, 1909.",
+            PLAIN,
+            "%(author = \"GOETHE, Johann Wolfgang von\"; title = \"Faust\"; address = \"Frankfurt a. M.\"; publisher = \"S. Fischer\"; year = \"1909\")",
+        ),
+        (
+            "iso690",
+            "VIRGIL. Aeneis. Freiburg i. Br.: Herder, 1893.",
+            PLAIN,
+            "%(author = \"VIRGIL\"; title = \"Aeneis\"; address = \"Freiburg i. Br.\"; publisher = \"Herder\"; year = \"1893\")",
+        ),
+        (
+            "iso690",
+            "HOMER. Ilias. Vol. 1. St. Gallen: Zollikofer, 1902.",
+            "%(:title; :volume; :address; :publisher; :year)",
+            "%(title = \"Ilias\"; volume = \"1\"; address = \"St. Gallen\"; publisher = \"Zollikofer\"; year = \"1902\")",
+        ),
+    ] {
+        let got = ok(&d, &[&format!("= {text:?} | bibref({tag}) | {shape}")]);
+        if got != want {
+            wrong.push(format!("{tag}  {text}\n    got:  {got}\n    want: {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A book printed before 1500 is an entry as any other: the year's
+/// place, after the publisher's comma, is not in doubt, and the
+/// Readings ask for "a year" with no bound. The readers took 1500 to
+/// 2099 alone, their guard against a number that is no year, so the
+/// first printed Commedia and the first printed Homer were null with
+/// no word of why (the review of 2026-12-17, values B9).
+#[test]
+fn a_year_before_1500_in_the_imprint_is_a_year() {
+    let d = fixture("incunable");
+    let mut wrong = Vec::new();
+    const PLAIN: &str = "%(:author; :title; :address; :publisher; :year)";
+    for (tag, text, want) in [
+        (
+            "din1505",
+            "Alighieri, Dante: La Commedia. Foligno : Numeister, 1472",
+            "%(author = \"Alighieri, Dante\"; title = \"La Commedia\"; address = \"Foligno\"; publisher = \"Numeister\"; year = \"1472\")",
+        ),
+        (
+            "din1505",
+            "Alighieri, Dante: La Commedia. Foligno : Numeister, 1499",
+            "%(author = \"Alighieri, Dante\"; title = \"La Commedia\"; address = \"Foligno\"; publisher = \"Numeister\"; year = \"1499\")",
+        ),
+        (
+            "iso690",
+            "HOMER. Ilias. Florenz: Nerli, 1488.",
+            "%(author = \"HOMER\"; title = \"Ilias\"; address = \"Florenz\"; publisher = \"Nerli\"; year = \"1488\")",
+        ),
+        // as before: from 1500 on
+        (
+            "din1505",
+            "Alighieri, Dante: La Commedia. Foligno : Numeister, 1500",
+            "%(author = \"Alighieri, Dante\"; title = \"La Commedia\"; address = \"Foligno\"; publisher = \"Numeister\"; year = \"1500\")",
+        ),
+        (
+            "iso690",
+            "HOMER. Ilias. Florenz: Nerli, 1588.",
+            "%(author = \"HOMER\"; title = \"Ilias\"; address = \"Florenz\"; publisher = \"Nerli\"; year = \"1588\")",
+        ),
+    ] {
+        let got = ok(&d, &[&format!("= {text:?} | bibref({tag}) | {PLAIN}")]);
+        if got != want {
+            wrong.push(format!("{tag}  {text}\n    got:  {got}\n    want: {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    // Four digits that close no element, or stand after no colon and
+    // no comma, are no year still: the text meets no standard.
+    for (tag, text) in [
+        ("din1505", "Alighieri, Dante: La Commedia, 1472 Blatt"),
+        ("iso690", "HOMER. Ilias. 1488 lines of the first book."),
+    ] {
+        assert_eq!(
+            ok(&d, &[&format!("= {text:?} | bibref({tag})")]),
+            "null",
+            "{tag}  {text}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

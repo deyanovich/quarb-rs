@@ -2,7 +2,7 @@
 //! matches never collected: every shape agrees with the list the
 //! materializing path produces.
 
-use quarb::{AstAdapter, NodeId, Query, QueryResult, Run, Value};
+use quarb::{ArborAdapter, NodeId, Query, QueryResult, Run, Value};
 use quarb_json::JsonAdapter;
 
 fn doc() -> JsonAdapter {
@@ -20,7 +20,7 @@ fn doc() -> JsonAdapter {
     JsonAdapter::parse(&format!(r#"{{"books": [{books}], "note": {{"p": 5}}}}"#)).unwrap()
 }
 
-fn count(a: &impl AstAdapter, q: &str) -> i64 {
+fn count(a: &impl ArborAdapter, q: &str) -> i64 {
     match Query::parse(q, a)
         .unwrap()
         .run(a, &Run::ambient())
@@ -35,7 +35,7 @@ fn count(a: &impl AstAdapter, q: &str) -> i64 {
     }
 }
 
-fn listed(a: &impl AstAdapter, q: &str) -> i64 {
+fn listed(a: &impl ArborAdapter, q: &str) -> i64 {
     match Query::parse(q, a)
         .unwrap()
         .run(a, &Run::ambient())
@@ -80,7 +80,7 @@ fn every_counting_shape_agrees_with_the_list() {
 #[test]
 fn the_count_walks_through_children_alone() {
     struct Chain(usize);
-    impl AstAdapter for Chain {
+    impl ArborAdapter for Chain {
         fn root(&self) -> NodeId {
             NodeId(0)
         }

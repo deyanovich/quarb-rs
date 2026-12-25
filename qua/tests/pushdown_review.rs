@@ -266,3 +266,197 @@ fn a_command_is_planned_where_the_thread_holds_what_it_takes() {
         assert!(agreed(&d, &q).1, "{q}");
     }
 }
+
+/// A prefilter fetches the rows its conditions keep, and the query
+/// runs over them: it is the scan's only where nothing the query
+/// reads tells of the rows left out (the review of 2026-12-17,
+/// bridges B-P6). Each of these read the filtered table a second
+/// way, and answered among the four rows fetched where the scan
+/// answers among the eight.
+#[test]
+fn a_prefilter_does_not_show_in_what_is_answered() {
+    let d = fixture("prefilter");
+    for q in [
+        "/items/*[::qty > 4] | :index",
+        "/items/*[::qty > 4] | :n-siblings",
+        "/items/*[::qty > 4] | :is-first-child",
+        "/items/*[::qty > 4] | :index-path",
+        "/items/*[::qty > 4][:index = 4]::name",
+        "/items/*[::qty > 4]/name | :parent-index",
+        "/items/*[::qty > 4] | .r | %(::id; i = $.r:index)",
+        "/items/*[::qty > 4] | %(::id; sib = (\\/* @| count))",
+        "/items/*[::qty > 4] | ::id | [(>>* @| count) > 3]",
+        "/items/*[::qty > 4] | %(::id; all = (*//name @| count))",
+        "/items/*[::qty > 4] | %(::id; all = (^/*/* @| count))",
+        "/items/*[::qty > 4] | %(::id; all = (^//name @| count))",
+        "/items/*[::qty > 4] | %(::id; all = (^/(items || loose)/* @| count))",
+        // a thread that stands on no node reads from the root
+        "/items/*[::qty > 4] @| count | %(c = $_; all = (/*/* @| count))",
+    ] {
+        let (answer, _) = agreed(&d, q);
+        assert!(!answer.is_empty(), "{q}");
+        let (_, _, err) = run(&d, &["--diagnostics=info", q, "t.db"]);
+        assert!(!err.contains("info PUSHED (prefilter)"), "{q}\n{err}");
+    }
+    // the rows' own content is fetched ahead as it was
+    for q in [
+        "/items/*[::qty > 4] | :name",
+        "/items/*[::qty > 4] | %(::id; ports = (^/ports/* @| count))",
+        "/items/*[::qty > 4] | %(::id; n = (/name::))",
+    ] {
+        let (answer, _) = agreed(&d, q);
+        assert!(!answer.is_empty(), "{q}");
+        let (_, _, err) = run(&d, &["--diagnostics=info", q, "t.db"]);
+        assert!(err.contains("info PUSHED (prefilter)"), "{q}\n{err}");
+    }
+}
+
+/// A trait is a filter on its step, and a plan has no word for one
+/// (the review of 2026-12-17, bridges B-P5): the count was the
+/// table's, 8, where no row holds the trait.
+#[test]
+fn a_trait_on_a_step_is_not_planned() {
+    let d = fixture("trait");
+    for (q, answer) in [
+        ("/items/*<nosuch> @| count", "0"),
+        ("/items<nosuch>/* @| count", "0"),
+        ("/items<nosuch>/*[::id < 3]::id", ""),
+        ("/items/*<row> @| count", "8"),
+    ] {
+        assert_eq!(agreed(&d, q), (answer.to_string(), false), "{q}");
+    }
+}
+
+/// A name is the scan's exactly (the review of 2026-12-17, bridges
+/// B-P2). SQLite finds a table and a column whatever the case of the
+/// name, `rowid` and `oid` on any table that has a rowid, and its own
+/// catalog by a name the arbor does not list. A plan over such a
+/// name answered the database's reading, where the scan finds no
+/// such table and no such property.
+#[test]
+fn a_plan_meets_a_name_as_the_scan_does() {
+    let d = fixture("names");
+    for q in [
+        "/items/*[::QTY = 10]::id",
+        "/items/* @| [..2] | %(::ID; ::qty)",
+        "/items/* | ::QTY @| max",
+        "/items/* @| sort_by(::QTY) @| [..2] | ::id",
+        "/items/* | ::QTY @| count",
+        "/items/* | ::rowid",
+        "/items/* @| [..2] | ::oid",
+        "/items/* | ::current_timestamp",
+        "/ITEMS/* @| count",
+        "/ITEMS/*[::qty > 4]::id",
+        "/sqlite_master/* | ::name",
+    ] {
+        let (_, pushed) = agreed(&d, q);
+        assert!(!pushed, "{q}");
+        // nor is a prefilter fetched by such a name
+        let (_, _, err) = run(&d, &["--diagnostics=info", q, "t.db"]);
+        assert!(!err.contains("info PUSHED"), "{q}\n{err}");
+    }
+    assert_eq!(agreed(&d, "/ITEMS/* @| count").0, "0");
+    assert_eq!(agreed(&d, "/items/*[::QTY = 10]::id").0, "");
+    // the name the count did not read is told, as the scan tells it
+    let (_, counted, err) = run(&d, &["/items/* | ::QTY @| count", "t.db"]);
+    assert_eq!(counted, "8");
+    assert!(err.contains("UNKNOWN_PROPERTY"), "{err}");
+    // the names as the catalog has them are planned as they were
+    for (q, answer) in [
+        ("/items/*[::qty = 10]::id", "1\n8"),
+        ("/items/* @| count", "8"),
+        ("/items/* | ::qty @| max", "10"),
+    ] {
+        assert_eq!(agreed(&d, q), (answer.to_string(), true), "{q}");
+    }
+}
+
+/// A column under a word the database reads as a value with no
+/// parentheses (the review of 2026-12-17, bridges B-P1). A plan
+/// wrote the column bare, `SELECT current_date FROM log`, and
+/// SQLite answered today's date for every row. Each column of a
+/// plan's one table is written under the table's name now
+/// (`log.current_date`), in a statement and in a prefilter's
+/// condition, and the word is the column.
+#[test]
+fn a_column_named_as_a_value_of_the_database_is_the_column() {
+    let d = fixture("values");
+    rusqlite::Connection::open(d.join("t.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE log (id INTEGER PRIMARY KEY, \"current_date\" TEXT,
+               \"current_time\" TEXT, \"current_timestamp\" TEXT, qty INTEGER);
+             INSERT INTO log VALUES
+               (1, '1321-09-14', 'noon', 'x', 3), (2, '1832-03-22', 'dusk', 'y', 5);",
+        )
+        .unwrap();
+    for (q, answer) in [
+        ("/log/* | ::current_date", "1321-09-14\n1832-03-22"),
+        ("/log/*[::current_date = \"1321-09-14\"]::id", "1"),
+        (
+            "/log/* | %(::id; ::current_time)",
+            "%(id = 1; current_time = \"noon\")\n%(id = 2; current_time = \"dusk\")",
+        ),
+        ("/log/*[::current_timestamp = \"y\"]::qty @| sum", "5"),
+    ] {
+        assert_eq!(agreed(&d, q), (answer.to_string(), true), "{q}");
+    }
+    // the statement, and the prefilter's condition
+    let (_, _, err) = run(
+        &d,
+        &["--diagnostics=info", "/log/* | ::current_date", "t.db"],
+    );
+    assert!(err.contains("SELECT log.current_date FROM log"), "{err}");
+    let q = "/log/*[::current_date = \"1321-09-14\"] | :name";
+    assert_eq!(agreed(&d, q).0, "1");
+    let (_, _, err) = run(&d, &["--diagnostics=info", q, "t.db"]);
+    assert!(
+        err.contains("partial pushdown: WHERE log.current_date = '1321-09-14' on log"),
+        "{err}"
+    );
+}
+
+/// The door is asked whether any row has a JSON key before a
+/// prefilter with a condition on it runs, since a key no row has is
+/// the run's to tell (UNKNOWN_PROPERTY) and a prefilter reads no row
+/// that lacks it. The question wrote its table bare, `SELECT 1 FROM
+/// order WHERE …`, a statement SQLite refuses for a table named by
+/// one of its own words, and the refusal was taken for a yes: the
+/// prefilter ran and the name was told nowhere. The question writes
+/// the table as the fetch does now (the review of 2026-12-17, fix
+/// F18).
+#[test]
+fn a_json_key_is_asked_of_a_table_named_by_a_word_of_the_database() {
+    let d = fixture("keyword-table");
+    rusqlite::Connection::open(d.join("t.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, n INTEGER, payload JSON);
+             INSERT INTO \"order\" VALUES
+               (1, 1, '{\"city\":\"Troy\"}'), (2, 5, '{\"city\":\"Argos\"}'),
+               (3, 9, '{\"city\":\"Troy\"}');",
+        )
+        .unwrap();
+    let nowhere = "warning UNKNOWN_PROPERTY (::town): none of the 3 nodes read has the property \
+                   'town'; their properties: city. Spell it another way: qua man \
+                   UNKNOWN_PROPERTY";
+    let q = "/order/*[/payload::town = \"Troy\"] | :name";
+    let planned = run(&d, &[q, "t.db"]);
+    assert_eq!(planned, (true, String::new(), nowhere.to_string()));
+    assert_eq!(run(&d, &["--no-pushdown", q, "t.db"]), planned);
+    let (_, _, said) = run(&d, &["--diagnostics=info", q, "t.db"]);
+    assert!(
+        said.contains("no row the plan would read has the key 'town' under /payload"),
+        "{said}"
+    );
+    // a key that is there goes ahead of the scan, under the other
+    // condition too
+    let q = "/order/*[::n > 1][/payload::city = \"Troy\"] | :name";
+    assert_eq!(agreed(&d, q).0, "3");
+    let (_, _, said) = run(&d, &["--diagnostics=info", q, "t.db"]);
+    assert!(
+        said.contains("partial pushdown: WHERE \"order\".n > 1 AND")
+            && !said.contains("UNKNOWN_PROPERTY"),
+        "{said}"
+    );
+}

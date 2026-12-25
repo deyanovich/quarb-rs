@@ -27,7 +27,12 @@
 //! parents (merges fan out), and `<-parent` finds the commits
 //! that point *here* (children — served from the enumeration, so
 //! it loads the commit list). Traits name what a node is:
-//! `<commit>`, `<branch>`, `<tag>`, `<tree>`, `<blob>`.
+//! `<commit>`, `<branch>`, `<tag>`, `<tree>`, `<blob>`. A blob
+//! bears after its kind what a file of a directory bears by its
+//! name: the class of its extension, the language and the extension
+//! (`<text>`, `<rust>`, `<json>`), and `<hidden>` on a name that
+//! begins with a dot. `<changed>` is on an entry that its commit's
+//! diff touches.
 //!
 //! Everything is read through git plumbing over subprocess
 //! (`rev-list`, `rev-parse`, `ls-tree`, `cat-file`, ...) — no
@@ -40,7 +45,7 @@
 //! again at each read, through one open `cat-file --batch` pipe, so
 //! a large file is never held. The adapter never writes.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -401,6 +406,44 @@ impl GitAdapter {
                     .ok()
                     .and_then(|s| s.trim().parse().ok())
             }
+        }
+    }
+
+    /// A blob's bytes as the repository stores them, by its node:
+    /// what a layer that opens the blobs under their notations hands
+    /// to a reader that takes bytes (an archive stored in a tree
+    /// opens from them, with its members). `None` for a node that is
+    /// no blob, and for a blob git does not answer.
+    pub fn blob_octets(&self, node: NodeId) -> Option<Vec<u8>> {
+        let oid = match &self.nodes.borrow().get(node.0 as usize)?.kind {
+            Kind::Entry {
+                oid, entry_type, ..
+            } if entry_type == "blob" => oid.clone(),
+            _ => return None,
+        };
+        self.blob_bytes(&oid).ok()
+    }
+
+    /// Why a blob's text cannot be read, where it cannot: git does
+    /// not answer its bytes, or they do not decode under the mount's
+    /// rule. `None` for a node that is no blob and for a blob that
+    /// reads. A layer that opens the blobs under their notations
+    /// tells of such a blob as it tells of a file that could not be
+    /// read (READING), where the blob's value is null with no word.
+    pub fn blob_unread(&self, node: NodeId) -> Option<String> {
+        let oid = match &self.nodes.borrow().get(node.0 as usize)?.kind {
+            Kind::Entry {
+                oid, entry_type, ..
+            } if entry_type == "blob" => oid.clone(),
+            _ => return None,
+        };
+        match self.blob_bytes(&oid) {
+            Ok(bytes) => self
+                .decoding
+                .decode(&oid, &bytes)
+                .err()
+                .map(|e| e.to_string()),
+            Err(e) => Some(e.to_string()),
         }
     }
 
@@ -917,7 +960,7 @@ fn parse_info(body: &str) -> Option<CommitInfo> {
     })
 }
 
-impl AstAdapter for GitAdapter {
+impl ArborAdapter for GitAdapter {
     fn root(&self) -> NodeId {
         ROOT
     }
@@ -1041,6 +1084,21 @@ impl AstAdapter for GitAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The branches and the tags are sets under their names, the
+    /// commits a set under their hashes, and the entries of a commit's
+    /// tree and of a tree in it a set under their names (spec:
+    /// Digests, "The chain and the nesting"). The repository's own
+    /// node holds this reader's three listings and `HEAD`, and says
+    /// nothing.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root => None,
+            Kind::Dir(_) | Kind::Ref { .. } | Kind::Commit(_) | Kind::Entry { .. } => {
+                Some(quarb::adapter::ChildrenStand::Members)
+            }
+        }
+    }
+
     /// The kind first (spec: Traits): `<repository>` at the root,
     /// `<dir>` for a listing, then `<commit>`, `<branch>`, `<tag>`,
     /// `<tree>`, `<blob>`.
@@ -1055,9 +1113,35 @@ impl AstAdapter for GitAdapter {
                 Some(BRANCHES) => "branch",
                 _ => "commit",
             },
-            Kind::Entry { entry_type, .. } => {
+            Kind::Entry {
+                name,
+                entry_type,
+                mode,
+                ..
+            } => {
                 let base = if entry_type == "tree" { "tree" } else { "blob" };
+                // (a file as git stores one: a symbolic link, mode
+                // 120000, is a blob whose content is where it points,
+                // and a submodule's entry is a commit; neither is
+                // named by the ruling, and each bears what it bore)
+                let blob = entry_type == "blob" && mode != "120000";
                 let mut out = vec![base.to_string()];
+                // A blob reads as a file of a directory does (the
+                // user's ruling of 2026-12-22, IM109: "One surface
+                // here too: a blob bears the traits of its name as a
+                // file does"): after its kind, the class of its
+                // extension, the language and the extension, from the
+                // one table a directory's file and an archive's
+                // member are read by, and `hidden` on a name that
+                // begins with a dot. It bore `blob` alone, so
+                // `//*<text>` and `//*<json>` selected nothing in a
+                // repository. A tree takes nothing from its name.
+                if blob {
+                    quarb::adapter::file_name_traits(std::path::Path::new(name), true, &mut out);
+                    if name.starts_with('.') {
+                        out.push("hidden".to_string());
+                    }
+                }
                 drop(nodes);
                 // <changed>: this path is in its commit's diff
                 // (blobs by exact path, trees when any descendant
@@ -1266,7 +1350,7 @@ impl AstAdapter for GitAdapter {
     /// precede it, so a walk over `parent` never returns (spec:
     /// Model Files, Acyclic links — a source that knows this of its
     /// own links carries the promise without a declaration).
-    fn acyclic_link(&self, label: &str) -> Option<String> {
+    fn acyclic_link(&self, _node: NodeId, label: &str) -> Option<String> {
         (label == "parent")
             .then(|| "the commit history (a commit's parents precede it)".to_string())
     }

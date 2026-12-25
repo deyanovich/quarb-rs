@@ -419,3 +419,28 @@ fn grouping_is_asked_for() {
         "1.234.567,5"
     );
 }
+
+/// A thread whose topic is null prints `null` under a locale, as it
+/// does under none (spec: the default print). It printed an empty
+/// line, which is the empty text's, where the same null in a record
+/// printed `null` under either (lang's finding of 2026-12-22; the
+/// backlog's WI63). A cell of a grid that holds a null stays empty.
+#[test]
+fn a_null_result_line_prints_null_under_a_locale() {
+    let dir = fixture("null-line");
+    for locale in ["ru", "de-DE", "hr-HR"] {
+        assert_eq!(ok(&dir, &[], &["--locale", locale, "= null"]), "null");
+        let (out, _, good) = qua(
+            &dir,
+            &[],
+            &["--locale", locale, "/rows/1 | ::nosuch", "sales.json"],
+        );
+        assert_eq!((out.as_str(), good), ("null", true), "{locale}");
+        assert_eq!(
+            ok(&dir, &[], &["--locale", locale, "= %(a = null; n = 1.5)"]),
+            "%(a = null; n = 1,5)"
+        );
+    }
+    assert_eq!(ok(&dir, &[], &["= null"]), "null");
+    assert_eq!(ok(&dir, &[], &["--locale", "ru", "= \"\""]), "");
+}

@@ -31,7 +31,7 @@
 //! [`RelationalModel::build`] remains the fully-eager form (used by
 //! in-memory loads and tests).
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::collections::{HashMap, HashSet};
 
 /// The statement a driver last executed, verbatim — recorded at
@@ -100,6 +100,7 @@ pub fn one_column_keys<K: PartialEq, T>(rows: Vec<(K, T)>) -> Vec<T> {
 }
 
 /// One table's shape, as introspected by an engine adapter.
+#[derive(Clone)]
 pub struct TableSpec {
     pub name: String,
     pub columns: Vec<String>,
@@ -129,9 +130,34 @@ pub struct TableSpec {
     /// per column, empty where the source declares none; the cells
     /// carry it as a trait (spec: adapter traits, [`type_traits`]).
     pub column_types: Vec<String>,
+    /// The names as the database stores them, where the arbor lists
+    /// them otherwise: the table's, and each column's in the columns'
+    /// order. Oracle folds a name written without quotes to capitals,
+    /// and such a name is listed in lower case, "so that one query
+    /// reads a schema on every database" (spec: Names Across Domains;
+    /// the user's ruling of 2026-12-19, L45): a statement names it as
+    /// it is stored ([`TableSpec::sql_name`],
+    /// [`TableSpec::sql_column`]). `None` where the two are one, on
+    /// every other database.
+    pub stored: Option<(String, Vec<String>)>,
 }
 
 impl TableSpec {
+    /// The table's name as a statement writes it: as the database
+    /// stores it ([`TableSpec::stored`]).
+    pub fn sql_name(&self) -> &str {
+        self.stored.as_ref().map_or(&self.name, |(table, _)| table)
+    }
+
+    /// A column's name as a statement writes it.
+    pub fn sql_column(&self, i: usize) -> Option<&str> {
+        match &self.stored {
+            Some((_, columns)) => columns.get(i),
+            None => self.columns.get(i),
+        }
+        .map(String::as_str)
+    }
+
     /// The label of each declared key's crosslink, aligned with
     /// `fks`: the column without its `_id` suffix, the later of two
     /// that would share a name keeping its full column name
@@ -227,6 +253,14 @@ pub struct RowSpec {
 /// stream its rows. Called at most once per table.
 pub type Fetcher = Box<dyn Fn(usize, &TableSpec) -> Result<Vec<RowSpec>, String>>;
 
+/// A driver's source of a whole table that hands its rows over one
+/// at a time. The model takes each into its arena as it comes, so no
+/// vector of the table stands beside the arena while it is read: the
+/// vector was the peak of a whole read, 184 bytes a row of two
+/// integers. A driver that gives one is asked this way for a whole
+/// read; the [`Fetcher`] answers where none is given.
+pub type RowStream = Box<dyn Fn(usize, &TableSpec, &mut dyn FnMut(RowSpec)) -> Result<(), String>>;
+
 /// The driver-supplied keyed row source: the rows of a table whose
 /// column — `Some(index)`, or `None` for the row key (the primary
 /// key, else the driver's row id) — holds one of `values`, in the
@@ -294,7 +328,7 @@ pub fn where_equals(
         .map(|(c, v)| {
             Some(format!(
                 "{} = {}",
-                quote(spec.columns.get(*c)?),
+                quote(spec.sql_column(*c)?),
                 sql_literal(v)?
             ))
         })
@@ -359,11 +393,153 @@ fn sql_literal(v: &Value) -> Option<String> {
     }
 }
 
-struct Row {
-    /// The row's edge name: its primary key (or rowid) as text.
-    key: String,
-    rowid: Option<i64>,
-    values: Vec<Value>,
+/// A cell as the model holds it. The engine's [`Value`] is 64 bytes
+/// whatever it holds; a table's cells are numbers, short texts and
+/// nulls, and a cell here is 24, what is none of them behind a
+/// pointer. The value is made of it where one is read.
+#[derive(Clone)]
+enum Cell {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(Box<str>),
+    Bytes(std::sync::Arc<[u8]>),
+    Other(Box<Value>),
+}
+
+impl Cell {
+    fn of(v: Value) -> Cell {
+        match v {
+            Value::Null => Cell::Null,
+            Value::Bool(b) => Cell::Bool(b),
+            Value::Int(i) => Cell::Int(i),
+            Value::Float(f) => Cell::Float(f),
+            Value::Str(s) => Cell::Str(s.into_boxed_str()),
+            Value::Bytes(b) => Cell::Bytes(b),
+            other => Cell::Other(Box::new(other)),
+        }
+    }
+
+    fn value(&self) -> Value {
+        match self {
+            Cell::Null => Value::Null,
+            Cell::Bool(b) => Value::Bool(*b),
+            Cell::Int(i) => Value::Int(*i),
+            Cell::Float(f) => Value::Float(*f),
+            Cell::Str(s) => Value::Str(s.to_string()),
+            Cell::Bytes(b) => Value::Bytes(b.clone()),
+            Cell::Other(v) => (**v).clone(),
+        }
+    }
+
+    fn is_null(&self) -> bool {
+        matches!(self, Cell::Null)
+    }
+
+    /// Whether the cell holds what `v` would be held as: the same
+    /// kind and the same value, a float by its bits (a nan is itself,
+    /// which no comparison of numbers says).
+    fn holds(&self, v: &Value) -> bool {
+        match (self, v) {
+            (Cell::Null, Value::Null) => true,
+            (Cell::Bool(a), Value::Bool(b)) => a == b,
+            (Cell::Int(a), Value::Int(b)) => a == b,
+            (Cell::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
+            (Cell::Str(a), Value::Str(b)) => **a == **b,
+            (Cell::Bytes(a), Value::Bytes(b)) => a[..] == b[..],
+            (Cell::Other(a), b) => a.to_quarb() == b.to_quarb(),
+            _ => false,
+        }
+    }
+
+    /// The cell's text, as its value prints: a row's name where the
+    /// cell is its key, and what a column's index is keyed by.
+    fn text(&self) -> String {
+        match self {
+            Cell::Null => String::new(),
+            Cell::Int(i) => i.to_string(),
+            Cell::Str(s) => s.to_string(),
+            other => other.value().to_string(),
+        }
+    }
+}
+
+/// The whole number a name writes as that number prints (`7`, `-3`,
+/// `0`): no sign but a minus, no zero before a digit, and within 64
+/// bits. `007`, `+7`, `-0` and `7.0` are texts.
+fn whole_number(name: &str) -> Option<i64> {
+    let digits = name.strip_prefix('-').unwrap_or(name).as_bytes();
+    if digits.is_empty()
+        || digits.len() > 19
+        || !digits.iter().all(u8::is_ascii_digit)
+        || (digits[0] == b'0' && (digits.len() > 1 || name.len() > 1))
+    {
+        return None;
+    }
+    name.parse().ok()
+}
+
+/// A row's name as it is taken in: the whole number it writes, or
+/// its text.
+enum Name {
+    Number(i64),
+    Text(String),
+}
+
+impl Name {
+    fn of(text: String) -> Name {
+        match whole_number(&text) {
+            Some(i) => Name::Number(i),
+            None => Name::Text(text),
+        }
+    }
+
+    /// The name of a row the store handed over: its key's text, or
+    /// its row id's.
+    fn of_row(spec: &TableSpec, r: &RowSpec) -> Name {
+        match spec.pk {
+            Some(i) => match &r.values[i] {
+                Value::Int(i) => Name::Number(*i),
+                other => Name::of(other.to_string()),
+            },
+            None => Name::Number(r.rowid.unwrap_or_default()),
+        }
+    }
+}
+
+/// A table's rows by their names. A name that writes a whole number
+/// is held as the number, twelve bytes an entry; every other name is
+/// held as its text. Most keys are numbers, and each was a text of
+/// its own allocation here beside the same text in its row. A name is
+/// found by its text either way, so a key column that holds the
+/// number 7 and one that holds the text `7` name one row, as they
+/// did.
+#[derive(Default)]
+struct Keys {
+    numbers: HashMap<i64, u32>,
+    texts: HashMap<Box<str>, u32>,
+}
+
+impl Keys {
+    fn find(&self, name: &Name) -> Option<usize> {
+        match name {
+            Name::Number(i) => self.numbers.get(i),
+            Name::Text(text) => self.texts.get(text.as_str()),
+        }
+        .map(|&at| at as usize)
+    }
+
+    fn insert(&mut self, name: Name, at: usize) {
+        match name {
+            Name::Number(i) => self.numbers.insert(i, at as u32),
+            Name::Text(text) => self.texts.insert(text.into_boxed_str(), at as u32),
+        };
+    }
+
+    fn len(&self) -> usize {
+        self.numbers.len() + self.texts.len()
+    }
 }
 
 /// The pseudo-column of the row key in [`TableData::fetched`].
@@ -384,8 +560,30 @@ const KEYED_CHUNK: usize = 400;
 /// order is kept beside it once known.
 #[derive(Default)]
 struct TableData {
-    rows: Vec<std::rc::Rc<Row>>,
-    by_key: HashMap<String, usize>,
+    /// The cells of the rows read, a row after a row: the row at
+    /// arena index `at` holds `width` cells from `at * width`. (A
+    /// row was an allocation of its own that held a vector of the
+    /// engine's values and its name as a text, which the index of
+    /// names held again: 445 bytes for a row of two integers.)
+    cells: Vec<Cell>,
+    /// The cells a row holds: the table's columns.
+    width: usize,
+    /// Each row's identifier, by arena index: its length is the
+    /// number of rows read.
+    rowids: Vec<Option<i64>>,
+    /// The column that names the rows (the table's `pk`), kept with
+    /// the first row taken.
+    pk: Option<usize>,
+    /// The rows by their names, once the names have left their
+    /// rising order ([`TableData::find`]); empty until then.
+    by_key: Keys,
+    /// Whether a name has come that was no whole number above the
+    /// one before it. Until one does, the rows stand in the order of
+    /// their numbers, as a table read whole by its key hands them
+    /// over, and a row is found by a search of the rows themselves:
+    /// no table of names is kept, which was a third of what a row of
+    /// two integers held.
+    scattered: bool,
     /// The table's own order (arena indices), once read whole.
     order: Option<std::rc::Rc<Vec<usize>>>,
     /// Per column: value text -> the arena indices of the rows
@@ -414,6 +612,176 @@ struct TableData {
     /// a listing: a later listing reads the table whole and finds
     /// these rows again by key.
     prefix: bool,
+    /// The model stands for a session ([`RelationalModel::stand`]):
+    /// a row a statement hands over under a name that is here already
+    /// is held against the row that is here.
+    watched: bool,
+    /// Under `watched`: the rows that came again with other cells
+    /// than the ones held, counted, and the first of them, its arena
+    /// index and the first column that differed.
+    differing: usize,
+    differed: Option<(usize, usize)>,
+}
+
+impl TableData {
+    /// A listing of the table has been taken: its order, and whether
+    /// it is the listing under a filter.
+    fn listed(&mut self, order: Vec<usize>, filtered: bool) {
+        self.order = Some(std::rc::Rc::new(order));
+        self.filtered = filtered;
+        self.prefix = false;
+        if !filtered {
+            // The per-column indexes are rebuilt on demand, complete
+            // and in the table's order.
+            self.by_col.clear();
+            self.fetched.clear();
+        }
+    }
+
+    /// The rows read so far.
+    fn len(&self) -> usize {
+        self.rowids.len()
+    }
+
+    /// One cell of the row at `at`.
+    fn cell(&self, at: usize, c: usize) -> Option<&Cell> {
+        if at >= self.rowids.len() || c >= self.width {
+            return None;
+        }
+        self.cells.get(at * self.width + c)
+    }
+
+    /// The name of the row at `at`: its key's text, or its row id's.
+    fn key(&self, spec: &TableSpec, at: usize) -> Option<String> {
+        let rowid = self.rowids.get(at)?;
+        Some(match spec.pk {
+            Some(i) => self.cell(at, i)?.text(),
+            None => rowid.unwrap_or_default().to_string(),
+        })
+    }
+
+    /// The whole number that names the row at `at`, where one does.
+    fn number_at(&self, at: usize) -> Option<i64> {
+        match self.pk {
+            Some(i) => match self.cell(at, i)? {
+                Cell::Int(n) => Some(*n),
+                Cell::Str(s) => whole_number(s),
+                other => whole_number(&other.text()),
+            },
+            None => Some(self.rowids.get(at)?.unwrap_or_default()),
+        }
+    }
+
+    /// The arena index of the row a whole number names.
+    fn at_number(&self, n: i64) -> Option<usize> {
+        if self.scattered {
+            return self.by_key.numbers.get(&n).map(|&at| at as usize);
+        }
+        // the rows in the rising order of their numbers: a search
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.number_at(mid)?.cmp(&n) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
+    }
+
+    /// The arena index of the row named `name`.
+    fn at_name(&self, name: &str) -> Option<usize> {
+        match whole_number(name) {
+            Some(n) => self.at_number(n),
+            None => self.by_key.texts.get(name).map(|&at| at as usize),
+        }
+    }
+
+    fn find(&self, name: &Name) -> Option<usize> {
+        match name {
+            Name::Number(n) => self.at_number(*n),
+            Name::Text(_) => self.by_key.find(name),
+        }
+    }
+
+    /// The names the rows read go by: fewer than the rows where two
+    /// rows share a name.
+    fn names(&self) -> usize {
+        if self.scattered {
+            self.by_key.len()
+        } else {
+            self.len()
+        }
+    }
+
+    /// The names leave their rising order: every row so far goes
+    /// into the table of names, and the rows after it with it.
+    fn scatter(&mut self) {
+        for at in 0..self.len() {
+            if let Some(n) = self.number_at(at) {
+                self.by_key.numbers.insert(n, at as u32);
+            }
+        }
+        self.scattered = true;
+    }
+
+    /// Take a row as the store handed it, and answer its arena
+    /// index. Under `find` a row whose name is here already is that
+    /// row, and nothing is taken.
+    fn take(&mut self, spec: &TableSpec, r: RowSpec, find: bool) -> usize {
+        let name = Name::of_row(spec, &r);
+        if self.rowids.is_empty() {
+            self.width = spec.columns.len();
+            self.pk = spec.pk;
+        }
+        if find && let Some(at) = self.find(&name) {
+            // The row stays as it was first read (the user's ruling
+            // of 2026-12-21 on IM104). Where the model stands for a
+            // session and the statement read other cells than the
+            // ones held, the two have parted: counted, for the run's
+            // warning ([`RelationalModel::take_met`]).
+            // (the empty name names no one row: a declared key that
+            // holds a NULL, which SQLite lets several rows hold, and
+            // the empty text beside it)
+            let named = !matches!(&name, Name::Text(text) if text.is_empty());
+            if self.watched && named {
+                let differs = (0..self.width).find(|&c| {
+                    let read = r.values.get(c).unwrap_or(&Value::Null);
+                    !self.cells[at * self.width + c].holds(read)
+                });
+                if let Some(c) = differs {
+                    self.differing += 1;
+                    self.differed.get_or_insert((at, c));
+                }
+            }
+            return at;
+        }
+        let at = self.rowids.len();
+        if !self.scattered {
+            let rises = match (&name, at.checked_sub(1)) {
+                (Name::Number(_), None) => true,
+                (Name::Number(n), Some(last)) => self.number_at(last).is_some_and(|l| *n > l),
+                (Name::Text(_), _) => false,
+            };
+            if !rises {
+                self.scatter();
+            }
+        }
+        if self.scattered {
+            self.by_key.insert(name, at);
+        }
+        self.rowids.push(r.rowid);
+        let mut taken = 0;
+        for v in r.values.into_iter().take(self.width) {
+            self.cells.push(Cell::of(v));
+            taken += 1;
+        }
+        for _ in taken..self.width {
+            self.cells.push(Cell::Null);
+        }
+        at
+    }
 }
 
 struct LazyTable {
@@ -440,6 +808,8 @@ const ROW_MASK: u64 = (1 << ROW_BITS) - 1;
 pub struct RelationalModel {
     tables: Vec<LazyTable>,
     fetcher: Fetcher,
+    /// The whole read a row at a time, where the driver gives one.
+    row_stream: Option<RowStream>,
     key_fetcher: Option<KeyFetcher>,
     /// What the store's catalog says of a column's index.
     index_probe: Option<IndexProbe>,
@@ -453,10 +823,24 @@ pub struct RelationalModel {
     /// The exact row count of a table not read.
     counter: Option<Counter>,
     /// One table's listing under a pushed-down WHERE: (table index,
-    /// reader).
-    listing: Option<(usize, Fetcher)>,
+    /// reader). Set where the model is made
+    /// ([`with_filtered_listing`](Self::with_filtered_listing)), or
+    /// on a model that stands, for one run
+    /// ([`filter_listing`](Self::filter_listing)).
+    listing: std::cell::RefCell<Option<(usize, Fetcher)>>,
+    /// The driver's row source under a WHERE, kept for a filter set
+    /// on a model that stands.
+    listing_source: Option<WhereFetcher>,
+    /// The model stands for a session ([`stand`](Self::stand)).
+    stands: std::cell::Cell<bool>,
+    /// Under `stands`: the tables a whole read of which the database
+    /// refused since [`take_met`](Self::take_met) last asked.
+    refused: std::cell::RefCell<Vec<usize>>,
+    /// Under `stands`: the tables a statement handed rows of since
+    /// [`take_met`](Self::take_met) last asked.
+    read: std::cell::RefCell<Vec<usize>>,
     /// Set once the engine asked for whole listings
-    /// (`AstAdapter::whole_listings`): the filtered listing is then
+    /// (`ArborAdapter::whole_listings`): the filtered listing is then
     /// bypassed and the table read whole on its next listing.
     listing_off: std::cell::Cell<bool>,
     estimator: Option<Estimator>,
@@ -465,11 +849,41 @@ pub struct RelationalModel {
     estimates: std::cell::RefCell<HashMap<(usize, String), quarb::Estimate>>,
 }
 
+/// What a model that stands for a session met in a run
+/// ([`RelationalModel::take_met`]).
+#[derive(Debug, Default)]
+pub struct Met {
+    /// By table: the rows a statement read with other cells than the
+    /// ones the model holds under their names.
+    pub rows: Vec<RowsMet>,
+    /// The tables a whole read of which the database refused.
+    pub refused: Vec<String>,
+    /// The tables a statement handed rows of: read whole, under a
+    /// condition sent ahead, by a prefix or by keys. Their rows were
+    /// read under the columns the model's catalog lists, so a session
+    /// whose source answers its catalog cheaply holds the two
+    /// against each other for these.
+    pub read: Vec<String>,
+}
+
+/// The rows of one table that a statement read otherwise than the
+/// model holds them.
+#[derive(Debug)]
+pub struct RowsMet {
+    pub table: String,
+    /// The name of the first such row, and the first of its columns
+    /// that differed.
+    pub key: String,
+    pub column: String,
+    /// How many such rows the run met.
+    pub rows: usize,
+}
+
 /// The driver's estimator: what reading the rows of a table whose
 /// columns hold the given values (an empty list: the whole table)
 /// would cost, said before reading — a warehouse's dry run, a
 /// planner's `EXPLAIN`, the catalog's row count. The model asks it
-/// for [`quarb::AstAdapter::estimate`] and remembers the answer for
+/// for [`quarb::ArborAdapter::estimate`] and remembers the answer for
 /// the run. An `Err` leaves the step unknown.
 pub type Estimator =
     std::rc::Rc<dyn Fn(usize, &TableSpec, &[(usize, Value)]) -> Result<quarb::Estimate, String>>;
@@ -544,6 +958,33 @@ impl FloatSum<'_> {
     }
 }
 
+/// The table and the key column a column refers to, for a plan that
+/// follows the reference in its statement (`quarb_sql::RefUse`): the
+/// one foreign key the catalog declares for the column, where its
+/// target is a table the arbor lists and a column of it. A column
+/// with no declared key, or with two, has no one target, and the
+/// reference is the engine's to follow.
+pub fn reference_target(
+    specs: &[TableSpec],
+    table: &str,
+    column: &str,
+) -> Option<(String, String)> {
+    let spec = specs.iter().find(|s| s.name == table)?;
+    let at = spec.columns.iter().position(|c| c == column)?;
+    let mut declared = spec.fks.iter().filter(|(c, _, _)| *c == at);
+    let (_, far, key) = declared.next()?;
+    if declared.next().is_some() {
+        return None;
+    }
+    let far_spec = specs.iter().find(|s| s.name == *far)?;
+    // (an empty target column means the far table's key)
+    let key = match key.as_str() {
+        "" => far_spec.columns.get(far_spec.pk?)?.clone(),
+        key => far_spec.columns.iter().find(|c| *c == key)?.clone(),
+    };
+    Some((far.clone(), key))
+}
+
 /// The order a pushed plan owes, for the driver that runs it. A plan
 /// answers what the scan answers, row for row, so the order of its
 /// rows is part of it, and the keys that decide the order are a
@@ -600,6 +1041,20 @@ pub fn order_clause(
     key_of: &dyn Fn(&str) -> Option<String>,
     column: &dyn Fn(&str, &str) -> String,
 ) -> Result<String, String> {
+    order_clause_by(order, &|t| key_of(t).map(|k| vec![k]), column)
+}
+
+/// [`order_clause`] for a driver whose whole read of a table may be
+/// ordered by several columns: `keys_of` names them in their order
+/// (SQLite reads a table that has no rowid and no key of one column
+/// by every column). The groups of a plan come by their first row,
+/// `MIN` of the key, which several columns have none of: such a plan
+/// is declined, and the caller scans.
+pub fn order_clause_by(
+    order: &PlanOrder<'_>,
+    keys_of: &dyn Fn(&str) -> Option<Vec<String>>,
+    column: &dyn Fn(&str, &str) -> String,
+) -> Result<String, String> {
     let Some(table) = order.table else {
         return Ok(String::new());
     };
@@ -611,24 +1066,37 @@ pub fn order_clause(
     if let Some(first) = order.first {
         terms.push(first.to_string());
     }
-    match key_of(table) {
-        Some(k) => {
-            let k = column(table, &k);
-            terms.push(if order.groups {
-                format!("MIN({k}){dir}")
-            } else {
-                format!("{k}{dir}")
-            });
+    match keys_of(table) {
+        Some(keys) if order.groups && keys.len() != 1 => {
+            return Err(format!(
+                "the plan keeps the scan's order of {table}, by {} columns, and its groups \
+                 come by the first row of each, which one column alone names",
+                keys.len()
+            ));
+        }
+        Some(keys) => {
+            for k in keys {
+                let k = column(table, &k);
+                terms.push(if order.groups {
+                    format!("MIN({k}){dir}")
+                } else {
+                    format!("{k}{dir}")
+                });
+            }
         }
         None if order.is_plain() => {}
         None => return Err(no_key(table)),
     }
     if let Some(then) = order.then {
-        match key_of(then) {
-            Some(k) => terms.push(format!(
-                "{}{dir}",
-                column(order.then_as.unwrap_or(then), &k)
-            )),
+        match keys_of(then) {
+            Some(keys) => {
+                for k in keys {
+                    terms.push(format!(
+                        "{}{dir}",
+                        column(order.then_as.unwrap_or(then), &k)
+                    ));
+                }
+            }
             None => return Err(no_key(then)),
         }
     }
@@ -641,18 +1109,6 @@ pub fn order_clause(
         clause.push_str(&format!(" LIMIT {n}"));
     }
     Ok(clause)
-}
-
-fn row_of(spec: &TableSpec, r: RowSpec) -> Row {
-    let key = match spec.pk {
-        Some(i) => r.values[i].to_string(),
-        None => r.rowid.unwrap_or_default().to_string(),
-    };
-    Row {
-        key,
-        rowid: r.rowid,
-        values: r.values,
-    }
 }
 
 impl RelationalModel {
@@ -675,6 +1131,7 @@ impl RelationalModel {
                         // grafted
                         json_columns: spec.json_columns.clone(),
                         column_types: spec.column_types.clone(),
+                        stored: spec.stored.clone(),
                     },
                     data: Default::default(),
                 })
@@ -682,12 +1139,17 @@ impl RelationalModel {
             fetcher: Box::new(|_, spec| {
                 unreachable!("eager model refetched table '{}'", spec.name)
             }),
+            row_stream: None,
             key_fetcher: None,
             index_probe: None,
             held: std::collections::HashSet::new(),
             prefix_fetcher: None,
             counter: None,
-            listing: None,
+            listing: std::cell::RefCell::new(None),
+            listing_source: None,
+            stands: std::cell::Cell::new(false),
+            refused: Default::default(),
+            read: Default::default(),
             listing_off: std::cell::Cell::new(false),
             estimator: None,
             estimates: Default::default(),
@@ -710,12 +1172,17 @@ impl RelationalModel {
                 })
                 .collect(),
             fetcher,
+            row_stream: None,
             key_fetcher: None,
             index_probe: None,
             held: std::collections::HashSet::new(),
             prefix_fetcher: None,
             counter: None,
-            listing: None,
+            listing: std::cell::RefCell::new(None),
+            listing_source: None,
+            stands: std::cell::Cell::new(false),
+            refused: Default::default(),
+            read: Default::default(),
             listing_off: std::cell::Cell::new(false),
             estimator: None,
             estimates: Default::default(),
@@ -747,6 +1214,7 @@ impl RelationalModel {
         let (whole, keyed, prefix) = (fetch.clone(), fetch.clone(), fetch.clone());
         let mut model =
             RelationalModel::lazy(specs, Box::new(move |t, spec| whole(t, spec, None, None)))
+                .with_listing_source(fetch.clone())
                 .with_prefix_fetcher(Box::new(move |t, spec, k| {
                     // the whole read orders by the primary key alone: without
                     // one the server orders nothing, and a cut of an unordered
@@ -764,7 +1232,10 @@ impl RelationalModel {
                     let Some(pk) = spec.pk else {
                         return Err("rows are named by ordinal".to_string());
                     };
-                    let column = quote(&spec.columns[col.unwrap_or(pk)]);
+                    let column = quote(
+                        spec.sql_column(col.unwrap_or(pk))
+                            .ok_or("the key's column is not among the table's")?,
+                    );
                     let literals: Option<Vec<String>> = values.iter().map(sql_literal).collect();
                     let literals = literals.ok_or("a value with no portable SQL literal")?;
                     if literals.is_empty() {
@@ -784,6 +1255,14 @@ impl RelationalModel {
             );
         }
         model
+    }
+
+    /// Give the lazy model its whole read a row at a time
+    /// ([`RowStream`]): a table read whole is taken into the arena
+    /// as the driver hands its rows over.
+    pub fn with_row_stream(mut self, row_stream: RowStream) -> Self {
+        self.row_stream = Some(row_stream);
+        self
     }
 
     /// Give the lazy model a keyed row source: steps, key lookups
@@ -872,11 +1351,123 @@ impl RelationalModel {
     /// stay exact beside the prefilter. Requires a keyed source
     /// for that guarantee to be cheap; without one the first step
     /// into the table reads it whole.
-    pub fn with_filtered_listing(mut self, table: &str, reader: Fetcher) -> Self {
+    pub fn with_filtered_listing(self, table: &str, reader: Fetcher) -> Self {
         if let Some(t) = self.table_index(table) {
-            self.listing = Some((t, reader));
+            *self.listing.borrow_mut() = Some((t, reader));
         }
         self
+    }
+
+    /// Give the model the driver's row source under a WHERE, for a
+    /// filter set on the model while it stands
+    /// ([`filter_listing`](Self::filter_listing)).
+    /// [`lazy_where`](Self::lazy_where) keeps its own.
+    pub fn with_listing_source(mut self, source: WhereFetcher) -> Self {
+        self.listing_source = Some(source);
+        self
+    }
+
+    /// The model stands for a session, which asks it line after line
+    /// (`SQL-OPTIMIZATION.md`, section 7, item 6; the user's ruling
+    /// of 2026-12-21 on IM104: "(a), and I would add that if an
+    /// inconsistency is detected, a warning should be issued
+    /// suggesting to remount the db as the catalog might be stale").
+    /// From here on a row a statement hands over under a name the
+    /// model holds is held against the row it holds, and a whole read
+    /// the database refuses is kept count of: what a run met of
+    /// either is the session's to take ([`take_met`](Self::take_met)).
+    /// A model made for one run is asked none of this, and pays
+    /// nothing for it.
+    pub fn stand(&self) {
+        self.stands.set(true);
+        for table in &self.tables {
+            table.data.borrow_mut().watched = true;
+        }
+    }
+
+    /// For the run that follows, let `table`'s listing come under
+    /// `where_sql`: [`with_filtered_listing`](Self::with_filtered_listing)
+    /// on a model that stands, which a session sets for one line. The
+    /// rows the listing reads are taken as rows read by key are: one
+    /// that is held already stays as it was read. `false`, and nothing
+    /// set, where the model has no source under a WHERE, lists no
+    /// such table, holds the table whole (its listing is then what is
+    /// held, and no statement is sent for it), or was asked for whole
+    /// listings. [`unfilter_listing`](Self::unfilter_listing) lifts
+    /// it when the run is done.
+    pub fn filter_listing(&self, table: &str, where_sql: &str) -> bool {
+        let (Some(t), Some(source)) = (self.table_index(table), self.listing_source.clone()) else {
+            return false;
+        };
+        if self.listing_off.get() || self.is_whole(t) {
+            return false;
+        }
+        let where_sql = where_sql.to_string();
+        *self.listing.borrow_mut() = Some((
+            t,
+            Box::new(move |t, spec| source(t, spec, Some(&where_sql), None)),
+        ));
+        true
+    }
+
+    /// Lift the filter [`filter_listing`](Self::filter_listing) set.
+    /// The listing read under it is no listing of the table and is
+    /// dropped; the rows it took stay, found by their keys, so the
+    /// table's next listing reads the table.
+    pub fn unfilter_listing(&self) {
+        if let Some((t, _)) = self.listing.borrow_mut().take() {
+            let mut d = self.tables[t].data.borrow_mut();
+            if d.filtered {
+                d.order = None;
+                d.filtered = false;
+            }
+        }
+    }
+
+    /// Whether `table` has been read whole: its rows are held, and a
+    /// listing of it sends no statement.
+    pub fn holds_whole(&self, table: &str) -> bool {
+        self.table_index(table).is_some_and(|t| self.is_whole(t))
+    }
+
+    /// The columns of `table` as the model's catalog lists them, read
+    /// when the model was made; `None` where it lists no such table.
+    pub fn columns_of(&self, table: &str) -> Option<&[String]> {
+        self.table_index(table)
+            .map(|t| self.tables[t].spec.columns.as_slice())
+    }
+
+    /// What the model met since it was last asked, where it stands
+    /// for a session ([`stand`](Self::stand)): the rows that a
+    /// statement read with other cells than the ones held under the
+    /// same name, by table, and the tables a whole read of which the
+    /// database refused. Asked once a run; nothing is kept after.
+    pub fn take_met(&self) -> Met {
+        let mut met = Met::default();
+        for table in &self.tables {
+            let mut d = table.data.borrow_mut();
+            let rows = std::mem::take(&mut d.differing);
+            let Some((at, c)) = d.differed.take() else {
+                continue;
+            };
+            met.rows.push(RowsMet {
+                table: table.spec.name.clone(),
+                key: d.key(&table.spec, at).unwrap_or_default(),
+                column: table.spec.columns.get(c).cloned().unwrap_or_default(),
+                rows,
+            });
+        }
+        let names = |mut tables: Vec<usize>| -> Vec<String> {
+            tables.sort_unstable();
+            tables.dedup();
+            tables
+                .into_iter()
+                .map(|t| self.tables[t].spec.name.clone())
+                .collect()
+        };
+        met.refused = names(std::mem::take(&mut *self.refused.borrow_mut()));
+        met.read = names(std::mem::take(&mut *self.read.borrow_mut()));
+        met
     }
 
     /// The table's rows as its children: under the pushed-down
@@ -899,7 +1490,7 @@ impl RelationalModel {
         // rows under the same keys. Such a table is read whole (the
         // engine re-applies the pushed predicates anyway), as the
         // keyed read declines it.
-        if let Some((lt, reader)) = &self.listing
+        if let Some((lt, reader)) = &*self.listing.borrow()
             && *lt == t
             && self.tables[t].spec.pk.is_some()
         {
@@ -938,33 +1529,65 @@ impl RelationalModel {
     /// Take a listing of the table — whole, or under a filter — in
     /// the table's order.
     fn absorb(&self, t: usize, rows: Vec<RowSpec>, filtered: bool) {
+        self.note_read(t);
         let spec = &self.tables[t].spec;
         let mut d = self.tables[t].data.borrow_mut();
-        let fresh = d.rows.is_empty();
+        let fresh = d.len() == 0;
+        if fresh {
+            // a listing of a table not read: its cells in one place,
+            // asked for once
+            d.cells.reserve_exact(rows.len() * spec.columns.len());
+            d.rowids.reserve_exact(rows.len());
+        }
         let mut order = Vec::with_capacity(rows.len());
         for r in rows {
-            let row = row_of(spec, r);
-            let at = match (fresh, d.by_key.get(&row.key)) {
-                // Rows read by key are found again by their key
-                // (keyed tables have unique keys).
-                (false, Some(&at)) => at,
-                _ => {
-                    let at = d.rows.len();
-                    d.by_key.insert(row.key.clone(), at);
-                    d.rows.push(std::rc::Rc::new(row));
-                    at
-                }
-            };
-            order.push(at);
+            // Rows read by key are found again by their key (keyed
+            // tables have unique keys).
+            order.push(d.take(spec, r, !fresh));
         }
-        d.order = Some(std::rc::Rc::new(order));
-        d.filtered = filtered;
-        d.prefix = false;
-        if !filtered {
-            // The per-column indexes are rebuilt on demand, complete
-            // and in the table's order.
-            d.by_col.clear();
-            d.fetched.clear();
+        d.listed(order, filtered);
+    }
+
+    /// Read a whole table from a driver that hands its rows over one
+    /// at a time: each is taken into the arena as it comes. `false`
+    /// where the read failed, which is refused and is no table to
+    /// keep; the rows taken before it failed are rows of the table
+    /// all the same, found by their keys as rows read by key are.
+    fn absorb_stream(&self, t: usize, stream: &RowStream) -> bool {
+        self.note_read(t);
+        let table = &self.tables[t];
+        let spec = &table.spec;
+        let fresh = table.data.borrow().len() == 0;
+        let mut order: Vec<usize> = Vec::new();
+        let read = quarb::fetched_opt(
+            || {
+                stream(t, spec, &mut |r| {
+                    order.push(table.data.borrow_mut().take(spec, r, !fresh));
+                })
+                .inspect_err(|_| self.note_refused(t))
+            },
+            || format!("loading table '{}'", spec.name),
+        );
+        if read.is_none() {
+            return false;
+        }
+        table.data.borrow_mut().listed(order, false);
+        true
+    }
+
+    /// A whole read of `t` that the database refused, kept for the
+    /// session the model stands for ([`take_met`](Self::take_met)).
+    fn note_refused(&self, t: usize) {
+        if self.stands.get() {
+            self.refused.borrow_mut().push(t);
+        }
+    }
+
+    /// Rows of `t` handed over by a statement, kept for the session
+    /// the model stands for ([`take_met`](Self::take_met)).
+    fn note_read(&self, t: usize) {
+        if self.stands.get() {
+            self.read.borrow_mut().push(t);
         }
     }
 
@@ -990,8 +1613,13 @@ impl RelationalModel {
             .iter()
             .position(|tb| tb.spec.name == table)
             .ok_or_else(|| format!("no table named {table}"))?;
-        if self.tables[t].data.borrow().order.is_some() {
-            return Ok(());
+        // (a prefix the table holds is no listing of it: on a model
+        // that stands, a filter set after one is read here)
+        {
+            let d = self.tables[t].data.borrow();
+            if d.order.is_some() && !d.prefix {
+                return Ok(());
+            }
         }
         // A table without a single-column primary key names its
         // rows by ordinal, and a filtered listing's ordinals are
@@ -999,7 +1627,7 @@ impl RelationalModel {
         // rows under the same keys. Such a table is read whole (the
         // engine re-applies the pushed predicates anyway), as the
         // keyed read declines it.
-        if let Some((lt, reader)) = &self.listing
+        if let Some((lt, reader)) = &*self.listing.borrow()
             && *lt == t
             && self.tables[t].spec.pk.is_some()
         {
@@ -1023,7 +1651,11 @@ impl RelationalModel {
     /// read whole.
     pub fn declines_filter(&self, table: &str) -> Option<usize> {
         let t = self.table_index(table)?;
-        let set = self.listing.as_ref().is_some_and(|(lt, _)| *lt == t);
+        let set = self
+            .listing
+            .borrow()
+            .as_ref()
+            .is_some_and(|(lt, _)| *lt == t);
         (set && self.tables[t].spec.pk.is_none()).then(|| self.tables[t].spec.key.len())
     }
 
@@ -1037,11 +1669,22 @@ impl RelationalModel {
             }
         }
         let table = &self.tables[t];
-        // A failed whole read is refused (the query errors) rather
-        // than answered as an empty table.
-        let rows = quarb::fetched((self.fetcher)(t, &table.spec), || {
-            format!("loading table '{}'", table.spec.name)
-        });
+        if let Some(stream) = &self.row_stream {
+            if !self.absorb_stream(t, stream) {
+                return std::rc::Rc::new(Vec::new());
+            }
+            return table.data.borrow().order.clone().expect("just absorbed");
+        }
+        // A failed whole read is refused (the query errors) and is
+        // no table to keep. (Its empty answer was absorbed as the
+        // table: the next run of the session read a table with no
+        // row, with no word said.)
+        let Some(rows) = quarb::fetched_opt(
+            || (self.fetcher)(t, &table.spec).inspect_err(|_| self.note_refused(t)),
+            || format!("loading table '{}'", table.spec.name),
+        ) else {
+            return std::rc::Rc::new(Vec::new());
+        };
         self.absorb_whole(t, rows);
         self.tables[t]
             .data
@@ -1068,7 +1711,7 @@ impl RelationalModel {
             }
         }
         if !self.listing_off.get()
-            && let Some((lt, _)) = &self.listing
+            && let Some((lt, _)) = &*self.listing.borrow()
             && *lt == t
         {
             return None;
@@ -1087,9 +1730,19 @@ impl RelationalModel {
         )
     }
 
-    /// One row of the arena.
-    fn row_at(&self, t: usize, r: usize) -> Option<std::rc::Rc<Row>> {
-        self.tables[t].data.borrow().rows.get(r).cloned()
+    /// Whether the arena of `t` holds a row at `r`.
+    fn has_row(&self, t: usize, r: usize) -> bool {
+        r < self.tables[t].data.borrow().len()
+    }
+
+    /// One cell of a row of the arena, as a value.
+    fn cell_value(&self, t: usize, r: usize, c: usize) -> Option<Value> {
+        self.tables[t].data.borrow().cell(r, c).map(Cell::value)
+    }
+
+    /// The name of a row of the arena.
+    fn row_key(&self, t: usize, r: usize) -> Option<String> {
+        self.tables[t].data.borrow().key(&self.tables[t].spec, r)
     }
 
     /// Read by key the rows of `t` whose column `col` ([`KEY`] for
@@ -1128,7 +1781,7 @@ impl RelationalModel {
                 met.insert(text.clone());
                 if d.fetched.contains(&(col, text.clone()))
                     // a row already here by its key is the row
-                    || (col == KEY && d.by_key.contains_key(&text))
+                    || (col == KEY && d.at_name(&text).is_some())
                 {
                     continue;
                 }
@@ -1143,6 +1796,7 @@ impl RelationalModel {
         }
         let spec = &self.tables[t].spec;
         let fetcher = self.key_fetcher.as_ref().expect("keyed() checked");
+        self.note_read(t);
         for chunk in wanted.chunks(KEYED_CHUNK) {
             let over = {
                 let mut d = self.tables[t].data.borrow_mut();
@@ -1166,24 +1820,14 @@ impl RelationalModel {
             let mut d = self.tables[t].data.borrow_mut();
             let mut at_of: Vec<usize> = Vec::with_capacity(rows.len());
             for r in rows {
-                let row = row_of(spec, r);
-                let at = match d.by_key.get(&row.key) {
-                    Some(&at) => at,
-                    None => {
-                        let at = d.rows.len();
-                        d.by_key.insert(row.key.clone(), at);
-                        d.rows.push(std::rc::Rc::new(row));
-                        at
-                    }
-                };
-                at_of.push(at);
+                at_of.push(d.take(spec, r, true));
             }
             if col != KEY {
                 // Each value's rows, in the order the statement
                 // returned them — the table's own.
                 let mut lists: HashMap<String, Vec<usize>> = HashMap::new();
                 for &at in &at_of {
-                    let text = d.rows[at].values[col].to_string();
+                    let text = d.cell(at, col).map(Cell::text).unwrap_or_default();
                     lists.entry(text).or_default().push(at);
                 }
                 let index = d.by_col.entry(col).or_default();
@@ -1208,14 +1852,14 @@ impl RelationalModel {
     /// The arena index of the row of `t` named `key`, read by key
     /// when the table is not whole.
     fn key_lookup(&self, t: usize, key: &str, value: &Value) -> Option<usize> {
-        if let Some(&at) = self.tables[t].data.borrow().by_key.get(key) {
+        if let Some(at) = self.tables[t].data.borrow().at_name(key) {
             return Some(at);
         }
         if self.is_whole(t) {
             return None;
         }
         self.fetch_keyed(t, KEY, std::slice::from_ref(value));
-        self.tables[t].data.borrow().by_key.get(key).copied()
+        self.tables[t].data.borrow().at_name(key)
     }
 
     /// The arena indices of the rows of `t` whose column `col`
@@ -1238,11 +1882,13 @@ impl RelationalModel {
         if !d.by_col.contains_key(&col) {
             let mut map: HashMap<String, Vec<usize>> = HashMap::new();
             for &at in order.iter() {
-                let v = &d.rows[at].values[col];
-                if matches!(v, Value::Null) {
+                let Some(cell) = d.cell(at, col) else {
+                    continue;
+                };
+                if cell.is_null() {
                     continue;
                 }
-                map.entry(v.to_string()).or_default().push(at);
+                map.entry(cell.text()).or_default().push(at);
             }
             d.by_col.insert(col, map);
         }
@@ -1288,12 +1934,6 @@ impl RelationalModel {
         }
         let r = ((node.0 >> COL_BITS) & ROW_MASK).checked_sub(1)? as usize;
         Some((t, r, c))
-    }
-
-    fn row(&self, node: NodeId) -> Option<(&TableSpec, std::rc::Rc<Row>)> {
-        let (t, r) = self.entry(node)?;
-        let row = self.row_at(t, r?)?;
-        Some((&self.tables[t].spec, row))
     }
 
     fn table_index(&self, table: &str) -> Option<usize> {
@@ -1365,15 +2005,18 @@ impl RelationalModel {
     /// The value a referring column must hold to point at `row` of
     /// table `tt` through a key whose target column is `to` (empty:
     /// the row key).
-    fn referred_value(&self, tt: usize, row: &Row, to: &str) -> Option<Value> {
+    fn referred_value(&self, tt: usize, row: usize, to: &str) -> Option<Value> {
         if to.is_empty() {
-            return Some(match self.tables[tt].spec.pk {
-                Some(i) => row.values[i].clone(),
-                None => row.rowid.map_or(Value::Null, Value::Int),
-            });
+            return match self.tables[tt].spec.pk {
+                Some(i) => self.cell_value(tt, row, i),
+                None => {
+                    let rowid = *self.tables[tt].data.borrow().rowids.get(row)?;
+                    Some(rowid.map_or(Value::Null, Value::Int))
+                }
+            };
         }
         let i = self.tables[tt].spec.columns.iter().position(|c| c == to)?;
-        Some(row.values[i].clone())
+        self.cell_value(tt, row, i)
     }
 
     /// A human-readable locator: `/table/key` for rows, each name
@@ -1384,13 +2027,8 @@ impl RelationalModel {
         if let Some((t, r, c)) = self.cell(node) {
             let table = &self.tables[t];
             let col = table.spec.columns.get(c).cloned().unwrap_or_default();
-            return match self.row_at(t, r) {
-                Some(row) => format!(
-                    "/{}/{}/{}",
-                    step(&table.spec.name),
-                    step(&row.key),
-                    step(&col)
-                ),
+            return match self.row_key(t, r) {
+                Some(key) => format!("/{}/{}/{}", step(&table.spec.name), step(&key), step(&col)),
                 None => format!("/{}/{}", step(&table.spec.name), step(&col)),
             };
         }
@@ -1399,8 +2037,8 @@ impl RelationalModel {
             Some((t, None)) => format!("/{}", step(&self.tables[t].spec.name)),
             Some((t, Some(r))) => {
                 let table = &self.tables[t];
-                match self.row_at(t, r) {
-                    Some(row) => format!("/{}/{}", step(&table.spec.name), step(&row.key)),
+                match self.row_key(t, r) {
+                    Some(key) => format!("/{}/{}", step(&table.spec.name), step(&key)),
                     None => format!("/{}", step(&table.spec.name)),
                 }
             }
@@ -1408,7 +2046,7 @@ impl RelationalModel {
     }
 }
 
-impl AstAdapter for RelationalModel {
+impl ArborAdapter for RelationalModel {
     fn whole_listings(&self) {
         self.listing_off.set(true);
     }
@@ -1432,10 +2070,19 @@ impl AstAdapter for RelationalModel {
             if spec.key.is_empty() {
                 return None;
             }
-            let row = self.row_at(t, r)?;
+            if !self.has_row(t, r) {
+                return None;
+            }
             let mut steps = vec![quarb::step_name(&spec.name)];
             for &column in &spec.key {
-                steps.push(quarb::step_name(&row.values.get(column)?.to_string()));
+                // (a key that holds a NULL identifies no row: SQLite
+                // lets a declared key that is no row id hold one, in
+                // any number of rows, and each answered `nk/""`)
+                let part = self.cell_value(t, r, column)?;
+                if matches!(part, Value::Null) {
+                    return None;
+                }
+                steps.push(quarb::step_name(&part.to_string()));
             }
             Some(steps.join("/"))
         });
@@ -1460,6 +2107,36 @@ impl AstAdapter for RelationalModel {
             Some((_, None)) => vec!["table".to_string()],
             None => vec!["database".to_string()],
         }
+    }
+
+    /// How a database's nodes hold their children (spec: Digests,
+    /// "The chain and the nesting"): none of them in an order of the
+    /// source's own. The tables are a set under their names, and a
+    /// row's cells a set under their columns' names. A table's rows
+    /// are a set under their keys where the table declares a key and
+    /// the key names the rows, a key of one column: a row's name is
+    /// then its key, as a step writes it. Where the table declares no
+    /// key, or one of several columns, a row is named by its row id
+    /// or its place, which is this reader's name for it and no data:
+    /// the rows stand by their digests, and the key's columns are in
+    /// each row's record all the same.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        use quarb::adapter::ChildrenStand;
+        if self.cell(node).is_some() {
+            return None;
+        }
+        Some(match self.entry(node) {
+            Some((_, Some(_))) => ChildrenStand::Members,
+            Some((t, None)) => {
+                let spec = &self.tables[t].spec;
+                if spec.pk.is_some() && !spec.key.is_empty() {
+                    ChildrenStand::Members
+                } else {
+                    ChildrenStand::Unordered
+                }
+            }
+            None => ChildrenStand::Members,
+        })
     }
 
     fn declared_notation(&self, node: NodeId) -> Option<String> {
@@ -1493,11 +2170,9 @@ impl AstAdapter for RelationalModel {
             // document in place.) NULL cells stay properties only,
             // as an absent child is how "no value" navigates.
             Some((t, Some(r))) => {
-                let Some(row) = self.row_at(t, r) else {
-                    return Vec::new();
-                };
-                (0..row.values.len())
-                    .filter(|&c| !matches!(row.values[c], Value::Null))
+                let d = self.tables[t].data.borrow();
+                (0..d.width)
+                    .filter(|&c| d.cell(r, c).is_some_and(|cell| !cell.is_null()))
                     .map(|c| Self::cell_node(t, r, c))
                     .collect()
             }
@@ -1685,7 +2360,7 @@ impl AstAdapter for RelationalModel {
             return Some(self.whole(t).len());
         }
         if !self.listing_off.get()
-            && let Some((lt, _)) = &self.listing
+            && let Some((lt, _)) = &*self.listing.borrow()
             && *lt == t
         {
             return None;
@@ -1707,7 +2382,13 @@ impl AstAdapter for RelationalModel {
         }
         match self.entry(node) {
             Some((t, None)) => {
-                if self.keyed(t) || self.tables[t].data.borrow().by_key.contains_key(name) {
+                // (the empty name is a row's whose key is NULL, or
+                // the empty text: a keyed read asks `k IN ('')` and
+                // finds no NULL, so the listing below answers it,
+                // as it answers a count of the same step)
+                if (self.keyed(t) && !name.is_empty())
+                    || self.tables[t].data.borrow().at_name(name).is_some()
+                {
                     // The name as the key value: a number where it
                     // reads as one, so an integer key compares as
                     // such on a typed server.
@@ -1720,7 +2401,7 @@ impl AstAdapter for RelationalModel {
                         // column with duplicates) are all wanted:
                         // the scan below answers.
                         let d = self.tables[t].data.borrow();
-                        if d.order.is_none() || d.filtered || d.by_key.len() == d.rows.len() {
+                        if d.order.is_none() || d.filtered || d.names() == d.len() {
                             return vec![Self::row_node(t, at)];
                         }
                     } else if !self.is_whole(t) {
@@ -1729,16 +2410,16 @@ impl AstAdapter for RelationalModel {
                 }
                 let order = self.whole(t);
                 let d = self.tables[t].data.borrow();
-                if d.by_key.len() != d.rows.len() {
+                if d.names() != d.len() {
+                    let spec = &self.tables[t].spec;
                     return order
                         .iter()
-                        .filter(|&&r| d.rows[r].key == name)
+                        .filter(|&&r| d.key(spec, r).as_deref() == Some(name))
                         .map(|&r| Self::row_node(t, r))
                         .collect();
                 }
-                d.by_key
-                    .get(name)
-                    .map(|&r| Self::row_node(t, r))
+                d.at_name(name)
+                    .map(|r| Self::row_node(t, r))
                     .into_iter()
                     .collect()
             }
@@ -1746,14 +2427,36 @@ impl AstAdapter for RelationalModel {
                 let Some(c) = self.tables[t].spec.columns.iter().position(|c| c == name) else {
                     return Vec::new();
                 };
-                match self.row_at(t, r) {
-                    Some(row) if !matches!(row.values[c], Value::Null) => {
+                match self.tables[t].data.borrow().cell(r, c) {
+                    Some(cell) if !cell.is_null() => {
                         vec![Self::cell_node(t, r, c)]
                     }
                     _ => Vec::new(),
                 }
             }
             None => Vec::new(),
+        }
+    }
+
+    /// A table read whole whose rows' names repeat holds them, so a
+    /// row's path tells it from the others of its name by its ordinal
+    /// (spec: Data Provenance, "with its ordinal among the siblings
+    /// of that name wherever the name repeats"; the review of
+    /// 2026-12-17, bridges-sql B-R1). Two cases repeat a name: a
+    /// view of one column, which names its rows by that column, and
+    /// a NULL in a declared key that is no row id, which SQLite
+    /// permits. Two rows answered one path there, `/v2/a` twice.
+    /// A table whose keys do not repeat, and one not read whole, is
+    /// not listed for a row's path.
+    fn siblings_held(&self, parent: NodeId) -> bool {
+        match self.entry(parent) {
+            Some((t, None)) => {
+                self.is_whole(t) && {
+                    let d = self.tables[t].data.borrow();
+                    d.names() != d.len()
+                }
+            }
+            _ => false,
         }
     }
 
@@ -1764,7 +2467,7 @@ impl AstAdapter for RelationalModel {
         match self.entry(node) {
             None => None,
             Some((t, None)) => Some(self.tables[t].spec.name.clone()),
-            Some((t, Some(r))) => Some(self.row_at(t, r)?.key.clone()),
+            Some((t, Some(r))) => self.row_key(t, r),
         }
     }
 
@@ -1780,16 +2483,20 @@ impl AstAdapter for RelationalModel {
     }
 
     fn property(&self, node: NodeId, name: &str) -> Option<Value> {
-        let (spec, row) = self.row(node)?;
-        let col = spec.columns.iter().position(|c| c == name)?;
-        Some(row.values[col].clone())
+        let (t, r) = self.entry(node)?;
+        let r = r?;
+        if !self.has_row(t, r) {
+            return None;
+        }
+        let col = self.tables[t].spec.columns.iter().position(|c| c == name)?;
+        self.cell_value(t, r, col)
     }
 
     /// A cell node projects to its column's value — the hook
     /// composition reads to graft a JSON string as a subtree.
     fn default_value(&self, node: NodeId) -> Option<Value> {
         let (t, r, c) = self.cell(node)?;
-        self.row_at(t, r)?.values.get(c).cloned()
+        self.cell_value(t, r, c)
     }
 
     /// The `:::` keys this adapter answers (`:meta` lists the ones
@@ -1817,7 +2524,7 @@ impl AstAdapter for RelationalModel {
                 // introspection surface); `n-loaded` counts the
                 // rows read so far, by key or whole.
                 "loaded" => Some(Value::Bool(self.is_whole(t))),
-                "n-loaded" => Some(Value::Int(self.tables[t].data.borrow().rows.len() as i64)),
+                "n-loaded" => Some(Value::Int(self.tables[t].data.borrow().len() as i64)),
                 _ => None,
             },
             Some((t, Some(r))) => match key {
@@ -1826,10 +2533,13 @@ impl AstAdapter for RelationalModel {
                 // by ordinal carries no row id yet: its place in
                 // the table is its row id, and finding it reads the
                 // table.
-                "rowid" => Some(Value::Int(match self.row_at(t, r)?.rowid {
-                    None => self.whole(t).iter().position(|&at| at == r)? as i64 + 1,
-                    Some(id) => id,
-                })),
+                "rowid" => {
+                    let rowid = *self.tables[t].data.borrow().rowids.get(r)?;
+                    Some(Value::Int(match rowid {
+                        None => self.whole(t).iter().position(|&at| at == r)? as i64 + 1,
+                        Some(id) => id,
+                    }))
+                }
                 _ => None,
             },
             None => None,
@@ -1844,7 +2554,7 @@ impl AstAdapter for RelationalModel {
         let (t, r) = self.entry(node)?;
         let spec = &self.tables[t].spec;
         let col = spec.columns.iter().position(|c| c == property)?;
-        let value = self.row_at(t, r?)?.values[col].clone();
+        let value = self.cell_value(t, r?, col)?;
         if matches!(value, Value::Null) {
             return None;
         }
@@ -1905,6 +2615,20 @@ impl AstAdapter for RelationalModel {
     /// are no members, and what they lack is no evidence.
     fn judged_by_the_run(&self, _node: NodeId, _name: &str) -> bool {
         false
+    }
+
+    /// A database declares its tables (the user's ruling of
+    /// 2026-12-22, UNKNOWN_TABLE): the catalog is read whole at the
+    /// open, so a child step from the root under a name that is none
+    /// of them names no table, and the run says so with these. A
+    /// table's rows are data: a key that no row has is an ordinary
+    /// answer, and the table declares nothing.
+    fn declared_children(&self, node: NodeId) -> Option<quarb::adapter::DeclaredChildren> {
+        (node.0 == 0).then(|| quarb::adapter::DeclaredChildren {
+            one: "table",
+            many: "tables",
+            names: self.tables.iter().map(|t| t.spec.name.clone()).collect(),
+        })
     }
 
     /// Each declared FK column with a non-null value is an outgoing
@@ -2042,19 +2766,21 @@ impl AstAdapter for RelationalModel {
         let (tt, Some(tr)) = self.entry(target)? else {
             return None;
         };
-        let row = self.row_at(tt, tr)?;
+        if !self.has_row(tt, tr) {
+            return None;
+        }
         // The value a referrer holds: the target's key — which is
         // what a label or the target's own container resolves by —
         // and, under a declared key to another of its columns, that
         // column's value. Two different values: the engine's turn.
-        let by_key = self.referred_value(tt, &row, "")?;
+        let by_key = self.referred_value(tt, tr, "")?;
         let target_name = &self.tables[tt].spec.name;
         if let Some((_, _, to)) = self.tables[s]
             .spec
             .fks
             .iter()
             .find(|(c, t, to)| *c == col && t == target_name && !to.is_empty())
-            && self.referred_value(tt, &row, to)?.to_string() != by_key.to_string()
+            && self.referred_value(tt, tr, to)?.to_string() != by_key.to_string()
         {
             return None;
         }
@@ -2197,9 +2923,9 @@ impl RelationalModel {
         let Some((tt, Some(tr))) = self.entry(node) else {
             return Vec::new();
         };
-        let Some(row) = self.row_at(tt, tr) else {
+        if !self.has_row(tt, tr) {
             return Vec::new();
-        };
+        }
         let target_name = self.tables[tt].spec.name.clone();
         let mut out = Vec::new();
         for t in 0..self.tables.len() {
@@ -2207,7 +2933,7 @@ impl RelationalModel {
                 if *target != target_name || !self.key_named(t, i, by) {
                     continue;
                 }
-                let Some(value) = self.referred_value(tt, &row, to) else {
+                let Some(value) = self.referred_value(tt, tr, to) else {
                     continue;
                 };
                 for r in self.col_lookup(t, *col, &value) {
@@ -2224,9 +2950,9 @@ impl RelationalModel {
         let Some((t, Some(r))) = self.entry(node) else {
             return Vec::new();
         };
-        let Some(row) = self.row_at(t, r) else {
+        if !self.has_row(t, r) {
             return Vec::new();
-        };
+        }
         let spec = &self.tables[t].spec;
         let labels = spec.fk_labels();
         let mut out = Vec::new();
@@ -2234,11 +2960,13 @@ impl RelationalModel {
             if label.is_some_and(|l| labels[i] != l) {
                 continue;
             }
-            let value = &row.values[*col];
+            let Some(value) = self.cell_value(t, r, *col) else {
+                continue;
+            };
             if matches!(value, Value::Null) {
                 continue;
             }
-            if let Some(n) = self.find_target(target, to, value) {
+            if let Some(n) = self.find_target(target, to, &value) {
                 out.push((labels[i].clone(), n));
             }
         }
@@ -2250,12 +2978,14 @@ impl RelationalModel {
     /// the rows that point at them, read in statements of many keys;
     /// under `by`, through the one key a step names.
     fn prefetch_under(&self, nodes: &[NodeId], dir: quarb::LinkDir, by: Option<quarb::LinkBy<'_>>) {
-        let mut by_table: HashMap<usize, Vec<std::rc::Rc<Row>>> = HashMap::new();
+        // (the rows by their arena indices: a cell is read where a
+        // key is)
+        let mut by_table: HashMap<usize, Vec<usize>> = HashMap::new();
         for &n in nodes {
             if let Some((t, Some(r))) = self.entry(n)
-                && let Some(row) = self.row_at(t, r)
+                && self.has_row(t, r)
             {
-                by_table.entry(t).or_default().push(row);
+                by_table.entry(t).or_default().push(r);
             }
         }
         for (t, rows) in by_table {
@@ -2279,8 +3009,10 @@ impl RelationalModel {
                                 None => continue,
                             }
                         };
-                        let values: Vec<Value> =
-                            rows.iter().map(|r| r.values[*col].clone()).collect();
+                        let values: Vec<Value> = rows
+                            .iter()
+                            .filter_map(|&r| self.cell_value(t, r, *col))
+                            .collect();
                         self.fetch_keyed(tt, to_col, &values);
                     }
                 }
@@ -2296,7 +3028,7 @@ impl RelationalModel {
                             }
                             let values: Vec<Value> = rows
                                 .iter()
-                                .filter_map(|r| self.referred_value(t, r, to))
+                                .filter_map(|&r| self.referred_value(t, r, to))
                                 .collect();
                             self.fetch_keyed(s, *col, &values);
                         }
@@ -2329,6 +3061,48 @@ mod tests {
         assert!(!binds_unique_key(&keys, &[]));
         assert!(!binds_unique_key(&[], &s(&["id"])));
         assert!(!binds_unique_key(&[vec![]], &s(&["id"])));
+    }
+
+    /// A whole read ordered by several columns: each in its place,
+    /// each reversed with the context, and no groups.
+    #[test]
+    fn a_plans_order_by_a_key_of_several_columns() {
+        let keys = |t: &str| match t {
+            "legs" => Some(vec!["src".to_string(), "dst".to_string()]),
+            "t" => Some(vec!["id".to_string()]),
+            _ => None,
+        };
+        let col = |t: &str, c: &str| format!("\"{t}\".\"{c}\"");
+        let clause = |o: PlanOrder<'_>| order_clause_by(&o, &keys, &col);
+        let legs = PlanOrder {
+            table: Some("legs"),
+            ..PlanOrder::default()
+        };
+        assert_eq!(
+            clause(legs).unwrap(),
+            " ORDER BY \"legs\".\"src\", \"legs\".\"dst\""
+        );
+        assert_eq!(
+            clause(PlanOrder { desc: true, ..legs }).unwrap(),
+            " ORDER BY \"legs\".\"src\" DESC, \"legs\".\"dst\" DESC"
+        );
+        // the joined side's columns after the FROM table's key
+        assert_eq!(
+            clause(PlanOrder {
+                table: Some("t"),
+                then: Some("legs"),
+                ..PlanOrder::default()
+            })
+            .unwrap(),
+            " ORDER BY \"t\".\"id\", \"legs\".\"src\", \"legs\".\"dst\""
+        );
+        // the groups come by their first row: declined
+        let declined = clause(PlanOrder {
+            groups: true,
+            ..legs
+        })
+        .unwrap_err();
+        assert!(declined.contains("by 2 columns"), "{declined}");
     }
 
     #[test]
@@ -2430,6 +3204,7 @@ mod tests {
             fks: vec![],
             json_columns: Vec::new(),
             column_types: Vec::new(),
+            stored: None,
         };
         let rows = vec![
             RowSpec {
@@ -2473,5 +3248,70 @@ mod tests {
         // not decode as a cell.
         assert_eq!(m.cell(cells[0]), Some((0, 0, 1)));
         assert_eq!(m.cell(rows[0]), None);
+    }
+
+    /// What a column refers to, for a plan that follows the
+    /// reference in its statement: the one declared key, its target
+    /// a listed table and a column of it; a target with no column
+    /// named is the far table's key.
+    #[test]
+    fn a_reference_has_one_target_or_none() {
+        let table =
+            |name: &str, columns: &[&str], pk: Option<usize>, fks: &[(usize, &str, &str)]| {
+                TableSpec {
+                    name: name.to_string(),
+                    columns: columns.iter().map(|c| c.to_string()).collect(),
+                    pk,
+                    key: pk.into_iter().collect(),
+                    fks: fks
+                        .iter()
+                        .map(|(c, t, k)| (*c, t.to_string(), k.to_string()))
+                        .collect(),
+                    json_columns: Vec::new(),
+                    column_types: Vec::new(),
+                    stored: None,
+                }
+            };
+        let specs = [
+            table("authors", &["id", "name", "code"], Some(0), &[]),
+            table(
+                "books",
+                &[
+                    "id",
+                    "author_id",
+                    "editor_id",
+                    "code",
+                    "both",
+                    "lost",
+                    "gone",
+                ],
+                Some(0),
+                &[
+                    (1, "authors", "id"),
+                    (2, "authors", ""),
+                    (3, "authors", "code"),
+                    (4, "authors", "id"),
+                    (4, "books", "id"),
+                    (5, "nosuch", "id"),
+                    (6, "authors", "nosuch"),
+                ],
+            ),
+            table("loose", &["n", "about"], None, &[(1, "loose", "")]),
+        ];
+        let target = |t: &str, c: &str| reference_target(&specs, t, c);
+        let to = |t: &str, k: &str| Some((t.to_string(), k.to_string()));
+        assert_eq!(target("books", "author_id"), to("authors", "id"));
+        assert_eq!(target("books", "editor_id"), to("authors", "id"));
+        assert_eq!(target("books", "code"), to("authors", "code"));
+        // two keys declared for one column, a table that is not
+        // listed, a column the far table lacks, no key at all
+        assert_eq!(target("books", "both"), None);
+        assert_eq!(target("books", "lost"), None);
+        assert_eq!(target("books", "gone"), None);
+        assert_eq!(target("books", "id"), None);
+        assert_eq!(target("books", "nosuch"), None);
+        assert_eq!(target("nosuch", "id"), None);
+        // the far table's key, where it has none
+        assert_eq!(target("loose", "about"), None);
     }
 }

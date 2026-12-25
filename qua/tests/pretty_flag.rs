@@ -159,7 +159,9 @@ fn a_bare_node_is_drawn_as_its_locator() {
 /// always: under `de-DE` a column of `12,5` stood right-aligned as
 /// text, and with grouping `12.345` broke at its thousands.) A table
 /// under the closing command is drawn as without a locale (it was
-/// refused, "rows: a frame 5×3 is a table").
+/// refused, "rows: a frame 5×3 is a table"). Under `--grouping` a
+/// float of the column is grouped as a whole number of it is (the
+/// grid left `1234,5` beside `12.345`).
 #[test]
 fn under_a_locale_the_column_aligns_on_the_locales_mark() {
     let d = dir("locale");
@@ -224,25 +226,25 @@ fn under_a_locale_the_column_aligns_on_the_locales_mark() {
             &d,
             &["--locale", "de-DE", "--grouping", "--pretty", RECORDS]
         ),
-        "title           pages     price\n\
-         -------------  ------  --------\n\
-         Iliad             704    12,5\n\
-         Anna Karenina     474     7\n\
-         Histories         716    22,75\n\
-         Odyssey                   9,125\n\
-         Aeneid         12.345  1234,5\n"
+        "title           pages      price\n\
+         -------------  ------  ---------\n\
+         Iliad             704     12,5\n\
+         Anna Karenina     474      7\n\
+         Histories         716     22,75\n\
+         Odyssey                    9,125\n\
+         Aeneid         12.345  1.234,5\n"
     );
     assert_eq!(
         printed(
             &d,
             &["--locale", "en-US", "--grouping", "--pretty", RECORDS]
         ),
-        "title           pages     price\n\
-         -------------  ------  --------\n\
-         Iliad             704    12.5\n\
-         Anna Karenina     474     7\n\
-         Histories         716    22.75\n\
-         Odyssey                   9.125\n\
-         Aeneid         12,345  1234.5\n"
+        "title           pages      price\n\
+         -------------  ------  ---------\n\
+         Iliad             704     12.5\n\
+         Anna Karenina     474      7\n\
+         Histories         716     22.75\n\
+         Odyssey                    9.125\n\
+         Aeneid         12,345  1,234.5\n"
     );
 }

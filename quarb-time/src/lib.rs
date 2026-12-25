@@ -1,7 +1,7 @@
 //! Quarb's time, on its own: the temporal fragment's instants and
 //! durations ([`temporal`]: ISO 8601 and compact forms, spans,
 //! `strptime` / `strftime` under a locale's names), periods and
-//! grains ([`period`]), time expressions in eleven languages
+//! grains ([`period`]), time expressions in twelve languages
 //! ([`timex`]), and the calendar names behind them
 //! ([`datenames`]). Dependency-free apart from `regex`; the engine
 //! (`quarb`) re-exports these modules at their old paths.

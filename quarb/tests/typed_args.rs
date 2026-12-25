@@ -3,12 +3,12 @@
 //! collation covers refuses the sort, and a parse error says where
 //! in the query it stopped.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 /// The smallest adapter: a root with one child carrying a value.
 struct One;
 
-impl AstAdapter for One {
+impl ArborAdapter for One {
     fn root(&self) -> NodeId {
         NodeId(0)
     }

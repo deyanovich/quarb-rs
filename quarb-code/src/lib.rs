@@ -33,7 +33,7 @@
 //! conformance fixtures in this crate's tests. Grammars: Rust,
 //! Python, JavaScript, C — the syntax level's set, each nailed.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::collections::HashMap;
 
 mod lower;
@@ -390,7 +390,7 @@ fn trailing_ident(callee: &str) -> Option<&str> {
     Some(&end[start..])
 }
 
-impl AstAdapter for CodeModel {
+impl ArborAdapter for CodeModel {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false
@@ -445,7 +445,7 @@ impl AstAdapter for CodeModel {
     /// The uniform property set: `::signature`, `::doc`,
     /// `::callee` — the identifier is NOT a property (it is the
     /// name; `:name` answers it). Aliased annotation keys fall
-    /// through to `metadata` via [`AstAdapter::aliased_metadata`].
+    /// through to `metadata` via [`ArborAdapter::aliased_metadata`].
     fn property(&self, node: NodeId, name: &str) -> Option<Value> {
         let n = &self.nodes[node.0 as usize];
         match name {

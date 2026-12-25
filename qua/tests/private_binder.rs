@@ -29,13 +29,34 @@ fn fixture(tag: &str) -> PathBuf {
     dir
 }
 
+/// The command line of a run. A query that opens with an expression
+/// head reads no source, and the tool tells of one named beside it
+/// (SOURCE_UNREAD): such a query is run with none, the sources that
+/// follow it on the line left out.
+fn command_line<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let head = |a: &&str| {
+        let a = a.trim_start();
+        a.starts_with('=')
+            || ((a.starts_with("def ") || a.starts_with("macro ")) && quarb::opens_with_head(a))
+    };
+    // (an environment is no source: `sh=shell:`, `u=exec:DIR`)
+    let environment = |a: &str| a.contains("=shell:") || a.contains("=exec:");
+    match args.iter().rposition(head) {
+        Some(query) if args[query + 1..].iter().all(|a| !a.starts_with('-')) => {
+            let mut line = args[..=query].to_vec();
+            line.extend(args[query + 1..].iter().copied().filter(|a| environment(a)));
+            line
+        }
+        _ => args.to_vec(),
+    }
+}
+
 /// The answer and the error stream, with whether it ran.
 fn qua(dir: &Path, args: &[&str]) -> (String, String, bool) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
         .env("QUARB_LOCALE", "C")
         .current_dir(dir)
-        .args(args)
-        .arg("b.json")
+        .args(command_line(&[args, &["b.json"]].concat()))
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -302,4 +323,220 @@ fn it_reflects_under_its_written_name() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// A name an argument brings is the caller's (spec: "no argument
+/// invites it, and every expansion gives it a fresh name whatever the
+/// invocation spells, so a template's temporary is safe from a caller
+/// whose own regula has its name and who passes it"). A body's
+/// private binders were named after its arguments stood in it, so a
+/// caller that was itself a definition's body or a quarq, whose own
+/// private names still waited for their number, saw its `$.&t` take
+/// the callee's: it read the callee's regula, or none (the review of
+/// 2026-12-17, syntax B1).
+#[test]
+fn a_name_an_argument_brings_is_the_callers() {
+    let d = fixture("argument");
+    // a pipeline fragment, called from a definition's body
+    assert_eq!(
+        ok(
+            &d,
+            &["def &f($x): | .&t(100) | $x; def &g: | .&t(1) | &f($.&t); /books/* | &g"]
+        ),
+        "1\n1"
+    );
+    assert_eq!(
+        ok(
+            &d,
+            &["def &f($x): | .&t(100) | $x; def &g: | .&u(1) | &f($.&u); /books/* | &g"]
+        ),
+        "1\n1"
+    );
+    // from a quarq, whose locals wait for the literal to close
+    assert_eq!(
+        ok(
+            &d,
+            &["def &g($x): | .&t(100) | $x; = 5 | .f(q(.&t(1) | &g($.&t))) | &$.f"]
+        ),
+        "1"
+    );
+    assert_eq!(
+        ok(
+            &d,
+            &["def &g($x): | .&t(100) | $x; = 5 | .f(q(.&u(1) | &g($.&u))) | &$.f"]
+        ),
+        "1"
+    );
+    // a query fragment, at the head of a subcontext's body
+    assert_eq!(
+        ok(
+            &d,
+            &["def &p($x): /books/* | .&t(100) | $x; \
+               def &o: | .&t(1) | .r(&p($.&t) @| sum) | $.r; ^ | 5 | &o"]
+        ),
+        "2"
+    );
+    assert_eq!(
+        ok(
+            &d,
+            &["def &p($x): /books/*[::year > $x] | .&t(::year) | $.&t; \
+               def &o: | .&t(0) | .r(&p($.&t) @| count) | $.r; ^ | 5 | &o"]
+        ),
+        "1"
+    );
+    assert_eq!(
+        ok(
+            &d,
+            &["def &p($x): /books/* | .&t(100) | $x; \
+               ^ | 5 | .f(q(.&t(1) | .r(&p($.&t) @| sum) | $.r)) | &$.f"]
+        ),
+        "2"
+    );
+    // each keeps its own number
+    assert_eq!(
+        ok(
+            &d,
+            &[
+                "--expand",
+                "def &f($x): | .&t(100) | $x; def &g: | .&t(1) | &f($.&t); /books/* | &g"
+            ]
+        ),
+        "/books/* | .t·2(1) | .t·1(100) | $.t·2"
+    );
+    // a plain name of the caller was safe, and is
+    assert_eq!(
+        ok(
+            &d,
+            &["def &f($x): | .&t(100) | $x; /books/* | .t(1) | &f($.t)"]
+        ),
+        "1\n1"
+    );
+}
+
+/// The braces of a string and of a quarq read a private regula by
+/// the dot alone, `${.&t}`, as they read a plain one (the user's
+/// ruling of 2026-11-29, "${.2} should be the shorter spelling, just
+/// like ${.n} is"). They spliced the text of the dot, the private
+/// mark and the name, where the deprecation of `${$.&t}` advises
+/// that spelling and the printer of a quarq writes it (the review of
+/// 2026-12-17, syntax B2).
+#[test]
+fn the_braces_read_a_private_regula() {
+    let d = fixture("braces");
+    assert_eq!(
+        ok(&d, &["def &f: | .&t | \"${.&t}!\"; = \"Iliad\" | &f"]),
+        "Iliad!"
+    );
+    assert_eq!(
+        ok(&d, &["= \"Iliad\" | .f(q(.&t | \"${.&t}!\")) | &$.f"]),
+        "Iliad!"
+    );
+    // before a glued bash operator
+    assert_eq!(
+        ok(
+            &d,
+            &["def &f: | .&t | \"a ${.&t:-none} b\"; = \"Iliad\" | &f"]
+        ),
+        "a Iliad b"
+    );
+    assert_eq!(
+        ok(
+            &d,
+            &["def &f: | .&t(null) | \"a ${.&t:-none} b\"; = \"Iliad\" | &f"]
+        ),
+        "a none b"
+    );
+    // the deprecated doubled form answers the same, and the spelling
+    // its warning gives is the one that works
+    let (out, err, ran) = qua(&d, &["def &f: | .&t | \"${$.&t}!\"; = \"Iliad\" | &f"]);
+    assert!(ran, "{err}");
+    assert_eq!(out, "Iliad!");
+    assert!(
+        err.contains("a regula is spliced with the dot alone inside the braces, '${.&t}'"),
+        "{err}"
+    );
+    // a quarq prints the dot form, and the print answers as the
+    // source does
+    let printed = ok(
+        &d,
+        &[
+            "--expand",
+            "/books/*/title | .f(q(.&t | \"${$.&t}!\")) | &$.f",
+        ],
+    );
+    assert_eq!(printed, "/books/*/title | .f(q(.&t | \"${.&t}!\")) | &$.f");
+    assert_eq!(
+        ok(&d, &[printed.as_str()]),
+        "/books/1/title!\n/books/2/title!"
+    );
+}
+
+/// A binder read in a table's cell or a record array's is renamed
+/// with its push. The renamer ended in a wildcard that the two
+/// literals fell into, so the read kept its written name beside a
+/// push that had taken its fresh one: "no push '.t' in the query; the
+/// regulae are .t·1" for a definition's private binder, a quarq's
+/// and a macro's own (the review of 2026-12-17, syntax B8).
+#[test]
+fn a_binder_read_in_a_table_is_renamed_with_its_push() {
+    let d = fixture("table");
+    let table = "#(@(a; b);\n  %(1877; 1))";
+    for q in [
+        "def &f: | .&t(::year) | #(@(a; b); %(a = $.&t; b = 1)); /books/1 | &f",
+        "macro &m: q(| .t(::year) | #(@(a; b); %(a = $.t; b = 1))); /books/1 | &m",
+        "/books/1 | .f(q(.&t(::year) | #(@(a; b); %(a = $.&t; b = 1)))) | &$.f",
+    ] {
+        assert_eq!(ok(&d, &[q]), table, "{q}");
+    }
+    // a row that is a list, and the array of records
+    assert_eq!(
+        ok(
+            &d,
+            &["def &f: | .&t(::year) | #(@(1; $.&t)); /books/1 | &f"]
+        ),
+        "#(@(1; 1877))"
+    );
+    assert_eq!(
+        ok(
+            &d,
+            &["def &f: | .&t(::year) | @%(@(a; b); %(a = $.&t; b = 1)); /books/1 | &f"]
+        ),
+        "@(%(a = 1877; b = 1))"
+    );
+}
+
+/// What an expansion prints reads back (the lens says "run the
+/// printed text again"). A fresh name is written with the middle dot,
+/// `t·1`, and its push parsed, while its read after `$.`, after `:.`
+/// and in a string's braces was refused or cut at the dot (the review
+/// of 2026-12-17, syntax B9).
+#[test]
+fn an_expansion_reads_back() {
+    let d = fixture("readback");
+    for (q, printed, answer) in [
+        (
+            "def &f: | .&t(::year) | $.&t + 1; /books/* | &f",
+            "/books/* | .t·1(::year) | $.t·1 + 1",
+            "1878\n-749",
+        ),
+        (
+            "def &f: | .:&t(::year) | :.&t; /books/* | &f",
+            "/books/* | .:t·1(::year) | :.t·1",
+            "1877\n-750",
+        ),
+        (
+            "macro &m: q(.t(2) | $.t); = 1 | &m",
+            "= 1 | .t·1(2) | $.t·1",
+            "2",
+        ),
+    ] {
+        assert_eq!(ok(&d, &[q]), answer, "{q}");
+        assert_eq!(ok(&d, &["--expand", q]), printed, "{q}");
+        assert_eq!(ok(&d, &[printed]), answer, "{printed}");
+    }
+    // in a string the braces read the name whole
+    assert_eq!(ok(&d, &["= 1 | .t·1 | \"${.t·1}!\""]), "1!");
+    // and the bare form keeps its rule: the middle dot after a bare
+    // `$.name` is the text's
+    assert_eq!(ok(&d, &["= 1 | .t | \"$.t·1!\""]), "1·1!");
 }

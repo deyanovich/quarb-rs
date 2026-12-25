@@ -16,8 +16,10 @@ A field of the reference type is a reference, with no schema to
 declare: `::FIELD-->` resolves it, and `->` walks every reference
 field of a document as a crosslink. Read as a property, such a
 field answers the path of the document it names. A field's kind is
-a trait, `<map>`, `<array>` or `<reference>` among them. A
-document answers `:::n-fields`, and every node `:::path`.
+a trait, `<list>` for an array and `<reference>` among them. A map
+carries no trait: it is a node and nothing more, its `:kind` reads
+`node`, and `<!*>` selects it. A document answers `:::n-fields`,
+and every node `:::path`.
 Collections and documents are read one level at a time, at the
 first step into them, and kept for the run.
 

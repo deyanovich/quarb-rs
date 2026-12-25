@@ -32,11 +32,33 @@ fn fixture(tag: &str) -> PathBuf {
     file
 }
 
+/// The command line of a run. A query that opens with an expression
+/// head reads no source, and the tool tells of one named beside it
+/// (SOURCE_UNREAD): such a query is run with none, the sources that
+/// follow it on the line left out.
+fn command_line<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let head = |a: &&str| {
+        let a = a.trim_start();
+        a.starts_with('=')
+            || ((a.starts_with("def ") || a.starts_with("macro ")) && quarb::opens_with_head(a))
+    };
+    // (an environment is no source: `sh=shell:`, `u=exec:DIR`)
+    let environment = |a: &str| a.contains("=shell:") || a.contains("=exec:");
+    match args.iter().rposition(head) {
+        Some(query) if args[query + 1..].iter().all(|a| !a.starts_with('-')) => {
+            let mut line = args[..=query].to_vec();
+            line.extend(args[query + 1..].iter().copied().filter(|a| environment(a)));
+            line
+        }
+        _ => args.to_vec(),
+    }
+}
+
 /// Whether the run answered, its output's lines, its diagnostics.
 fn qua(q: &str, file: &str) -> (bool, Vec<String>, String) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
         .env("QUARB_LOCALE", "C")
-        .args([q, file])
+        .args(command_line(&[q, file]))
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -505,4 +527,148 @@ fn an_ordinal_compared_with_a_number_below_one_warns() {
         let (ok, _, err) = qua(q, f);
         assert!(ok && err.is_empty(), "{q}: {err}");
     }
+}
+
+/// A bracket picks by ordinal by the VALUE of its content, where
+/// the content reads nothing of what the bracket judges (the user's
+/// ruling of 2026-12-21, IM50, on his ruling of 2026-11-24: "no
+/// number is a truth test there"; spec: the step's brackets and
+/// Indexing a Value). Such a content is read once, and a number or a
+/// list of numbers picks, in whatever form it is written: a lone
+/// regula, arithmetic, a regula's field, a null default, a
+/// conditional. A null default and a conditional were judged for
+/// their truth on every item, so a 2 kept everything, and arithmetic
+/// over a regula's field or over a null default was refused as
+/// arithmetic on what the brackets judge.
+#[test]
+fn a_bracket_picks_by_the_value_of_what_reads_no_item() {
+    let file = fixture("by-value");
+    let f = file.to_str().unwrap();
+    for (query, picked) in [
+        // as before: a lone regula, arithmetic over one
+        ("= @(10;20;30;40) | .k(3) | $_[$.k]", "30"),
+        ("= @(10;20;30;40) | .k(3) | $_[$.k + 1]", "40"),
+        // a null default, either way it falls
+        ("= @(10;20;30;40) | .k(3) | $_[$.k ?? 2]", "30"),
+        ("= @(10;20;30;40) | .k(null) | $_[$.k ?? 2]", "20"),
+        // a conditional, of literals and of a regula
+        ("= @(10;20;30;40) | $_[(1 = 1 ? 2 : 3)]", "20"),
+        ("= @(10;20;30;40) | .n(5) | $_[($.n > 3 ? 1 : 2)]", "10"),
+        // arithmetic over a regula's field and over a null default
+        ("= @(10;20;30;40) | .a(%(n = 2)) | $_[$.a:n + 1]", "30"),
+        ("= @(10;20;30;40) | .k(3) | $_[($.k ?? 2) + 0]", "30"),
+        // the same at a step
+        ("/rows/*[1 + 1]::n", "2"),
+        ("/rows/*[(1 = 1 ? 2 : 3)]::n", "2"),
+        ("/rows/* | .k(2) | ^/rows/*[$.k ?? 1]::n @| unique", "2"),
+        // and a value that is no number is a condition judged once
+        (
+            "= @(10;20;30;40) | .k(\"x\") | $_[$.k ?? 2]",
+            "@(10; 20; 30; 40)",
+        ),
+        ("= @(10;20;30;40) | .k(null) | $_[$.k ?? null]", "@()"),
+    ] {
+        assert_eq!(one(query, f), picked, "{query}");
+    }
+    // A content that reads each item stays a condition, judged by
+    // the truth of its value on every one.
+    for (query, kept) in [
+        ("= @(0; 1; 2) | $_[$_ ?? 7]", "@(1; 2)"),
+        ("= @(10;20;30;40) | $_[($_ > 15 ? 1 : 0)]", "@(20; 30; 40)"),
+    ] {
+        assert_eq!(one(query, f), kept, "{query}");
+    }
+    // and arithmetic that reads the item stays refused
+    assert!(
+        refused("= @(10;20;30;40) | $_[$_ + 1]", f)
+            .contains("is arithmetic on what the brackets are judging"),
+    );
+    // The same contents in the two other brackets, as a lone regula
+    // is there already: after the aggregation pipe the number
+    // selects a thread, and after the plain pipe, where a bracket is
+    // a condition on the thread, an ordinal is refused with the three
+    // ways to write what may be meant. Each kept every thread.
+    for (content, tested) in [
+        ("$.k ?? 1", "($.k ?? 1) != null"),
+        ("(1 = 1 ? 2 : 3)", "(1 = 1 ? 2 : 3) != null"),
+        ("$.r:lo", "$.r:lo != null"),
+    ] {
+        let lead = "/rows/* | .k(2) | .r(%(lo = 2))";
+        assert_eq!(
+            one(&format!("{lead} @| [{content}] | ::n"), f),
+            "2",
+            "{content}"
+        );
+        let why = refused(&format!("{lead} | [{content}] | ::n"), f);
+        assert!(
+            why.contains(&format!(
+                "'| [{content}]' holds an ordinal here (2), and after a pipe a bracket is a \
+                 condition on the thread"
+            )),
+            "{content}: {why}"
+        );
+        assert!(
+            why.contains(&format!("a test that it is there is '@| [{tested}]'")),
+            "{content}: {why}"
+        );
+    }
+    // a lone field of a regula picks at a step and on a value too
+    assert_eq!(
+        one("/rows/* | .r(%(lo = 2)) | ^/rows/*[$.r:lo]::n @| unique", f),
+        "2"
+    );
+    assert_eq!(one("= @(10;20;30) | .r(%(lo = 2)) | $_[$.r:lo]", f), "20");
+    // and what is no number there is the condition it was
+    assert_eq!(
+        one("/rows/* | .k(true) @| [$.k ?? false] | ::n @| count", f),
+        "5"
+    );
+    assert_eq!(
+        one("/rows/* | [(1 = 1 ? true : false)] | ::n @| count", f),
+        "5"
+    );
+}
+
+/// After the aggregation pipe an ordinal is one value for the
+/// context, as a command's operand there is: where the brackets read
+/// a regula it is read on every thread, and two threads that
+/// disagree refuse the selection (spec: "read on every thread and
+/// refused where two of them disagree"; "Predicates are commands
+/// too"). The first thread's value was taken in silence. Lang's
+/// finding of 2026-12-21.
+#[test]
+fn an_ordinal_for_the_context_is_one_the_threads_agree_on() {
+    let file = fixture("agree");
+    let f = file.to_str().unwrap();
+    // the threads agree: as before
+    assert_eq!(one("/rows/* | .k(2) @| [$.k] | ::n", f), "2");
+    assert_eq!(one("/rows/* | .k(2) @| [$.k + 1] | ::n", f), "3");
+    assert_eq!(one("/rows/* | .k(2) @| [($.k)..] | ::n", f), "2 3 4 5");
+    assert_eq!(one("/rows/* | .k(@(1; 3)) @| [$.k] | ::n", f), "1 3");
+    // what reads no thread is read once
+    assert_eq!(one("/rows/* @| [$NTHREADS] | ::n", f), "5");
+    // they disagree: refused, the two values named
+    for (query, said) in [
+        (
+            "/rows/* | .k(::n) @| [$.k] | ::n",
+            "'@| [$.k]': '$.k' is read on each thread, and the threads disagree: 1 on the \
+             first, 2 on thread 2. One value for the context is pushed before the pipe, or \
+             reduced inside the brackets",
+        ),
+        (
+            "/rows/* | .k(::n - 1) @| [$.k ?? 0] | ::n",
+            "'@| [$.k ?? 0]': '$.k ?? 0' is read on each thread, and the threads disagree: 0 \
+             on the first, 1 on thread 2.",
+        ),
+        (
+            "/rows/* | .k(::n) @| [($.k)..] | ::n",
+            "'@| [($.k)..]': '$.k' is read on each thread, and the threads disagree: 1 on the \
+             first, 2 on thread 2.",
+        ),
+    ] {
+        let why = refused(query, f);
+        assert!(why.contains(said), "{query}: {why}");
+    }
+    // a content that is a condition is judged on each thread, as it was
+    assert_eq!(one("/rows/* | .k(::n > 3) @| [$.k] | ::n", f), "4 5");
 }

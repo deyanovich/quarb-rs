@@ -130,22 +130,22 @@ fn links_from_the_dom() {
         strs(&a, "/sites/example.org/pages/about.html<-link::path"),
         ["index.html", "guides/sql.html"]
     );
-    assert_eq!(strs(&a, "//page[::in_degree = 0]::title"), ["Notes"]);
+    assert_eq!(strs(&a, "//page[:::in-degree = 0]::title"), ["Notes"]);
     assert_eq!(
-        strs(&a, "/sites/example.org/pages/guides/jq::redlinks"),
+        strs(&a, "/sites/example.org/pages/guides/jq:::redlinks"),
         ["1"]
     );
     assert_eq!(
-        strs(&a, "/sites/example.org/pages/guides/jq::mutual_degree"),
+        strs(&a, "/sites/example.org/pages/guides/jq:::mutual-degree"),
         ["1"]
     );
     assert_eq!(
-        strs(&a, "/sites/example.org/pages/index.html::out_degree"),
+        strs(&a, "/sites/example.org/pages/index.html:::out-degree"),
         ["3"]
     );
     // Rank sums to one over the graph's nodes: the pages (a
     // category with no page of its own is a term, not a node).
-    let total: f64 = values(&a, "//page::pagerank")
+    let total: f64 = values(&a, "//page:::pagerank")
         .iter()
         .map(|v| match v {
             Value::Float(f) => *f,
@@ -376,7 +376,7 @@ fn extensionless_pages_and_both_link_spellings() {
         values("//page[::path = \"docs/intro\"] | <-link::path"),
         ["index.html"]
     );
-    assert_eq!(values("//page[::redlinks > 0] @| count"), ["0"]);
+    assert_eq!(values("//page[:::redlinks > 0] @| count"), ["0"]);
 }
 
 #[test]
@@ -518,7 +518,7 @@ fn a_link_to_a_redirect_lands_on_its_target() {
     assert_eq!(
         strs(
             &a,
-            "//page[::path = \"spec/quarb-v1.0-draft.164.html\"]::in_degree"
+            "//page[::path = \"spec/quarb-v1.0-draft.164.html\"]:::in-degree"
         ),
         ["2"]
     );
@@ -536,10 +536,10 @@ fn a_link_to_a_redirect_lands_on_its_target() {
     );
     // the stub is no node of the page graph: no rank, no orphan
     assert_eq!(
-        strs(&a, "//page[::in_degree = 0]::path @| count"),
+        strs(&a, "//page[:::in-degree = 0]::path @| count"),
         strs(&a, "//page<orphan> @| count")
     );
-    assert_eq!(strs(&a, "//redirect::pagerank"), ["0.0"]);
+    assert_eq!(strs(&a, "//redirect:::pagerank"), ["0.0"]);
 }
 
 #[test]
@@ -563,7 +563,7 @@ fn a_deep_trait_walk_prunes_below_the_pages_and_answers_the_same() {
     // a negated trait keeps it too
     assert_eq!(
         strs(&a, "//*<!page> @| count"),
-        strs(&a, "= (//* @| count) - (//page @| count)")
+        strs(&a, "^ | (//* @| count) - (//page @| count)")
     );
 }
 
@@ -638,11 +638,11 @@ fn a_link_to_no_page_points_at_a_resource() {
     );
     // the pagerank graph is pages alone; a missing page stays red
     assert_eq!(
-        strs(&a, "//resource::pagerank"),
+        strs(&a, "//resource:::pagerank"),
         ["0.0", "0.0", "0.0", "0.0"]
     );
     assert_eq!(
-        strs(&a, "/sites/example.org/pages/spec.html::redlinks"),
+        strs(&a, "/sites/example.org/pages/spec.html:::redlinks"),
         ["1"]
     );
     // the edges by role: the head's alternates, the crumbs, the
@@ -786,7 +786,7 @@ fn the_edge_inventory_reads_every_marker() {
     assert_eq!(strs(&a, &format!("{intro}->publisher @| count")), ["0"]);
     // the pagerank graph is the content links alone
     assert_eq!(
-        strs(&a, "/sites/example.org/pages/guides/sql.html::in_degree"),
+        strs(&a, "/sites/example.org/pages/guides/sql.html:::in-degree"),
         ["2"]
     );
 }
@@ -822,9 +822,9 @@ fn redlinks_are_content_links_and_a_page_is_no_backlink_of_its_own() {
         files,
     ));
     let index = "/sites/example.org/pages/index.html";
-    assert_eq!(strs(&a, &format!("{index}::redlinks")), ["1"]);
+    assert_eq!(strs(&a, &format!("{index}:::redlinks")), ["1"]);
     assert_eq!(
-        strs(&a, "/sites/example.org/pages/about.html::redlinks"),
+        strs(&a, "/sites/example.org/pages/about.html:::redlinks"),
         ["0"]
     );
     // the chrome's rows are edges under their own labels, to the
@@ -842,7 +842,7 @@ fn redlinks_are_content_links_and_a_page_is_no_backlink_of_its_own() {
     // backward: the about page only; the two fragment links are no
     // backlink of the page itself, and the count agrees with the degree
     assert_eq!(strs(&a, &format!("{index}<-link::path")), ["about.html"]);
-    assert_eq!(strs(&a, &format!("{index}::in_degree")), ["1"]);
+    assert_eq!(strs(&a, &format!("{index}:::in-degree")), ["1"]);
     // forward and backward name the same thing: the section the
     // fragment links land on lists the page
     assert_eq!(
@@ -916,7 +916,10 @@ fn a_page_answers_the_size_of_its_source() {
 /// `:props` lists a site's and a page's own stored facts and `| %`
 /// is the record of them (spec, Tables and Reshapes), each under the
 /// name the pages use. What a page answers through its document is
-/// the document's and is not listed, so a listing of pages reads no
+/// the document's and is not listed. The page's text is its default
+/// projection, the property with the empty name, first in the list
+/// and in the record (the user's ruling of 2026-12-22 on the digests,
+/// AT3); until 0.80 neither held it, and a listing of pages read no
 /// page. The listing named the children: a page's was `section`.
 #[test]
 fn a_page_lists_its_own_stored_facts() {
@@ -924,24 +927,40 @@ fn a_page_lists_its_own_stored_facts() {
     assert_eq!(strs(&a, "/sites/*:props"), ["host, href, pages, links"]);
     assert_eq!(
         strs(&a, "//page[1]:props"),
-        [
-            "title, href, path, category, categories, description, depth, in-degree, \
-             out-degree, mutual-degree, pagerank, redlinks"
-        ]
+        [", title, href, path, category, categories, description"]
+    );
+    assert_eq!(strs(&a, "//dir:props"), ["path, name"]);
+    // What the level computes of a page is no property of it: the
+    // three degrees, the rank and the count of dead links are
+    // annotations, read at `:::` alone (the user's ruling of
+    // 2026-12-23 on L116), so a page's record and its digests hold
+    // the page's own data. They were the last five of the list above.
+    // So is a page's depth in its site, `:::site-depth` (his ruling of
+    // the same day on L120).
+    assert_eq!(
+        strs(
+            &a,
+            "//page[1] | %(i = :::in-degree; o = :::out-degree; m = :::mutual-degree; red = \
+             :::redlinks; ranked = (:::pagerank > 0))"
+        ),
+        ["%(i = 2; o = 3; m = 2; red = 0; ranked = true)"]
     );
     assert_eq!(
-        strs(&a, "//dir:props"),
-        ["path, name, depth, in-degree, out-degree, mutual-degree, pagerank, redlinks"]
+        strs(
+            &a,
+            "//page[1] | %(r = ::pagerank; i = ::in-degree; u = ::in_degree)"
+        ),
+        ["%(r = null; i = null; u = null)"]
     );
     assert_eq!(strs(&a, "//page[1] | % | :path"), ["index.html"]);
     // a directory of the tree and a node inside a page's document
     assert_eq!(strs(&a, "/sites | :props | count"), ["0"]);
-    assert_eq!(strs(&a, "//page[1]//paragraph[1] | :props | count"), ["0"]);
+    assert_eq!(strs(&a, "//page[1]//paragraph[1] | :props | count"), ["1"]);
     // an alias answers and is not listed
     assert_eq!(
         strs(
             &a,
-            "//page[1] | %(a = ::href; b = ::url; c = ::in-degree; d = ::in_degree)"
+            "//page[1] | %(a = ::href; b = ::url; c = :::in-degree; d = :::in-degree)"
         ),
         [
             r#"%(a = "https://example.org/index.html"; b = "https://example.org/index.html"; c = 2; d = 2)"#

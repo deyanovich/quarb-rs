@@ -48,13 +48,13 @@ fn a_typed_column_pushes() {
     let (out, err) = qua(&dir, "/authors/*[::born > 1700]::name");
     assert_eq!(out, "Tolstoy\nTwain");
     assert!(
-        err.contains("pushdown: SELECT name FROM authors WHERE born > 1700"),
+        err.contains("pushdown: SELECT authors.name FROM authors WHERE authors.born > 1700"),
         "{err}"
     );
     let (out, err) = qua(&dir, "/authors/*[::name = 'Homer']::born");
     assert_eq!(out, "-800");
     assert!(
-        err.contains("pushdown: SELECT born FROM authors WHERE name = 'Homer'"),
+        err.contains("pushdown: SELECT authors.born FROM authors WHERE authors.name = 'Homer'"),
         "{err}"
     );
 }
@@ -119,7 +119,7 @@ fn a_comparison_the_types_would_change_scans() {
     let (_, err) = qua(&dir, "/authors/* | ::name @| max");
     assert!(err.contains("the reducer on name would"), "{err}");
     let (out, err) = qua(&dir, "/authors/* | ::born @| sum");
-    assert!(err.contains("pushdown: SELECT SUM(born)"), "{err}");
+    assert!(err.contains("pushdown: SELECT SUM(authors.born)"), "{err}");
     assert!(!out.is_empty());
 }
 
@@ -253,7 +253,7 @@ fn a_json_property_pushes_as_the_scan_answers() {
     // the string equality is pushed whole, its array branch with it
     let (_, err) = pushed("/orders/*[/data::a = 'x']::id");
     assert!(
-        err.contains("PUSHED (query)") && err.contains("json_each(data, '$.a')"),
+        err.contains("PUSHED (query)") && err.contains("json_each(orders.data, '$.a')"),
         "{err}"
     );
     // a comparison narrows, the arrays let through
@@ -367,10 +367,10 @@ fn a_reducer_after_a_glued_projection_is_pushed() {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
     for (reducer, sql) in [
-        ("sum", "SELECT SUM(days) FROM loans"),
-        ("mean", "SELECT AVG(days) FROM loans"),
-        ("min", "SELECT MIN(days) FROM loans"),
-        ("max", "SELECT MAX(days) FROM loans"),
+        ("sum", "SELECT SUM(loans.days) FROM loans"),
+        ("mean", "SELECT AVG(loans.days) FROM loans"),
+        ("min", "SELECT MIN(loans.days) FROM loans"),
+        ("max", "SELECT MAX(loans.days) FROM loans"),
         ("count", "SELECT COUNT(*) FROM loans"),
     ] {
         let glued = format!("/loans/*::days @| {reducer}");
@@ -385,7 +385,7 @@ fn a_reducer_after_a_glued_projection_is_pushed() {
     let q = "/loans/*[::book_id = 7]::days @| max";
     let (out, err) = qua(&dir, q);
     assert!(
-        err.contains("pushdown: SELECT MAX(days) FROM loans WHERE"),
+        err.contains("pushdown: SELECT MAX(loans.days) FROM loans WHERE"),
         "{err}"
     );
     assert_eq!(out, "21");
@@ -425,18 +425,18 @@ fn a_read_after_a_null_value_is_null_in_the_statement_too() {
     for (query, sql, answer) in [
         (
             "/items/*::grp | ::name",
-            "SELECT CASE WHEN grp IS NULL THEN NULL ELSE name END FROM items",
+            "SELECT CASE WHEN items.grp IS NULL THEN NULL ELSE items.name END FROM items",
             "Iliad\nOdyssey\nnull\nHamlet",
         ),
         (
             "/items/* | ::qty | ::name",
-            "SELECT CASE WHEN qty IS NULL THEN NULL ELSE name END FROM items",
+            "SELECT CASE WHEN items.qty IS NULL THEN NULL ELSE items.name END FROM items",
             "Iliad\nnull\nAnna Karenina\nHamlet",
         ),
         (
             "/items/*::grp | ::qty | ::name",
-            "SELECT CASE WHEN CASE WHEN grp IS NULL THEN NULL ELSE qty END IS NULL THEN NULL \
-             ELSE name END FROM items",
+            "SELECT CASE WHEN CASE WHEN items.grp IS NULL THEN NULL ELSE items.qty END IS NULL THEN NULL \
+             ELSE items.name END FROM items",
             "Iliad\nnull\nnull\nHamlet",
         ),
     ] {
@@ -448,14 +448,17 @@ fn a_read_after_a_null_value_is_null_in_the_statement_too() {
     // an expression around the projection reads the node, a record is
     // never null, and after a push the read is the node's: as before
     for (query, sql) in [
-        ("/items/*::grp | ::qty + 1", "SELECT (qty + 1) FROM items"),
+        (
+            "/items/*::grp | ::qty + 1",
+            "SELECT (items.qty + 1) FROM items",
+        ),
         (
             "/items/*::grp | %(n = ::name) | ::qty",
-            "SELECT qty FROM items",
+            "SELECT items.qty FROM items",
         ),
         (
             "/items/*::grp | .g(::qty) | ::name",
-            "SELECT name FROM items",
+            "SELECT items.name FROM items",
         ),
     ] {
         let (out, err) = qua(&dir, query);
@@ -500,7 +503,7 @@ fn a_sum_sqlite_answers_null_is_the_scans() {
     )
     .unwrap();
     drop(db);
-    let note = "info STATEMENT_NOT_PUSHED (query): the plan's answer was not taken (a sum came \
+    let note = "info STATEMENT_NOT_PUSHED (query): the plan's result was not taken (a sum came \
                 back NULL, which is SQLite's answer for no number and for the sum of +inf and \
                 -inf alike); scanning";
     for (query, answer) in [
@@ -515,7 +518,10 @@ fn a_sum_sqlite_answers_null_is_the_scans() {
     // a sum of numbers is the statement's, as before
     let (out, err) = qua(&dir, "/depths/*::m @| sum");
     assert_eq!(out, "4.0");
-    assert!(err.contains("pushdown: SELECT SUM(m) FROM depths"), "{err}");
+    assert!(
+        err.contains("pushdown: SELECT SUM(depths.m) FROM depths"),
+        "{err}"
+    );
 }
 
 /// A text literal that writes a quantity is a text, to the engine as
@@ -553,7 +559,7 @@ fn a_text_literal_that_writes_a_quantity_is_pushed_as_a_text() {
     let (out, err) = run("/d/*[::span = \"1h\"]::id");
     assert_eq!(out, "1");
     assert!(
-        err.contains("pushdown: SELECT id FROM d WHERE span = '1h'"),
+        err.contains("pushdown: SELECT d.id FROM d WHERE d.span = '1h'"),
         "{err}"
     );
     // beside a span the query writes the column is read, by the scan
@@ -563,7 +569,7 @@ fn a_text_literal_that_writes_a_quantity_is_pushed_as_a_text() {
     let (out, err) = run("/d/*[::day = \"2026-01-01\"]::id");
     assert_eq!(out, "1");
     assert!(
-        err.contains("pushdown: SELECT id FROM d WHERE day = '2026-01-01'"),
+        err.contains("pushdown: SELECT d.id FROM d WHERE d.day = '2026-01-01'"),
         "{err}"
     );
 }

@@ -58,7 +58,7 @@ class QuarbResult:
     def __init__(self, values, records, html=None, text=None, diagnostics=None, copy=None):
         self.values = values
         self._records = records
-        #: The table, where the answer is one table (``… | #``, ``@|
+        #: The table, where the result is one table (``… | #``, ``@|
         #: #(…)``): its rows, which know their columns and their
         #: index (:class:`quarb.Table`). ``records`` are then its
         #: rows and ``df`` the frame it is.
@@ -67,7 +67,7 @@ class QuarbResult:
             self._records = [r for r in self.table if isinstance(r, dict)]
         self.html = html
         self.text = text
-        #: The diagnostics the run raised beside its answer (spec:
+        #: The diagnostics the run raised beside its result (spec:
         #: Diagnostics): dicts with ``severity``, ``code``, ``site``
         #: and ``message``, in raising order. An error is the
         #: exception the run raised instead.
@@ -123,10 +123,10 @@ class QuarbResult:
 
     @property
     def df(self):
-        """The answer as a DataFrame: a table as the frame it is, its
+        """The result as a DataFrame: a table as the frame it is, its
         rows and its columns (an indexed table's labels the frame's
         index); a stream of records one row a record; any other
-        answer one column, ``value``."""
+        result one column, ``value``."""
         return self._frame(lambda v: v)
 
     def df_magnitudes(self):
@@ -170,7 +170,7 @@ class QuarbResult:
 
 
 def _lone_table(values):
-    """The table, where an answer is one table and nothing else."""
+    """The table, where a result is one table and nothing else."""
     if len(values) == 1 and isinstance(values[0], Table):
         return values[0]
     return None
@@ -194,28 +194,59 @@ def _human_size(n: int) -> str:
     return f"{n / 1_000_000:.1f} MB"
 
 
+def _attribute(text: str) -> str:
+    """A text as the value of an HTML attribute in double quotes:
+    ``&``, ``<``, ``>`` and both quotes escaped, and the line breaks
+    and tabs written as character references, so that the browser
+    hands the text back to the last character."""
+    import html
+
+    return (
+        html.escape(text, quote=True)
+        .replace("\r", "&#13;")
+        .replace("\n", "&#10;")
+        .replace("\t", "&#9;")
+    )
+
+
 def _copy_html(text: str, diagnostics) -> str:
     """``| copy`` in a notebook cell: the text goes to the browser's
     clipboard when the cell renders (a trusted notebook runs the
     script), and a button copies it again on a click, which every
-    browser allows; the diagnostic stands in the output's place."""
-    payload = json.dumps(text)
+    browser allows; the diagnostic stands in the output's place.
+
+    The text is data from the first character to the last: it stands
+    ONCE in the page, as the value of the button's ``data-text``
+    attribute, escaped for an attribute, and both the button and the
+    script read it from there. Neither holds a character of it. (It
+    stood in the ``onclick`` attribute and in the script as a
+    JavaScript string, escaped for neither: a text with a double
+    quote ended the attribute, so the button did nothing for any
+    text, and a text that held ``</script>`` ended the script and
+    wrote markup of its own into the notebook's page.)"""
+    import uuid
+
+    # (the script finds its button by an id made here, of hex digits)
+    button = f"quarb-copy-{uuid.uuid4().hex}"
     copied = [d for d in diagnostics if d["code"] == "COPIED"]
     line = _escape(copied[0]["message"]) if copied else "copied"
     return (
         f"<style>{TABLE_CSS}</style>\n"
         f"<div class=\"quarb-copy\" style=\"font:13px/1.4 ui-monospace,monospace\">"
-        f"<button onclick=\"navigator.clipboard.writeText({_escape(payload)})\" "
+        f"<button id=\"{button}\" data-text=\"{_attribute(text)}\" "
+        f"onclick=\"navigator.clipboard.writeText(this.dataset.text)\" "
         f"style=\"margin-right:8px\">copy</button>"
         f"<span style=\"opacity:.8\"><b>COPIED</b> <span style=\"opacity:.7\">(copy)</span> {line}</span>"
         f"</div>\n"
-        f"<script>try{{navigator.clipboard.writeText({payload});}}catch(e){{}}</script>"
+        f"<script>try{{navigator.clipboard.writeText("
+        f"document.getElementById(\"{button}\").dataset.text"
+        f");}}catch(e){{}}</script>"
         + _diagnostics_html([d for d in diagnostics if d["code"] != "COPIED"])
     )
 
 
 def _diagnostics_html(diagnostics) -> str:
-    """The diagnostics under an answer, from the engine's one renderer
+    """The diagnostics under a result, from the engine's one renderer
     (``quarb.diagnostics_html``): warnings as lines, the infos and
     debug notes behind a ⓘ ``<details>``; shown down to the info level
     in a notebook, where the stylesheet carries the block's rules."""
@@ -307,14 +338,14 @@ def _lines_result(lines: list[str]) -> QuarbResult:
 class Names:
     """A notebook's variables as the names a query reads with ``$,x``.
 
-    The user's ruling of 2026-12-01: a Python variable is read as
-    ``$,x`` unless a pushed name shadows it. The engine asks only
+    A Python variable is read as ``$,x`` unless a pushed name
+    shadows it. The engine asks only
     where the session memory holds no value under the name, and asks
     when the query reads it, so the value is the variable's as it
     stands. A missing variable is a ``KeyError``; any other exception
     is the refusal's sentence.
 
-    An earlier answer of a ``%quarb`` cell crosses as a session push
+    An earlier result of a ``%quarb`` cell crosses as a session push
     files it: one value as itself, several as their list. The table
     of outputs itself (``Out``) is refused toward ``$,_5``: it is
     keyed by cell number, and a bracket after a session read is an
@@ -344,8 +375,7 @@ class Namespace(types.ModuleType):
     """A notebook's namespace as the module the engine walks for ``py:``.
 
     A name is looked for in the namespace and then among Python's
-    builtins, as a cell resolves one (the user's ruling of
-    2026-12-01, "E2. yes"): ``| py:shout`` is the notebook's
+    builtins, as a cell resolves one: ``| py:shout`` is the notebook's
     function, ``| py:len`` the builtin where the notebook has no
     ``len`` of its own. The callee is the object itself either way,
     so one reading of its signature serves both.
@@ -373,7 +403,7 @@ class Namespace(types.ModuleType):
 
 class Session:
     """One session, as quai holds one: a set of sources under one
-    root and one memory (the user's ruling of 2026-12-01). Resident
+    root and one memory. Resident
     target sets stand beside it, each under a name of its own.
 
     The sources are one **apex mount**, a source with no name whose
@@ -429,8 +459,8 @@ class Session:
         dictionary the cells write (IPython's ``user_module``).
 
         Its variables are then read as ``$,name`` and its functions
-        are the commands ``| py:name`` (the user's rulings of
-        2026-12-01), whatever is mounted before or after.
+        are the commands ``| py:name``, whatever is mounted before
+        or after.
         """
         # The engine reaches a module by its name in sys.modules;
         # the notebook's is `__main__` there or is not there at all,
@@ -634,8 +664,8 @@ class Session:
     def mount_line(self, text: str):
         """Apply a cell or a line that is mount statements alone.
 
-        The mount statement is a line of every session (the user's
-        rulings of 2026-12-01): ``mount lib=shelf.json
+        The mount statement is a line of every session:
+        ``mount lib=shelf.json
         authors=authors.csv;``, ``mount lib=?null=NA`` to read a
         mounted source again under options (``mount ?null=NA`` for
         the one source), several statements, a closing ``;`` or
@@ -672,7 +702,7 @@ class Session:
 
     def unmount_line(self, text: str):
         """``unmount NAME …``, a line of its own: the named mounts
-        leave the session (the user's ruling of 2026-12-01). The
+        leave the session. The
         memory and the labelled cells stay; with the last one gone
         the session has no source, as one started with none, and a
         source mounted with no name is an apex mount again. An apex
@@ -710,10 +740,9 @@ class Session:
         return None
 
     def model_cell(self, text: str):
-        """Take a model cell (the user's ruling of 2026-12-02, "AS8:
-        (b)"): a cell whose first word is a statement of a model
-        other than ``def`` and ``macro``, read whole by the model's
-        parser, as ``quai --run`` reads a file's.
+        """Take a model cell: a cell whose first word is a statement
+        of a model other than ``def`` and ``macro``, read whole by the
+        model's parser, as ``quai --run`` reads a file's.
 
         Its mounts are applied together under the session's rules,
         its declarations (``unit``, ``ref``, ``node``, ``edge``, …)

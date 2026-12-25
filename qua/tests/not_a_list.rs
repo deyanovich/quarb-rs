@@ -29,11 +29,33 @@ fn fixture(tag: &str) -> PathBuf {
     dir
 }
 
+/// The command line of a run. A query that opens with an expression
+/// head reads no source, and the tool tells of one named beside it
+/// (SOURCE_UNREAD): such a query is run with none, the sources that
+/// follow it on the line left out.
+fn command_line<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let head = |a: &&str| {
+        let a = a.trim_start();
+        a.starts_with('=')
+            || ((a.starts_with("def ") || a.starts_with("macro ")) && quarb::opens_with_head(a))
+    };
+    // (an environment is no source: `sh=shell:`, `u=exec:DIR`)
+    let environment = |a: &str| a.contains("=shell:") || a.contains("=exec:");
+    match args.iter().rposition(head) {
+        Some(query) if args[query + 1..].iter().all(|a| !a.starts_with('-')) => {
+            let mut line = args[..=query].to_vec();
+            line.extend(args[query + 1..].iter().copied().filter(|a| environment(a)));
+            line
+        }
+        _ => args.to_vec(),
+    }
+}
+
 fn qua(dir: &Path, query: &str) -> (String, String, bool) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
         .env("QUARB_LOCALE", "C")
         .current_dir(dir)
-        .args([query, "b.json"])
+        .args(command_line(&[query, "b.json"]))
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -72,8 +94,8 @@ fn a_lone_value_under_a_list_command_is_told() {
         warned(&d, "= 5 | count"),
         (
             "1".to_string(),
-            "warning NOT_A_LIST (pipeline): 'count' takes a list: after the plain pipe it met \
-             one lone value (5) and read each as a list of one; the threads together are read \
+            "warning NOT_A_LIST (pipeline): 'count' takes a list: after the plain pipe it was handed \
+             a lone value (5) and read it as a list of one; the threads together are read \
              after the aggregation pipe, '@| count', and a list is handed to it as the topic, \
              '::tags | count'"
                 .to_string()
@@ -84,7 +106,7 @@ fn a_lone_value_under_a_list_command_is_told() {
     assert_eq!(out, "500 200 300");
     assert!(
         told.contains(
-            "'sum' takes a list: after the plain pipe it met 3 lone values (the first: 500)"
+            "'sum' takes a list: after the plain pipe it was handed a lone value 3 times (the first: 500)"
         ),
         "{told}"
     );
@@ -92,7 +114,7 @@ fn a_lone_value_under_a_list_command_is_told() {
     assert_eq!(out, "null null null");
     assert!(
         told.contains(
-            "'sort' takes a list: after the plain pipe it met 3 lone values (the first: /books/1)"
+            "'sort' takes a list: after the plain pipe it was handed a lone value 3 times (the first: /books/1)"
         ),
         "{told}"
     );
@@ -104,7 +126,7 @@ fn a_lone_value_under_a_list_command_is_told() {
     ] {
         let (_, told) = warned(&d, q);
         assert!(
-            told.contains(&format!("one lone value ({first})")),
+            told.contains(&format!("was handed a lone value ({first})")),
             "{q}: {told}"
         );
     }
@@ -170,7 +192,9 @@ fn a_path_that_reaches_one_node_is_no_lone_value() {
     let (out, err) = warned(&d, "/books/* | %(n = count(::title))");
     assert_eq!(out, "%(n = 1) %(n = 1) %(n = 1)");
     assert!(
-        err.contains("'count' takes a list: after the plain pipe it met 3 lone values"),
+        err.contains(
+            "'count' takes a list: after the plain pipe it was handed a lone value 3 times"
+        ),
         "{err}"
     );
 }
@@ -195,15 +219,15 @@ fn a_lone_value_read_from_a_regula_is_pointed_at_its_push() {
     );
     assert_eq!(
         err,
-        "warning NOT_A_LIST (pipeline): 'last' takes a list: read from '$.c' it met 2 lone \
-         values (the first: \"c\") and read each as a list of one; a push of one result holds \
-         the value itself, and the list view where it is pushed makes it a list whatever the \
-         count, '.c(… @| @)'"
+        "warning NOT_A_LIST (pipeline): 'last' takes a list: read from '$.c' it was handed a \
+         lone value 2 times (the first: \"c\") and read each as a list of one; a push of one \
+         result holds the value itself, and the list view where it is pushed makes it a list \
+         whatever the count, '.c(… @| @)'"
     );
     // the call form over the recall the same
     let (_, err) = warned(&d, "/books/* | .c(/tags/*::) | %(n = count($.c))");
     assert!(
-        err.contains("'count' takes a list: read from '$.c' it met 2 lone values"),
+        err.contains("'count' takes a list: read from '$.c' it was handed a lone value 2 times"),
         "{err}"
     );
     // the spelling the line names is quiet
@@ -219,17 +243,17 @@ fn a_lone_value_read_from_a_regula_is_pointed_at_its_push() {
 #[test]
 fn the_call_form_names_the_spelling_with_the_input_first() {
     let d = fixture("call");
-    // `(join("+"))` is `("+" | join)`: its answer stays, one warning
-    let (out, told) = warned(
-        &d,
-        r#"/books/* | ::title @| %(n = count; names = (join("+")))"#,
-    );
-    assert_eq!(out, r#"%(n = 3; names = "+")"#);
+    // A parenthesis that is a field of the record after the pipe is
+    // read as the aggregate push reads its body (the user's ruling of
+    // 2026-12-23, L128): `(join("+"))` there is the command over what
+    // the pipe passes, as `.all@(join("+"))` is. Until 0.80 it was
+    // `("+" | join)`, the answer "+" with this warning.
     assert_eq!(
-        told,
-        "warning NOT_A_LIST (pipeline): 'join(\"+\")' takes its first operand for its input, \
-         and \"+\" is no list: it was read as a list of one; the input stands first, \
-         'join($_; \"+\")'"
+        quiet(
+            &d,
+            r#"/books/* | ::title @| %(n = count; names = (join("+")))"#
+        ),
+        r#"%(n = 3; names = "Anna Karenina+Iliad+Odyssey")"#
     );
     // the spelling it names answers
     assert_eq!(
@@ -260,21 +284,15 @@ fn the_call_form_names_the_spelling_with_the_input_first() {
         quiet(&d, "/books/* | %(k = count(::tags); s = sum(@(1; 2)))"),
         "%(k = 2; s = 3) %(k = 1; s = 3) %(k = 1; s = 3)"
     );
-    // a refusal of what the command was left with names it too
-    let (_, err, ran) = qua(
-        &d,
-        "/books/* | .long(::pages > 250) | ::pages @|{.long} %($.long; p = (percentile(50)))",
-    );
-    assert!(!ran);
-    assert!(
-        err.contains(
-            "percentile takes a number from 0 to 100 — percentile(90); 'percentile(50)' takes \
-             its first operand for its input: the input stands first, 'percentile($_; 50)'"
-        ),
-        "{err}"
-    );
+    // A parenthesis that is a field of the fold's record is read as
+    // the aggregate push reads its body (the user's ruling of
+    // 2026-12-23, L128): `(percentile(50))` there is the command over
+    // the partition, as it is at the field's head. Until 0.80 it was
+    // refused, "'percentile(50)' takes its first operand for its
+    // input: the input stands first, 'percentile($_; 50)'".
     // the spelling it names, and the call at the field's head
     for p in [
+        "(percentile(50))",
         "(percentile($_; 50))",
         "percentile($_; 50)",
         "percentile(50)",
@@ -307,27 +325,17 @@ fn the_call_form_names_the_spelling_with_the_input_first() {
         err.contains("top needs value-expression keys, e.g. top(::age)"),
         "{err}"
     );
-    let (_, err, ran) = qua(
-        &d,
-        r#"/books/* | .t(::title) @| %(at = (join(" "; --of=$.t)))"#,
-    );
-    assert!(!ran);
-    assert!(
-        err.contains(
-            "does not hold it where '$.t' is read; every member's value is in the list \
-             '#.:t', and a reducer reads each member's by '--of=$.t'; 'join(\" \"; --of=$.t)' \
-             takes its first operand for its input: the input stands first, \
-             'join($_; \" \"; --of=$.t)'"
-        ),
-        "{err}"
-    );
     // at the field's head the reducer reads each member's as it
-    // does after the aggregation pipe
-    assert_eq!(
-        quiet(
-            &d,
-            r#"/books/* | .t(::title) @| %(at = join(" "; --of=$.t))"#
-        ),
-        r#"%(at = "Anna Karenina Iliad Odyssey")"#
-    );
+    // does after the aggregation pipe, and in a parenthesis there,
+    // which is read as the aggregate push reads its body (the user's
+    // ruling of 2026-12-23, L128). Until 0.80 the parenthesis was
+    // refused: "does not hold it where '$.t' is read ...;
+    // 'join(\" \"; --of=$.t)' takes its first operand for its input".
+    for at in [r#"join(" "; --of=$.t)"#, r#"(join(" "; --of=$.t))"#] {
+        assert_eq!(
+            quiet(&d, &format!("/books/* | .t(::title) @| %(at = {at})")),
+            r#"%(at = "Anna Karenina Iliad Odyssey")"#,
+            "{at}"
+        );
+    }
 }

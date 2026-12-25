@@ -13,7 +13,7 @@ fn read(text: &str) -> Result<MountString, String> {
 
 fn parts(text: &str) -> (Option<String>, String) {
     let m = read(text).unwrap_or_else(|e| panic!("{text}: {e}"));
-    (m.name, m.target)
+    (m.name, m.target.into_raw())
 }
 
 fn bare(target: &str) -> (Option<String>, String) {
@@ -221,7 +221,7 @@ fn a_read_string_reads_back_as_itself() {
         "https://example.org/a?b=c",
     ] {
         let once = read(text).unwrap();
-        let twice = read(&once.text()).unwrap();
+        let twice = read(&once.raw_text()).unwrap();
         assert_eq!(once, twice, "{text}");
     }
 }
@@ -258,4 +258,24 @@ fn several_strings_are_split_at_white_space_outside_quotes() {
         ["\"a \\\" b.json\"", "c"]
     );
     assert!(split_mount_strings("   ").is_empty());
+}
+
+/// A mount string prints masked and reads back as written: what a
+/// text quotes holds no secret, and what a host reads again is whole.
+#[test]
+fn a_mount_string_prints_masked_and_reads_back_whole() {
+    let m = read("db=neo4j://ada:MadeUp7@127.0.0.1:1/app?key=id").unwrap();
+    assert_eq!(m.to_string(), "db=neo4j://ada:***@127.0.0.1:1/app?key=id");
+    assert_eq!(
+        m.raw_text(),
+        "db=neo4j://ada:MadeUp7@127.0.0.1:1/app?key=id"
+    );
+    assert_eq!(format!("{m:?}").contains("MadeUp7"), false, "{m:?}");
+    // a mount string that does not read is refused with no secret
+    let refused = read("pg:host=h port=1 user=virgil password='M u 7'").unwrap_err();
+    assert!(
+        !refused.contains("M u 7") && !refused.contains("u 7"),
+        "{refused}"
+    );
+    assert!(refused.contains("password=***"), "{refused}");
 }

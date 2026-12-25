@@ -33,7 +33,7 @@ union of paths that differ in the name of their last step.
 The `following` and `preceding` axes, `@*` and the node tests
 `comment()` and `node()` are refused, and so is a path that does
 not start at the root. `--lenient` takes the nearest form where
-there is one and warns of each place where the answer can differ.
+there is one and warns of each place where the result can differ.
 Where an exact translation is known to part from XPath on some
 documents, a note on standard error says where.
 

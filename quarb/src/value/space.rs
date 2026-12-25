@@ -145,8 +145,8 @@ pub enum Value {
     /// A stretch of the UTC calendar named at a grain (spec: The
     /// Temporal Fragment): its first second and the grain. Displays
     /// as ISO-8601 at reduced precision (`1812`, `2025-10`,
-    /// `1899-10-06T14:30`). Compares as an interval; takes no part
-    /// in arithmetic.
+    /// `1899-10-06T14:30`). Compares as an interval; a calendar
+    /// offset moves it, and it takes no other part in arithmetic.
     Period {
         start: i64,
         grain: crate::period::Grain,
@@ -576,6 +576,28 @@ impl Record {
             keys: self.keys,
             declared: self.declared,
         }
+    }
+
+    /// The record with its values replaced in order, each declared
+    /// field casting its value into its type: a declared field "casts
+    /// its value on build and keeps the type" (spec: Record), so what
+    /// a command or an operator computes for it is cast or refused, as
+    /// a declared column's cell is. The refusal names the field.
+    pub(crate) fn with_values_cast(&self, values: Vec<Value>) -> Result<Record, String> {
+        let mut cast = Vec::with_capacity(values.len());
+        for (i, ((k, _), v)) in self.fields.iter().zip(values).enumerate() {
+            cast.push(match self.declaration(i) {
+                Some(ty) => cast_cell(&v, &ty).ok_or_else(|| {
+                    format!(
+                        "field '{k}' is declared {}, and the result {} does not cast to it",
+                        ty.word(),
+                        held_text(&v)
+                    )
+                })?,
+                None => v,
+            });
+        }
+        Ok(self.with_values(cast))
     }
 
     /// The record with its values replaced in order (`shift` keeps
@@ -1825,7 +1847,10 @@ impl ColumnType {
         // underscore a quantity writes, then a unit expression; that
         // the unit is one the run knows is the parser's check
         if let Some(u) = word.strip_prefix('_') {
-            return unit_shaped(u).then(|| ColumnType::Unit(u.into()));
+            // (a unit that only divides among them, `_1/s`, the
+            // ruling L89 of 2026-12-21: `<_1/s>` was refused as no
+            // type)
+            return crate::value::quantity::unit_shaped(u).then(|| ColumnType::Unit(u.into()));
         }
         // `+02:00`, `+2`, `Z`, `UTC` — the offset trait's word (ruling
         // 2026-11-10): the offset an instant is written at
@@ -1979,16 +2004,6 @@ impl Typing {
             _ => None,
         }
     }
-}
-
-/// Whether `u` is shaped as a unit expression: a unit letter (or a
-/// currency sign) first, then letters, digits and the operators of
-/// an expression (`km/h`, `m^2`).
-fn unit_shaped(u: &str) -> bool {
-    use crate::value::quantity::is_name_char;
-    u.chars().next().is_some_and(is_name_char)
-        && u.chars()
-            .all(|c| is_name_char(c) || c.is_ascii_digit() || matches!(c, '*' | '/' | '^'))
 }
 
 /// `v` under the unit trait `<_unit>` (spec: Projectors, the unit
@@ -3166,6 +3181,25 @@ impl Table {
                 outers.push(outer);
             }
         }
+        // The columns gathered into one hold single values or
+        // lists, never both (spec: The Table, "List columns": a list
+        // column "is refused by name by a consumer that needs
+        // scalars"): a list column among columns of single values is
+        // refused by its name, as `melt` refuses it. (The build
+        // coerced the gathered column to text and a list to its
+        // items in a row, `"3, 5"`, in silence: the review of
+        // 2026-12-17, commands B6.)
+        for outer in &outers {
+            let gathered = || data.iter().copied().filter(|&j| split(&h[j]).0 == *outer);
+            if gathered().any(|j| self.list_column(j) == Some(false))
+                && let Some(j) = gathered().find(|&j| self.list_column(j) == Some(true))
+            {
+                return Err(crate::stdlib::list_column_among_singles(
+                    &self.column_name(j),
+                    "the columns gathered beside it hold single values",
+                ));
+            }
+        }
         let mut header: Vec<String> = h[..self.index].to_vec();
         header.push("variable".to_string());
         let new_cols: Vec<Option<String>> = outers.clone();
@@ -3654,18 +3688,42 @@ impl Table {
         ])
     }
 
-    /// The kind, for messages: `a frame 3×2`, `an array 2×2`.
+    /// The kind, for messages: `a table 3×2`, `a matrix 2×2`, `a
+    /// headerless table 2×2` ([`Table::kind_name`]).
     pub fn kind(&self) -> String {
-        format!(
-            "{} {}×{}",
-            if self.header.is_some() {
-                "a frame"
-            } else {
-                "an array"
-            },
-            self.n_rows(),
-            self.width()
-        )
+        format!("{} {}", self.kind_name(), self.dims())
+    }
+
+    /// The rows and the columns, as a message writes them: `3×2`.
+    pub fn dims(&self) -> String {
+        format!("{}×{}", self.n_rows(), self.width())
+    }
+
+    /// The table's name in a message, by the owner's ruling of
+    /// 2026-11-10: "a table" where it has a header, the typical form;
+    /// "a matrix" where it has none and its columns are all numeric,
+    /// integer or float in any mix, or all of one other type; "a
+    /// headerless table" for any other without a header, whose
+    /// columns are typed each on its own. ("I would retire 'frame'";
+    /// "array" is retired for a table too, and stays a JSON array's
+    /// and a library's word. The messages said "a frame 3×2" and "an
+    /// array 2×2" until 0.80: the review of 2026-12-17,
+    /// commands-stdlib T2.)
+    pub fn kind_name(&self) -> &'static str {
+        if self.header.is_some() {
+            return "a table";
+        }
+        let types = self.types();
+        let numeric = |t: &ColumnType| matches!(t, ColumnType::Integer | ColumnType::Float);
+        let one_type = match types.split_first() {
+            Some((first, rest)) => types.iter().all(numeric) || rest.iter().all(|t| t == first),
+            None => false,
+        };
+        if one_type {
+            "a matrix"
+        } else {
+            "a headerless table"
+        }
     }
 
     /// Whether the table is a sample: one column and no header, the
@@ -3876,13 +3934,20 @@ impl Table {
     /// 22))` for a frame, `#(%(1; 2); %(3; 4))` for an array: every row a
     /// record, the header the one list.
     pub fn to_quarb(&self) -> String {
+        self.quarb_form(false)
+    }
+
+    /// [`to_quarb`](Self::to_quarb), and under `stored` a cell that
+    /// is a node reference as the text of its locator
+    /// ([`Value::to_quarb_stored`]).
+    fn quarb_form(&self, stored: bool) -> String {
         let mut parts: Vec<String> = Vec::with_capacity(self.n_rows() + 1);
         if let Some(h) = &self.header {
             parts.push(format!("@({})", self.header_spellings(h).join("; ")));
         }
         let sigil = if self.header.is_some() { '%' } else { '@' };
         for r in self.rows() {
-            let cells: Vec<String> = r.iter().map(|v| v.to_quarb()).collect();
+            let cells: Vec<String> = r.iter().map(|v| v.quarb_form(stored)).collect();
             parts.push(format!("{sigil}({})", cells.join("; ")));
         }
         format!("#({})", parts.join("; "))
@@ -4429,8 +4494,24 @@ impl Value {
     /// quantities in their written form. This is what `qua` prints
     /// for a record or list result — JSON is `| json` / `--json`.
     pub fn to_quarb(&self) -> String {
+        self.quarb_form(false)
+    }
+
+    /// The Quarb form of a value that is kept and read back later, a
+    /// session's stored result: [`to_quarb`](Self::to_quarb), with a
+    /// node reference at any depth as the text of its locator (spec:
+    /// Node references, "It prints as the node's locator ... and it
+    /// serializes as that text"). The printed form writes the locator
+    /// bare, and read as a query that is a path: it runs, against
+    /// whatever is mounted when it is read.
+    pub fn to_quarb_stored(&self) -> String {
+        self.quarb_form(true)
+    }
+
+    fn quarb_form(&self, stored: bool) -> String {
         match self {
             Value::Null => "null".to_string(),
+            Value::Node(n) if stored => quarb_string(&n.locator),
             Value::Str(s) => quarb_string(s),
             Value::List(l) => {
                 // Two or more records of one shape (the same keys in
@@ -4443,24 +4524,25 @@ impl Value {
                     parts.push(format!("@({})", names.join("; ")));
                     for item in l.iter() {
                         if let Value::Record(o) = item {
-                            let cells: Vec<String> = o.iter().map(|(_, v)| v.to_quarb()).collect();
+                            let cells: Vec<String> =
+                                o.iter().map(|(_, v)| v.quarb_form(stored)).collect();
                             parts.push(format!("%({})", cells.join("; ")));
                         }
                     }
                     return format!("@%({})", parts.join("; "));
                 }
-                let inner: Vec<String> = l.iter().map(Value::to_quarb).collect();
+                let inner: Vec<String> = l.iter().map(|v| v.quarb_form(stored)).collect();
                 format!("@({})", inner.join("; "))
             }
             Value::Record(o) => {
                 let inner: Vec<String> = o
                     .iter()
                     .enumerate()
-                    .map(|(i, (_, v))| format!("{} = {}", o.key_quarb(i), v.to_quarb()))
+                    .map(|(i, (_, v))| format!("{} = {}", o.key_quarb(i), v.quarb_form(stored)))
                     .collect();
                 format!("%({})", inner.join("; "))
             }
-            Value::Table(t) => t.to_quarb(),
+            Value::Table(t) => t.quarb_form(stored),
             // A library value has no Quarb form that reads back; its
             // text is the object's own display.
             Value::Projection {
@@ -4691,7 +4773,8 @@ impl Value {
     /// seconds on the line of `T`, quantities on their dimension's
     /// line by base magnitude, and text through its one reading —
     /// the text readings are disjoint by grammar), then readingless
-    /// text, then lists and records by display form. Values meeting
+    /// text, then bytes, then lists item by item and records field
+    /// by field, each item by this same order. Values meeting
     /// on one line compare by magnitude alone, so `PT1M` and `60_s`
     /// are equal, `1_km` and `1000_m` too; `60` is on another line
     /// (spec: Relations, draft 155), so `group` and `unique` keep
@@ -4778,9 +4861,29 @@ pub(crate) enum SortKey {
     Text(String),
     /// Bytes, by their octets.
     Bytes(std::sync::Arc<[u8]>),
-    /// Lists then records order after scalars, by display form.
-    ListText(String),
-    RecordText(String),
+    /// A list, after the scalars: item by item, each item by its own
+    /// key, as a tuple orders, a list before any it begins (spec:
+    /// Lists, "a list or a record is keyed item by item"; The Table,
+    /// "List columns": "orders and tells its cells apart item by
+    /// item, as a tuple does").
+    ///
+    /// (A structure was keyed by its printed text. Two lists that
+    /// `=` calls equal were two keys wherever their texts differ,
+    /// `@(1)` and `@(1.0)`, `@(1_km)` and `@(1000_m)`, an instant at
+    /// two offsets; lists of numbers ordered as texts, 100 before 9;
+    /// `--as=KIND` reached no item; and two structures that hold
+    /// different bytes of one length were one key, the placeholder
+    /// naming the length alone. The review of 2026-12-17, values W1
+    /// and B6.)
+    List(Vec<SortKey>),
+    /// A value with no parts to key by, after the lists: a node
+    /// reference by its place and its node, a table by its literal,
+    /// a library value by its identity. By the text made for each.
+    Opaque(String),
+    /// A record, last: field by field in the order written, each by
+    /// its name and then its value's key (two records of the same
+    /// fields in another order are two values to `=` and two keys).
+    Record(Vec<(String, SortKey)>),
 }
 
 impl PartialEq for SortKey {
@@ -4820,8 +4923,21 @@ impl std::hash::Hash for SortKey {
                 grain.hash(state);
             }
             SortKey::Version(v) => v.hash(state),
-            SortKey::Text(s) | SortKey::ListText(s) | SortKey::RecordText(s) => s.hash(state),
+            SortKey::Text(s) | SortKey::Opaque(s) => s.hash(state),
             SortKey::Bytes(b) => b.hash(state),
+            SortKey::List(items) => {
+                items.len().hash(state);
+                for item in items {
+                    item.hash(state);
+                }
+            }
+            SortKey::Record(fields) => {
+                fields.len().hash(state);
+                for (name, key) in fields {
+                    name.hash(state);
+                    key.hash(state);
+                }
+            }
         }
     }
 }
@@ -4848,8 +4964,9 @@ impl SortKey {
             SortKey::Version(_) => 4,
             SortKey::Text(_) => 5,
             SortKey::Bytes(_) => 6,
-            SortKey::ListText(_) => 7,
-            SortKey::RecordText(_) => 8,
+            SortKey::List(_) => 7,
+            SortKey::Opaque(_) => 8,
+            SortKey::Record(_) => 9,
         }
     }
 
@@ -4882,19 +4999,41 @@ impl SortKey {
                 // magnitude, the line breaking a tie, so the two
                 // stay unequal. (Dimension one stood after every
                 // number: `@(0.5; 5_%) | sort` left 5_% last.)
+                //
+                // The two lines that meet stand before every other
+                // line, whatever its name. (Every other pair of
+                // lines was ordered by the dimensions' text, and a
+                // dimension whose name stands before `1` there, `$/M`
+                // of a price, put the price below a ratio by name,
+                // the ratio below a number by magnitude and the
+                // number below the price by name: `@(5; 3_%; 2_$/kg)`
+                // sorted three ways by the order it was given in,
+                // where the order is total. The review of
+                // 2026-12-17, values B14.)
                 let meet = |d: &str| d.is_empty() || d == "1";
-                if meet(da) && meet(db) {
-                    magnitude().then_with(|| da.cmp(db))
-                } else {
-                    da.cmp(db).then_with(magnitude)
+                match (meet(da), meet(db)) {
+                    (true, true) => magnitude().then_with(|| da.cmp(db)),
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (false, false) => da.cmp(db).then_with(magnitude),
                 }
             }
             (Period(a, g), Period(b, h)) => a.cmp(b).then(g.cmp(h)),
             (Version(a), Version(b)) => a.cmp(b),
             (Bytes(a), Bytes(b)) => a.cmp(b),
-            (Text(a), Text(b)) | (ListText(a), ListText(b)) | (RecordText(a), RecordText(b)) => {
-                a.cmp(b)
-            }
+            (Text(a), Text(b)) | (Opaque(a), Opaque(b)) => a.cmp(b),
+            (List(a), List(b)) => a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| x.cmp_key(y))
+                .find(|o| o.is_ne())
+                .unwrap_or_else(|| a.len().cmp(&b.len())),
+            (Record(a), Record(b)) => a
+                .iter()
+                .zip(b)
+                .map(|((m, x), (n, y))| m.cmp(n).then_with(|| x.cmp_key(y)))
+                .find(|o| o.is_ne())
+                .unwrap_or_else(|| a.len().cmp(&b.len())),
             _ => self.rank().cmp(&other.rank()),
         }
     }
@@ -5458,11 +5597,11 @@ fn sort_key(v: &Value, scale: &dyn Fn(&str) -> Option<(f64, String)>) -> SortKey
             SortKey::line_of(*value, crate::value::quantity::dimension_of(base))
         }
         // A library value keys by identity: equal only to itself,
-        // ordered after lists and records.
+        // ordered after the lists ([`SortKey::Opaque`]).
         Value::Foreign(x) => {
-            SortKey::RecordText(format!("\u{0}foreign:{:p}", std::sync::Arc::as_ptr(&x.0)))
+            SortKey::Opaque(format!("\u{0}foreign:{:p}", std::sync::Arc::as_ptr(&x.0)))
         }
-        // A node reference keys by its NODE, after lists and records
+        // A node reference keys by its NODE, after the lists
         // (spec: Node references, "two references are equal when
         // they name the same node, whatever path reached it").
         // References ORDER as their nodes stand in the document
@@ -5473,20 +5612,29 @@ fn sort_key(v: &Value, scale: &dyn Fn(&str) -> Option<(f64, String)>) -> SortKey
         // every command that keys by this comparison merged the
         // references of different nodes, in silence, where `=` and a
         // fold's key told them apart. Lang's finding, 2026-11-26.)
-        Value::Node(n) => SortKey::RecordText(node_key(n)),
+        Value::Node(n) => SortKey::Opaque(node_key(n)),
         // a projection orders and equals as its bare key's text
         Value::Projection { key, .. } => sort_key(&Value::Str(key.clone()), scale),
         // a quarq orders and equals as its source text
         Value::Quarq(q) => sort_key(&Value::Str(q.source.clone()), scale),
-        // A table keys by its literal, after lists and records.
-        Value::Table(t) => SortKey::RecordText(format!("\u{0}table:{}", t.to_quarb())),
+        // A table keys by its literal, after the lists.
+        Value::Table(t) => SortKey::Opaque(format!("\u{0}table:{}", t.to_quarb())),
         Value::Str(s) => text_key(s, KEY_READING.get(), scale),
         // Bytes are not ordered by `<`; a sort still has to place
         // them, and a key still has to tell two of them apart: a
         // class of their own after the texts, by their octets.
         Value::Bytes(b) => SortKey::Bytes(b.clone()),
-        Value::List(_) => SortKey::ListText(keyed_text(v)),
-        Value::Record(_) => SortKey::RecordText(keyed_text(v)),
+        // a structure by its items, each by this same rule: a text
+        // among them is a text, a number a number, bytes their
+        // octets, a reference its node, and the reading a keyed
+        // command asked for reaches them
+        Value::List(items) => SortKey::List(items.iter().map(|i| sort_key(i, scale)).collect()),
+        Value::Record(fields) => SortKey::Record(
+            fields
+                .iter()
+                .map(|(name, field)| (name.clone(), sort_key(field, scale)))
+                .collect(),
+        ),
     }
 }
 
@@ -5523,24 +5671,6 @@ fn node_key(n: &NodeRef) -> String {
     key
 }
 
-/// The key text of a list or a record: its text, and after it the
-/// nodes of the references it holds, in order, where it holds any.
-/// Two structures that print alike and hold references to different
-/// nodes are two keys, as the references are (`%(r = $$_; ::k)`
-/// over the rows of a CSV under `@| unique`).
-fn keyed_text(v: &Value) -> String {
-    // (the output form, in which a text stands quoted: a text is a
-    // text to a key, inside a structure as outside, so `@(1; 2)` and
-    // `@(1; "2")` are two; the plain text wrote both `1, 2`)
-    let mut text = v.to_quarb();
-    let mut nodes = Vec::new();
-    nodes_in(v, &mut nodes);
-    for id in nodes {
-        text.push_str(&format!("\u{0}{id:020}"));
-    }
-    text
-}
-
 impl Value {
     /// The first node reference the value holds, at any depth of
     /// lists and records.
@@ -5551,17 +5681,6 @@ impl Value {
             Value::Record(fields) => fields.iter().find_map(|(_, f)| f.first_node()),
             _ => None,
         }
-    }
-}
-
-/// The nodes of the references `v` holds, at any depth of lists and
-/// records, in the order they stand.
-fn nodes_in(v: &Value, out: &mut Vec<u64>) {
-    match v {
-        Value::Node(n) => out.push(n.id),
-        Value::List(items) => items.iter().for_each(|i| nodes_in(i, out)),
-        Value::Record(fields) => fields.iter().for_each(|(_, f)| nodes_in(f, out)),
-        _ => {}
     }
 }
 
@@ -6065,6 +6184,104 @@ mod tests {
         );
     }
 
+    /// A list and a record are keyed item by item, each item as it
+    /// is keyed alone (spec: Lists, "a list or a record is keyed
+    /// item by item"): what `=` calls equal is one key, a text is a
+    /// text, bytes are their octets, and the order is a tuple's.
+    #[test]
+    fn a_structure_is_keyed_by_its_items() {
+        let scale = |_: &str| None;
+        let key = |v: &Value| v.sort_key_with(&scale);
+        let list = |items: Vec<Value>| Value::list(items);
+        let hash = |k: &SortKey| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            k.hash(&mut h);
+            h.finish()
+        };
+        // 1 and 1.0 are one item, as they are one value
+        let (a, b) = (
+            key(&list(vec![Value::Int(1)])),
+            key(&list(vec![Value::Float(1.0)])),
+        );
+        assert_eq!(a, b);
+        assert_eq!(hash(&a), hash(&b));
+        // -0.0 and 0.0 too, at any depth
+        assert_eq!(
+            key(&list(vec![list(vec![Value::Float(-0.0)])])),
+            key(&list(vec![list(vec![Value::Float(0.0)])]))
+        );
+        // a text is a text beside the number it writes
+        assert_ne!(
+            key(&list(vec![Value::Str("1".into())])),
+            key(&list(vec![Value::Int(1)]))
+        );
+        // and the number under the reading a keyed command asks for
+        with_key_reading(Some(KeyReading::Number), || {
+            assert_eq!(
+                key(&list(vec![Value::Str("1".into())])),
+                key(&list(vec![Value::Int(1)]))
+            )
+        });
+        // bytes of one length are told apart by their octets
+        let bytes = |b: &[u8]| Value::Bytes(std::sync::Arc::from(b));
+        assert_ne!(
+            key(&list(vec![bytes(b"abcdefgh")])),
+            key(&list(vec![bytes(b"abcdefgi")]))
+        );
+        assert_eq!(
+            key(&list(vec![bytes(b"abcdefgh")])),
+            key(&list(vec![bytes(b"abcdefgh")]))
+        );
+        // numbers order as numbers, and a list stands before any it
+        // begins
+        let mut lists = vec![
+            list(vec![Value::Int(10)]),
+            list(vec![Value::Int(9), Value::Int(5)]),
+            list(vec![Value::Int(100)]),
+            list(vec![Value::Int(9)]),
+            list(vec![]),
+        ];
+        lists.sort_by(|x, y| x.compare_with(y, &scale));
+        assert_eq!(
+            lists
+                .iter()
+                .map(Value::to_quarb)
+                .collect::<Vec<_>>()
+                .join(" "),
+            "@() @(9) @(9; 5) @(10) @(100)"
+        );
+        // a record by its fields in the order written: the name,
+        // then the value
+        let record = |fields: Vec<(&str, Value)>| {
+            Value::record(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            key(&record(vec![("a", Value::Int(2))])),
+            key(&record(vec![("a", Value::Float(2.0))]))
+        );
+        assert_ne!(
+            key(&record(vec![("a", Value::Int(1)), ("b", Value::Int(2))])),
+            key(&record(vec![("b", Value::Int(2)), ("a", Value::Int(1))]))
+        );
+        // scalars, then lists, then records
+        assert!(
+            key(&Value::Str("z".into()))
+                .cmp_key(&key(&list(vec![])))
+                .is_lt()
+        );
+        assert!(
+            key(&list(vec![Value::Str("z".into())]))
+                .cmp_key(&key(&record(vec![("a", Value::Null)])))
+                .is_lt()
+        );
+    }
+
     #[test]
     fn json_rendering() {
         let obj = Value::record(vec![
@@ -6126,10 +6343,20 @@ fn stands_plain(text: &str) -> bool {
 /// a copy, and a quote or a backslash in a name had been written as
 /// it stood by both).
 pub fn quote_name(name: &str) -> String {
+    // Bare where a bare step spells the name, which the lexer and
+    // the parser are asked ([`crate::bare_step_spells`]), as the
+    // engine's own writer of a path asks them. (The characters alone
+    // were looked at, and a name of letters, digits, `.`, `-` and
+    // `_` is not always one a bare step reads as itself: `a--b` is an
+    // edge step, `..` the parent, `_` and `-` alone no name. So
+    // `jq2quarb '.["a--b"]'` wrote `/a--b::`, which answers nothing
+    // and says nothing, and `.["_"]` a query that does not parse.
+    // The review of 2026-12-17, bridges-sql B-N1.)
     let bare = !name.is_empty()
         && name
             .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && (name.chars().all(char::is_alphanumeric) || crate::bare_step_spells(name));
     if bare {
         name.to_string()
     } else if !name.contains('\'') && stands_plain(name) {

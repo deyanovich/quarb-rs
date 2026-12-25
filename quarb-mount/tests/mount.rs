@@ -1,6 +1,6 @@
 //! End-to-end tests: one query spanning several mounted documents.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_csv::CsvAdapter;
 use quarb_json::JsonAdapter;
 use quarb_mount::{Mount, MountAdapter, Shared};
@@ -62,7 +62,7 @@ fn cross_document_join() {
 /// (`a --knows--> b` with `since = 2016`). Nodes: root 0, a 1, b 2.
 struct Graph;
 
-impl AstAdapter for Graph {
+impl ArborAdapter for Graph {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -159,14 +159,14 @@ fn mount_fills_provenance_source() {
     // The path is the node's under the mount, with the ordinal where
     // a name repeats, and the line is the locator: the two together.
     assert_eq!(values("/people/row[1]:path"), vec!["/row[1]"]);
-    assert_eq!(values("/people/row[1]:provenance"), vec!["?/people/row[1]"]);
-    assert_eq!(values("/cities:provenance"), vec!["?/cities"]);
+    assert_eq!(values("/people/row[1]:provenance"), vec!["?people:/row[1]"]);
+    assert_eq!(values("/cities:provenance"), vec!["?cities:/"]);
 
     // The mount's name stands whatever source an adapter names: the
     // source has one meaning, and what an adapter says is the data's
     // own claim.
     struct Sourced;
-    impl AstAdapter for Sourced {
+    impl ArborAdapter for Sourced {
         fn root(&self) -> NodeId {
             NodeId(0)
         }
@@ -217,7 +217,7 @@ fn mount_fills_provenance_source() {
 #[test]
 fn a_path_the_adapter_says_is_kept_under_the_mount() {
     struct Placed;
-    impl AstAdapter for Placed {
+    impl ArborAdapter for Placed {
         fn root(&self) -> NodeId {
             NodeId(0)
         }
@@ -256,7 +256,7 @@ fn a_path_the_adapter_says_is_kept_under_the_mount() {
     );
     assert_eq!(
         values("/s/entry:provenance"),
-        vec!["?/s/entry[1]", "?/s/entry[2]", "?/s/entry[3]"]
+        vec!["?s:/entry[1]", "?s:/entry[2]", "?s:/entry[3]"]
     );
     // the source is the mount's all the same
     assert_eq!(values("/s/entry[3]:source"), vec!["s"]);
@@ -284,7 +284,7 @@ fn too_many_mounts_are_refused() {
 /// A source declaring a graph over its pages with a stored measure.
 struct Declaring;
 
-impl AstAdapter for Declaring {
+impl ArborAdapter for Declaring {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -370,4 +370,176 @@ fn declared_graphs_read_through_a_mount() {
         _ => panic!(),
     };
     assert_eq!(vs, vec![Value::Float(0.25), Value::Float(0.75)]);
+}
+
+/// Every method of the adapter's trait is answered here for the
+/// mounted sources but those named: the catalogue of metadata keys
+/// is read through `metadata_keys`, which goes to the mount that
+/// holds the node; and the two that say a node was made from a value
+/// and from which origins (`elevated`, `elevated_from`) are a
+/// model's, which stands over the mounts and is mounted under none.
+/// A method added to the trait fails this test until it is
+/// forwarded, or named here with its reason.
+#[test]
+fn every_method_of_the_trait_is_forwarded() {
+    assert_eq!(
+        quarb::adapter::methods_left_to_defaults(
+            include_str!("../src/lib.rs"),
+            "impl ArborAdapter for MountAdapter {"
+        ),
+        ["metadata_catalogue", "elevated", "elevated_from"]
+    );
+}
+
+/// A square lattice of cells under the root, each linked to the cell
+/// at its right (`r`) and to the one below (`d`), the two labels
+/// promised acyclic: every cell off the first row and column is
+/// reached by many histories.
+struct Lattice(u64);
+
+impl ArborAdapter for Lattice {
+    fn root(&self) -> NodeId {
+        NodeId(0)
+    }
+    fn children(&self, node: NodeId) -> Vec<NodeId> {
+        if node.0 == 0 {
+            (1..=self.0 * self.0).map(NodeId).collect()
+        } else {
+            Vec::new()
+        }
+    }
+    fn name(&self, node: NodeId) -> Option<String> {
+        (node.0 > 0).then(|| format!("c{}", node.0))
+    }
+    fn parent(&self, node: NodeId) -> Option<NodeId> {
+        (node.0 > 0).then_some(NodeId(0))
+    }
+    fn links(&self, node: NodeId) -> Vec<(String, NodeId)> {
+        if node.0 == 0 {
+            return Vec::new();
+        }
+        let (at, side) = (node.0 - 1, self.0);
+        let mut out = Vec::new();
+        if at % side + 1 < side {
+            out.push(("r".to_string(), NodeId(node.0 + 1)));
+        }
+        if at / side + 1 < side {
+            out.push(("d".to_string(), NodeId(node.0 + side)));
+        }
+        out
+    }
+    fn acyclic_link(&self, _node: NodeId, label: &str) -> Option<String> {
+        matches!(label, "r" | "d").then(|| "the lattice (a link leads right or down)".to_string())
+    }
+}
+
+/// A source's promise about its own links holds under its mount's
+/// name (spec: Model Files, Acyclic links). The walk to the far
+/// corner of the lattice folds by node under it; history by history
+/// 705,432 walks lead there, and the frontier bound refuses the walk
+/// long before. The source mounted beside the lattice is promised
+/// nothing.
+#[test]
+fn a_mounted_sources_promise_is_kept() {
+    let a = MountAdapter::new(vec![
+        Mount {
+            name: "grid".into(),
+            target: None,
+            adapter: Box::new(Lattice(12)),
+        },
+        Mount {
+            name: "cities".into(),
+            target: None,
+            adapter: Box::new(JsonAdapter::parse(r#"{"city": "Paris"}"#).unwrap()),
+        },
+    ]);
+    let far = match quarb::run("/grid/c1(->r|->d){22} @| collapse | :name", &a).unwrap() {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+        quarb::QueryResult::Nodes(_) => panic!("expected values"),
+    };
+    assert_eq!(far, ["c144"]);
+    let mounts = a.children(a.root());
+    let cell = a.children(mounts[0])[0];
+    assert!(a.acyclic_link(cell, "r").is_some());
+    assert_eq!(a.acyclic_link(cell, "up"), None);
+    assert_eq!(a.acyclic_link(mounts[1], "r"), None);
+    assert_eq!(a.acyclic_link(a.root(), "r"), None);
+}
+
+static HINTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A source that withholds a property and a table from its caller,
+/// declares a leaf's notation, sets its own graph bound and counts
+/// the hint of a frontier's reads.
+struct Guarded;
+
+impl ArborAdapter for Guarded {
+    fn root(&self) -> NodeId {
+        NodeId(0)
+    }
+    fn children(&self, node: NodeId) -> Vec<NodeId> {
+        if node.0 == 0 {
+            vec![NodeId(1)]
+        } else {
+            Vec::new()
+        }
+    }
+    fn name(&self, node: NodeId) -> Option<String> {
+        (node.0 == 1).then(|| "row".to_string())
+    }
+    fn property_withheld(&self, node: NodeId, name: &str) -> bool {
+        node.0 == 1 && name == "salary"
+    }
+    fn withheld_properties(&self) -> Vec<String> {
+        vec!["salary".to_string()]
+    }
+    fn nodes_withheld(&self) -> bool {
+        true
+    }
+    fn graph_bound(&self) -> usize {
+        20_000_000
+    }
+    fn declared_notation(&self, node: NodeId) -> Option<String> {
+        (node.0 == 1).then(|| "json".to_string())
+    }
+    fn prefetch_properties(&self, nodes: &[NodeId], names: &[&str]) {
+        HINTED.store(
+            nodes.len() * 10 + names.len(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+}
+
+/// What a source says of itself and of its nodes is said under its
+/// mount's name too: what it withholds (spec: omitted data), its
+/// graph bound, a leaf's declared notation, and the hint of a
+/// frontier's reads, which each mount is handed for its own nodes.
+#[test]
+fn a_mounted_sources_own_word_is_kept() {
+    let a = MountAdapter::new(vec![
+        Mount {
+            name: "staff".into(),
+            target: None,
+            adapter: Box::new(Guarded),
+        },
+        Mount {
+            name: "cities".into(),
+            target: None,
+            adapter: Box::new(JsonAdapter::parse(r#"{"city": "Paris"}"#).unwrap()),
+        },
+    ]);
+    let mounts = a.children(a.root());
+    let row = a.children(mounts[0])[0];
+    let city = a.children(mounts[1])[0];
+    assert!(a.property_withheld(row, "salary"));
+    assert!(!a.property_withheld(row, "name"));
+    assert!(!a.property_withheld(city, "salary"));
+    assert!(!a.property_withheld(a.root(), "salary"));
+    assert_eq!(a.withheld_properties(), ["salary"]);
+    assert!(a.nodes_withheld());
+    assert_eq!(a.graph_bound(), 20_000_000);
+    assert_eq!(a.declared_notation(row).as_deref(), Some("json"));
+    assert_eq!(a.declared_notation(city), None);
+    a.prefetch_properties(&[row, city, a.root()], &["name", "salary"]);
+    assert_eq!(HINTED.load(std::sync::atomic::Ordering::SeqCst), 12);
 }

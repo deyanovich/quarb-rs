@@ -2,7 +2,7 @@
 //! of the source — and nothing else. A name that is neither is
 //! refused when the model is checked, never left to resolve nothing.
 
-use quarb::AstAdapter as _;
+use quarb::ArborAdapter as _;
 use quarb_json::JsonAdapter;
 use quarb_model::{ModelAdapter, parse_model};
 

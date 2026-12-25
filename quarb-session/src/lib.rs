@@ -69,6 +69,15 @@ impl MountSpec {
             path: std::path::PathBuf::from(arg),
         }
     }
+
+    /// The mount as it is written, `NAME=TARGET` or the target
+    /// alone: what a source that does not open is named by.
+    pub fn written(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{name}={}", self.path.display()),
+            None => self.path.display().to_string(),
+        }
+    }
 }
 pub use local::LocalExecutor;
 /// The rules of mounting in a live session, the engine's own: one
@@ -192,6 +201,14 @@ pub trait Executor {
     fn origins_at_stake(&self) -> bool {
         false
     }
+
+    /// Whether the session holds its lines to a budget: told by the
+    /// session where one is set or lifted, and where an executor
+    /// takes another's place. An executor that sends a line's
+    /// statement to its source ahead of the engine sends none under a
+    /// budget, which prices the engine's plan of the line. Nothing
+    /// by default.
+    fn set_budgeted(&self, _budgeted: bool) {}
 
     /// The unresolved external references the last `run` recorded:
     /// identifiers (URLs, for html) of documents queries referenced

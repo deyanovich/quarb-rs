@@ -92,30 +92,42 @@ fn written(dir: &Path) -> Vec<String> {
 }
 
 /// The table of mounts as it is written beside a layer: the mounts
-/// and the query first, the build's own version between, and the
-/// run's settings last.
-fn holds_the_mounts(dir: &Path, name: &str, query: &str) {
+/// and the query first, the build's own version between, the run's
+/// settings, the file digest of each source that is a file, the
+/// SHA-256 of the file's bytes, hashed here, and last the seal: the
+/// digests of the two files the run wrote, the provenance layer's
+/// (`layer`) and the saved result's (`saved`), as the engine's own
+/// reader of a file hashes them (until 0.80 the file ended with the
+/// settings).
+fn holds_the_mounts(dir: &Path, name: &str, query: &str, layer: &str, saved: &str) {
     let meta = text(dir, name);
     let opens = format!(
         "{{\"mounts\": {{\"books\": \"books.csv\"}}, \"query\": \"{query}\", \"engine\": \""
     );
     assert!(meta.starts_with(&opens), "{name}: {meta}");
-    assert!(
-        meta.trim_end()
-            .ends_with("\"origins\": 8, \"reproducible\": true}"),
-        "{name}: {meta}"
+    let closes = format!(
+        "\"origins\": 8, \"reproducible\": true, \
+         \"file-digests\": {{\"books\": \"{}\"}}, \
+         \"provenance-digest\": \"{}\", \"result-digest\": \"{}\"}}",
+        quarb::sha256_hex(BOOKS.as_bytes()),
+        quarb::file_digest(&dir.join(layer)).unwrap(),
+        quarb::file_digest(&dir.join(saved)).unwrap(),
     );
+    assert!(meta.trim_end().ends_with(&closes), "{name}: {meta}");
 }
 
 const ROWS: &str = "/books/row[3..4] | %(::title; ::year)";
 const M: &str = "books=books.csv";
 
-/// An entry of the layer as a `.json` file holds it, a record of the
-/// ten keys.
+/// An entry of the provenance layer as a `.json` file holds it, a
+/// record of the thirteen keys (ten until 0.80, which had no digest):
+/// a digest is null where no switch of the run asked for it.
 fn entry(row: usize, field: &str) -> String {
     format!(
         "{{\"source\": \"books\", \"path\": \"/row[{row}]\", \"field\": {field}, \
-         \"instant\": null, \"instant-from\": null, \"dpid\": null, \"claim\": null, \
+         \"instant\": null, \"instant-from\": null, \"dpid\": null, \
+         \"node-digest\": null, \"ancestry-digest\": null, \
+         \"subtree-digest\": null, \"claim\": null, \
          \"count\": null, \"at-most\": null, \"query\": null}}"
     )
 }
@@ -151,7 +163,13 @@ fn a_json_save_has_its_layer_beside_it() {
             entry(4, "\"year\""),
         )
     );
-    holds_the_mounts(&d, "out.prov.json.meta.json", ROWS);
+    holds_the_mounts(
+        &d,
+        "out.prov.json.meta.json",
+        ROWS,
+        "out.prov.json",
+        "out.json",
+    );
     // a plain run saves the same answer
     saved(
         &d,
@@ -192,7 +210,7 @@ fn a_sqlite_save_has_its_layer_as_lines() {
         written(&d),
         ["out.db", "out.prov.db", "out.prov.db.meta.json"]
     );
-    holds_the_mounts(&d, "out.prov.db.meta.json", ROWS);
+    holds_the_mounts(&d, "out.prov.db.meta.json", ROWS, "out.prov.db", "out.db");
     assert_eq!(
         answer(&d, &["/a/result/* | %(::title; ::year)", "a=out.db"]),
         "%(title = \"The Adventures of Tom Sawyer\"; year = \"1876\")\n\
@@ -200,8 +218,8 @@ fn a_sqlite_save_has_its_layer_as_lines() {
     );
     assert_eq!(
         answer(&d, &["/p/result/* | %(::title; ::year)", "p=out.prov.db"]),
-        "%(title = \"?/books/row[3]::title\"; year = \"?/books/row[3]::year\")\n\
-         %(title = \"?/books/row[4]::title\"; year = \"?/books/row[4]::year\")"
+        "%(title = \"?books:/row[3]::title\"; year = \"?books:/row[3]::year\")\n\
+         %(title = \"?books:/row[4]::title\"; year = \"?books:/row[4]::year\")"
     );
     saved(
         &d,
@@ -218,7 +236,7 @@ fn a_sqlite_save_has_its_layer_as_lines() {
     );
     assert_eq!(
         answer(&d, &["/p/first/*::title", "p=out.prov.db"]),
-        "?/books/row[1]::title"
+        "?books:/row[1]::title"
     );
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -271,7 +289,7 @@ fn the_layers_name_is_built_from_the_saved_files() {
     // lines beside an answer saved as JSON
     assert_eq!(
         answer(&d, &["/p/result/*[2]::year", "p=layer.db"]),
-        "?/books/row[4]::year"
+        "?books:/row[4]::year"
     );
     // `--prov-meta` names the sidecar elsewhere
     saved(
@@ -286,7 +304,7 @@ fn the_layers_name_is_built_from_the_saved_files() {
         ],
         "saved 2 row(s) to meta.json\nsaved the provenance to meta.prov.json",
     );
-    holds_the_mounts(&d, "run.meta", ROWS);
+    holds_the_mounts(&d, "run.meta", ROWS, "meta.prov.json", "meta.json");
     assert!(!d.join("meta.prov.json.meta.json").exists());
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -373,7 +391,7 @@ fn a_file_that_stands_is_refused_before_anything_is_written() {
     refused(
         &d,
         &["--prov", "--save", "out.json", ROWS, M],
-        "Error: out.prov.json already exists (refusing to overwrite)",
+        "error REFUSED (save): refused: out.prov.json already exists: --overwrite replaces it",
     );
     assert_eq!(written(&d), ["out.prov.json"]);
     // both stand: the answer's is told
@@ -381,7 +399,7 @@ fn a_file_that_stands_is_refused_before_anything_is_written() {
     refused(
         &d,
         &["--prov", "--save", "out.json", ROWS, M],
-        "Error: out.json already exists (refusing to overwrite)",
+        "error REFUSED (save): refused: out.json already exists: --overwrite replaces it",
     );
     assert_eq!(text(&d, "out.json"), "[]\n");
     assert_eq!(text(&d, "out.prov.json"), "[]\n");
@@ -395,7 +413,7 @@ fn a_file_that_stands_is_refused_before_anything_is_written() {
     refused(
         &d,
         &["--prov", "--save", "tab.db", ROWS, M],
-        "Error: table 'result' already exists in tab.prov.db (refusing to overwrite)",
+        "error REFUSED (save): refused: table 'result' already exists in tab.prov.db: --overwrite replaces it, and --as NAME saves beside it",
     );
     assert!(!d.join("tab.db").exists());
     // the table's name is the pair's: another name is saved
@@ -407,7 +425,53 @@ fn a_file_that_stands_is_refused_before_anything_is_written() {
     refused(
         &d,
         &["--prov", "--save", "tab.db", "--as", "other", ROWS, M],
-        "Error: table 'other' already exists in tab.db (refusing to overwrite)",
+        "error REFUSED (save): refused: table 'other' already exists in tab.db: --overwrite replaces it, and --as NAME saves beside it",
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What stands in the layer's place and is no database is in the way
+/// as a table of the same name is, and is told before anything is
+/// written: a file that is none, a directory. The check ahead passed
+/// both as a name not taken, so the answer was written, the run
+/// failed on the layer with status 1, and the second try was refused
+/// for the half the first had written (the review of 2026-12-17,
+/// frontends B12).
+#[test]
+fn what_is_no_database_is_refused_before_anything_is_written() {
+    let d = fixture("no-database");
+    std::fs::write(d.join("out.prov.db"), "not a database\n").unwrap();
+    for _ in 0..2 {
+        let (out, err, ok) = qua(&d, &["--prov", "--save", "out.db", ROWS, M]);
+        assert!(!ok && out.is_empty(), "{out}");
+        assert!(
+            err.starts_with(
+                "error REFUSED (save): refused: out.prov.db stands and is no SQLite database to \
+                 save into ("
+            ),
+            "{err}"
+        );
+        assert_eq!(written(&d), ["out.prov.db"]);
+    }
+    assert_eq!(text(&d, "out.prov.db"), "not a database\n");
+    // the layer's name taken by a directory
+    std::fs::create_dir(d.join("dir.prov.db")).unwrap();
+    let (out, err, ok) = qua(&d, &["--prov", "--save", "dir.db", ROWS, M]);
+    assert!(!ok && out.is_empty(), "{out}");
+    assert!(
+        err.starts_with(
+            "error REFUSED (save): refused: dir.prov.db stands and is no SQLite database to \
+             save into ("
+        ),
+        "{err}"
+    );
+    assert!(!d.join("dir.db").exists());
+    // an empty file is a database with no table: the pair is saved
+    std::fs::write(d.join("new.prov.db"), "").unwrap();
+    saved(
+        &d,
+        &["--prov", "--save", "new.db", ROWS, M],
+        "saved 2 row(s) to new.db\nsaved the provenance to new.prov.db",
     );
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -424,21 +488,26 @@ fn what_the_save_refuses_under_the_layer() {
             &d,
             &["--prov", "--save", name, ROWS, M],
             &format!(
-                "Error: --save {name}: the provenance of a save of files is not written yet: \
-                 save the files without --prov, or the answer as a .json file or a SQLite table"
+                "error REFUSED (save): refused: --save {name}: the provenance of a save of \
+                 files is not written yet: \
+                 save the files without --prov, or the result as a .json, .csv or .tsv file or \
+                 a SQLite table"
             ),
         );
     }
     refused(
         &d,
         &["--prov=layer.zip", "--save", "out.json", ROWS, M],
-        "Error: --prov=layer.zip: beside a saved answer the layer is saved as the answer is, \
-         in a .json file or a SQLite table, and this name is an archive's or a directory's",
+        "error REFUSED (save): refused: --prov=layer.zip: beside a saved result the provenance \
+         layer is saved as the result is, \
+         in a .json, .csv or .tsv file or a SQLite table, and this name is an archive's or a \
+         directory's",
     );
     refused(
         &d,
         &["--prov=out.json", "--save", "out.json", ROWS, M],
-        "Error: --prov=out.json: the layer's file is the saved file itself: name another, or \
+        "error REFUSED (save): refused: --prov=out.json: the provenance layer's file is the \
+         saved file itself: name another, or \
          leave the name to the save (--prov alone)",
     );
     let (out, err, ok) = qua(&d, &["--prov-fd=3", "--save", "out.json", ROWS, M]);

@@ -113,6 +113,15 @@ fn under_one_nothing_on_the_network_is_reached() {
     // priced before it is opened: refused all the same
     let err = refused("1", &[], &["--plan", "/*", "postgres://localhost/app"]);
     assert!(err.contains("QUARB_OFFLINE=1 is set"), "{err}");
+    // the line whole: the switch's refusal is the run's own, REFUSED
+    // at the mount (the user's ruling of 2026-12-23 on L114; it
+    // printed with no code, "Error: https://example.org/shelf.json:
+    // QUARB_OFFLINE=...")
+    assert_eq!(
+        refused("localhost", &[], &["/*", "https://example.org/shelf.json"]).trim_end(),
+        "error REFUSED (mount): refused: https://example.org/shelf.json: QUARB_OFFLINE=localhost \
+         is set, and example.org is not this machine (localhost, 127.0.0.0/8 and ::1 are)"
+    );
 }
 
 #[test]

@@ -24,7 +24,7 @@ fn the_refusal_names_the_likelier_spelling_first() {
     assert!(
         e.contains(
             "after '@|' 'melt' may answer several threads, and a bracket reads inside one \
-             value: read inside each answer with '@| melt(:k) | $_[..3]', or select the \
+             value: read inside each result with '@| melt(:k) | $_[..3]', or select the \
              threads with '@| melt(:k) @| [..3]'"
         ),
         "{e}"
@@ -33,7 +33,7 @@ fn the_refusal_names_the_likelier_spelling_first() {
     assert!(
         e.contains(
             "after '@|' 'sort' may answer several threads, and a bracket reads inside one \
-             value: select the threads with '@| sort @| [..3]', or read inside each answer \
+             value: select the threads with '@| sort @| [..3]', or read inside each result \
              with '@| sort | $_[..3]'"
         ),
         "{e}"
@@ -42,7 +42,7 @@ fn the_refusal_names_the_likelier_spelling_first() {
     assert!(
         e.contains(
             "after '@|' 'top' answers threads, and a bracket reads inside one value: select \
-             the threads with '@| top(2; ::) @| [..1]', or read inside each answer with \
+             the threads with '@| top(2; ::) @| [..1]', or read inside each result with \
              '@| top(2; ::) | $_[..1]'"
         ),
         "{e}"

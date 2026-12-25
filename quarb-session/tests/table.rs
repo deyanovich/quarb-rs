@@ -29,10 +29,14 @@ fn a_table_result_carries_the_grid_and_the_text() {
         "{html}"
     );
     assert_eq!(cells.len(), 1);
+    // (the text is the grid `pretty` draws everywhere, a numeric
+    // column to the right: the session drew the plain grid, every
+    // column to the left, and read none of the command's options;
+    // the backlog's WI139)
     let text = cells[0].display();
-    assert!(
-        text.starts_with("t              p\n-------------  --\nAnna Karenina  25"),
-        "{text}"
+    assert_eq!(
+        text,
+        "t               p\n-------------  --\nAnna Karenina  25\nIliad          18"
     );
     // Everything else stays text.
     let (cells, html) = s.eval_table("/books/*/title::").unwrap();

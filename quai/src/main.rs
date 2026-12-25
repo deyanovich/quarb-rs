@@ -207,15 +207,9 @@ fn is_schemed(s: &str) -> bool {
 /// `kafka:`, `neo4j://`, …).
 fn build_doc(spec: &MountSpec, opts: &Options) -> Result<(Doc, bool)> {
     let schemed = is_schemed(&spec.path.to_string_lossy());
-    Ok((Doc::open(&spec.path, opts)?, schemed))
-}
-
-/// Build the in-process executor over the current mount specs plus
-/// any `:follow`-fetched documents, the `--model` view reapplied.
-/// A fresh session memory at the command line's diagnostics level:
-/// what every executor the session builds starts from.
-fn seeded_memory(remount: &Remount) -> quarb::SessionMemory {
-    remount.memory.clone()
+    // (a source that does not open is told under its code, the
+    // mount named as it is written: `Doc::open_spec`)
+    Ok((Doc::open_spec(spec, opts)?, schemed))
 }
 
 /// The paint of each stream, decided once from `--color`: the
@@ -271,16 +265,18 @@ impl Refusal for anyhow::Error {
     fn told(&self) -> String {
         // the engine's line, a host's context in front of the
         // message: the one teller every host tells by
+        // (Whatever is told passes through the mask once more: the
+        // engine's error is masked where it is made, and the context
+        // a host lays in front of it and the words of an adapter's
+        // driver are not.)
         if let Some(line) = quarb::diagnostic::told(self.as_ref()) {
-            return after_error(line);
+            return after_error(quarb::target::masked(&line).into_owned());
         }
         // a line `qua` told already, code and all (the daemon's
         // executor hands it on): its first word is the session's
         // own, and was printed twice
-        // (a target quoted by an error that did not know it for
-        // one keeps no password)
         let text = format!("{self:#}");
-        let text = quarb::target::passwords_masked(&text);
+        let text = quarb::target::masked(&text);
         match text.strip_prefix("error") {
             Some(rest) if rest.starts_with(' ') => rest.to_string(),
             _ => format!(": {text}"),
@@ -288,15 +284,15 @@ impl Refusal for anyhow::Error {
     }
     fn told_top(&self) -> String {
         match quarb::diagnostic::told(self.as_ref()) {
-            Some(line) => after_error(line),
-            None => format!(": {}", quarb::target::passwords_masked(&self.to_string())),
+            Some(line) => after_error(quarb::target::masked(&line).into_owned()),
+            None => format!(": {}", quarb::target::masked(&self.to_string())),
         }
     }
 }
 
 impl Refusal for String {
     fn told(&self) -> String {
-        format!(": {self}")
+        format!(": {}", quarb::target::masked(self))
     }
 }
 
@@ -318,6 +314,13 @@ fn cli_level(cli: &Cli) -> Result<quarb::Severity> {
     qua::level_asked(&cli.diagnostics, cli.info, cli.debug)
 }
 
+/// Build the in-process executor over the current mount specs plus
+/// any `:follow`-fetched documents, the `--model` view reapplied. It
+/// is handed the session's one memory ([`Remount::memory`]), so what
+/// the session pushed and the level it set outlive a remount. (A
+/// wrapper of one expression, `seeded_memory`, stood between, under
+/// these lines and under "a fresh session memory", which it had
+/// ceased to make. The review of 2026-12-17, frontends D1.)
 fn local_executor(remount: &Remount) -> Result<Box<LocalExecutor>> {
     // No source at all: the calculator session — a bare root for
     // expression-headed lines (`= expr`; spec: The Expression
@@ -329,7 +332,7 @@ fn local_executor(remount: &Remount) -> Result<Box<LocalExecutor>> {
                 .with_environments(remount.environments.clone())
                 .with_libraries(remount.libraries.clone())
                 .with_model(remount.model.clone())
-                .with_session(seeded_memory(remount)),
+                .with_session(remount.memory.clone()),
         ));
     }
     let mut schemed = false;
@@ -344,17 +347,19 @@ fn local_executor(remount: &Remount) -> Result<Box<LocalExecutor>> {
             for spec in many {
                 let (doc, sch) = build_doc(spec, &remount.opts)?;
                 schemed |= sch;
+                // The opener's rule names a source with no name,
+                // as the session's own mount line does: its file's
+                // stem, the readings in front and the options set
+                // aside. A URL and a source's own scheme
+                // (`kafka:topic`) give no file's name, and need one
+                // written. (Every word before a colon was taken for
+                // a scheme, so `text:proem.txt` was refused here and
+                // mounted at `/proem` by `mount text:proem.txt`; and
+                // the stem was the whole string's, so
+                // `t.csv?null=N.A` stood at `/t.csv?null=N`. The
+                // review of 2026-12-17, frontends B6.)
                 let name = spec.name.clone().unwrap_or_else(|| {
-                    if sch {
-                        // A scheme target has no useful file stem;
-                        // require an explicit mount name.
-                        String::new()
-                    } else {
-                        spec.path
-                            .file_stem()
-                            .map(|x| x.to_string_lossy().into_owned())
-                            .unwrap_or_default()
-                    }
+                    default_name(&spec.path.to_string_lossy()).unwrap_or_default()
                 });
                 if name.is_empty() {
                     anyhow::bail!(
@@ -392,13 +397,23 @@ fn local_executor(remount: &Remount) -> Result<Box<LocalExecutor>> {
     // re-fetched: those sessions read the standing snapshot for
     // both &N and &N!.
     if schemed || !remount.web.is_empty() {
+        // (one source of a scheme of its own, mounted alone: the
+        // name a provenance gives it, which an executor that cannot
+        // read its source again does not make itself)
+        let apex = match (remount.specs.as_slice(), remount.web.is_empty()) {
+            ([one], true) if one.name.is_none() => {
+                Some(quarb::target::source_name(&one.path.display().to_string()))
+            }
+            _ => None,
+        };
         return Ok(Box::new(
             LocalExecutor::new(doc, remount.now, remount.allow_shell)
+                .with_apex_source(apex)
                 .with_model(remount.model.clone())
                 .with_url_roots(roots)
                 .with_environments(remount.environments.clone())
                 .with_libraries(remount.libraries.clone())
-                .with_session(seeded_memory(remount)),
+                .with_session(remount.memory.clone()),
         ));
     }
     Ok(Box::new(
@@ -412,7 +427,7 @@ fn local_executor(remount: &Remount) -> Result<Box<LocalExecutor>> {
         .with_environments(remount.environments.clone())
         .with_model(remount.model.clone())
         .with_libraries(remount.libraries.clone())
-        .with_session(seeded_memory(remount)),
+        .with_session(remount.memory.clone()),
     ))
 }
 
@@ -422,13 +437,19 @@ fn local_executor(remount: &Remount) -> Result<Box<LocalExecutor>> {
 /// failure of the start is the runtime's `Error: …` with its causes.
 fn main() -> Result<()> {
     let r = run();
-    if let Err(e) = &r
-        && quarb::diagnostic::told(e.as_ref()).is_some()
-    {
-        eprintln!("{}{}", error_prefix(), e.told_top());
+    if let Err(e) = &r {
+        if quarb::diagnostic::told(e.as_ref()).is_some() {
+            eprintln!("{}{}", error_prefix(), e.told_top());
+        } else {
+            // the runtime's own layout, `Error: …` with its causes,
+            // through the mask (handed to the runtime as it was, a
+            // target that no opener took was printed whole: `quai
+            // 'host=… password=…'` printed the password)
+            eprintln!("Error: {}", quarb::target::masked(&format!("{e:?}")));
+        }
         std::process::exit(1);
     }
-    r
+    Ok(())
 }
 
 fn run() -> Result<()> {
@@ -503,6 +524,18 @@ fn run() -> Result<()> {
     if cli.paths.is_empty() && cli.daemon {
         anyhow::bail!("--daemon needs at least one source (a directory, a document, or git:PATH)");
     }
+    // A budget holds a line to its plan, and a session through a
+    // daemon does not plan (the daemon runs the line where it
+    // stands): the pair is refused once, here. (The session started
+    // and refused every line, "this session's executor does not
+    // plan". The review of 2026-12-17, frontends B14.)
+    if cli.daemon && cli.budget.is_some() {
+        anyhow::bail!(
+            "--budget holds each line to its plan, and a session through --daemon does not \
+             plan: leave --daemon out (--budget is for a session in this process), or \
+             --budget"
+        );
+    }
     // The raw inputs go to a daemon as written (qua takes its own
     // environment mounts off them); the local session takes them
     // off here, from the command line only.
@@ -518,7 +551,7 @@ fn run() -> Result<()> {
                     return Err(e.with_site("mount").into());
                 }
                 // read once, by its text alone, as qua reads it
-                kept.push(qua::read_mount_string(&p)?.text())
+                kept.push(qua::read_mount_string(&p)?.raw_text())
             }
             Some(Ok(e)) => {
                 if environments.iter().any(|x| x.alias == e.alias) {
@@ -608,10 +641,7 @@ fn run() -> Result<()> {
         } else {
             let mut b = syndesmos::Syndesmos::empty();
             for f in &cli.desm {
-                b.extend(
-                    syndesmos::Syndesmos::load(f)
-                        .map_err(|e| anyhow::anyhow!("reading {}: {e}", f.display()))?,
-                );
+                b.extend(qua::load_bonds(f)?);
             }
             Some(std::rc::Rc::new(b))
         };
@@ -668,8 +698,8 @@ fn run() -> Result<()> {
             .with_context(|| format!("parsing definitions in {}", path.display()))?;
     }
     if let Some(p) = &cli.defs {
-        let text =
-            std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+        let text = std::fs::read_to_string(p)
+            .map_err(|e| qua::file_not_opened("defs", "definitions", p, e))?;
         session
             .borrow_mut()
             .seed_defs(&text)
@@ -723,8 +753,8 @@ fn run_file(
     remount: &mut Option<Remount>,
     file: &Path,
 ) -> Result<()> {
-    let text =
-        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| qua::file_not_opened("run", "notebook", file, e))?;
     // the file's cells, its prose passed over (the one splitter of
     // a `.quai` file, the engine's: the converter to a Jupyter
     // notebook splits by it too)
@@ -834,23 +864,32 @@ fn run_file(
                 println!();
                 continue;
             }
-            // `remount`: every source read again.
+            // `remount`: every source read again. No output but what
+            // the session's rules tell of it, as a model cell has.
             Read::Remount => {
                 let read = remount_all(&mut session.borrow_mut(), remount);
-                if let Err(e) = read {
-                    failed = true;
-                    println!("    error{}", e.told());
+                match read {
+                    Ok((_, told)) => tell_in_cell(&session.borrow(), &told),
+                    Err(e) => {
+                        failed = true;
+                        println!("    error{}", e.told());
+                    }
                 }
                 session.borrow_mut().commit(&q, Vec::new());
                 println!();
                 continue;
             }
-            // `unmount NAME …`: the named mounts leave.
+            // `unmount NAME …`: the named mounts leave. (What the
+            // line is told was dropped here: the sources read again
+            // and the origins lost were said at the terminal alone.)
             Read::Unmount(gone) => {
                 let left = unmount(&mut session.borrow_mut(), remount, &gone);
-                if let Err(e) = left {
-                    failed = true;
-                    println!("    error{}", e.told());
+                match left {
+                    Ok((_, told)) => tell_in_cell(&session.borrow(), &told),
+                    Err(e) => {
+                        failed = true;
+                        println!("    error{}", e.told());
+                    }
                 }
                 session.borrow_mut().commit(&q, Vec::new());
                 println!();
@@ -921,22 +960,19 @@ fn run_file(
         // the two, `= "a |,b"`, printed nothing)
         let silent = session.borrow().closes_with_session_push(&q)
             || (q.trim_start().starts_with("session(") && !q.contains('|'));
-        let result = session.borrow().eval_table(&q);
+        // (the line is run as the prompt runs it. It was run on the
+        // browser hosts' path, which hands back an HTML grid beside
+        // the cells for a line that closes in `@| pretty`, and the
+        // grid was printed in the cells' place: a transcript held a
+        // `<table>` where the prompt and `qua` print the text table.
+        // The review of 2026-12-17, frontends B13.)
+        let result = session.borrow().eval(&q);
         match result {
-            Ok((cells, grid)) => {
+            Ok(cells) => {
                 if !silent {
-                    match grid {
-                        Some(g) => {
-                            for l in g.lines() {
-                                println!("    {l}");
-                            }
-                        }
-                        None => {
-                            for text in session.borrow().printed(&cells) {
-                                for l in text.lines() {
-                                    println!("    {l}");
-                                }
-                            }
+                    for text in session.borrow().printed(&cells) {
+                        for l in text.lines() {
+                            println!("    {l}");
                         }
                     }
                 }
@@ -1006,7 +1042,7 @@ fn take_mounts(
         .iter()
         .map(|s| Standing {
             name: s.name.clone(),
-            target: s.path.to_string_lossy().into_owned(),
+            target: s.path.to_string_lossy().into_owned().into(),
         })
         .collect();
     let under = |old: &str, options: &str| target_under_options(old, options, base_dir);
@@ -1019,10 +1055,10 @@ fn take_mounts(
         .sources
         .iter()
         .map(|s| match &s.name {
-            Some(name) => MountSpec::stated(name, &s.target),
+            Some(name) => MountSpec::stated(name, s.target.raw()),
             None => MountSpec {
                 name: None,
-                path: std::path::PathBuf::from(&s.target),
+                path: std::path::PathBuf::from(s.target.raw()),
             },
         })
         .collect();
@@ -1077,7 +1113,7 @@ fn apply_model_cell(
         // since 0.76): the source that stands as NAME, read again
         // under the options; the name may be left out where one
         // source is mounted.
-        if mt.target.starts_with('?') {
+        if mt.target.raw().starts_with('?') {
             incoming.push(quarb::MountString {
                 name,
                 target: mt.target.clone(),
@@ -1086,20 +1122,12 @@ fn apply_model_cell(
         }
         // A reading scheme ahead of a relative path (`text:tom.txt`,
         // `corpus:dir/`) resolves the path against the file's
-        // directory too, scheme kept; a URL or an absolute path stays.
-        let target = match mt.target.split_once(':') {
-            Some((scheme, rest))
-                if READING_SCHEMES.contains(&scheme)
-                    && !rest.starts_with("//")
-                    && !std::path::Path::new(rest).is_absolute() =>
-            {
-                format!(
-                    "{scheme}:{}",
-                    quarb_model::resolve_mount_target(rest, base_dir)
-                )
-            }
-            _ => quarb_model::resolve_mount_target(&mt.target, base_dir),
-        };
+        // directory too, scheme kept; a URL or an absolute path
+        // stays: the model's own resolver, which looks behind every
+        // reading, as `qua` calls it. (An arm here took the first
+        // reading off by hand and asked it for the rest, to the same
+        // answer. The review of 2026-12-17, frontends D2.)
+        let target = quarb_model::resolve_mount_target(mt.target.raw(), base_dir);
         let target = resolve_option_files(&target, base_dir);
         if quarb::Environment::is_environment_target(&target) {
             anyhow::bail!(
@@ -1112,7 +1140,10 @@ fn apply_model_cell(
         // build opens, or the mount is refused (never a file)
         qua::read_mount_string(&target)
             .map_err(|e| within(anyhow::Error::new(e.with_site("mount"))))?;
-        incoming.push(quarb::MountString { name, target });
+        incoming.push(quarb::MountString {
+            name,
+            target: target.into(),
+        });
     }
     let specs_before = ctx.specs.clone();
     // (asked of the reading that stands, before the line replaces
@@ -1146,6 +1177,19 @@ fn apply_model_cell(
         match context {
             Some(context) => executor.check_model().context(context)?,
             None => executor.check_model()?,
+        }
+        // The cell's definitions are read with the session's table
+        // before anything is replaced. (They were read after the new
+        // executor was in place: `mount x=more.json; def &a: /x;`
+        // with `&a` defined was refused, took no label, and the
+        // sources were the new ones all the same, with neither the
+        // line `mounted:` nor the warning of the apex dropped. The
+        // review of 2026-12-17, frontends B5.)
+        if !m.defs_text.trim().is_empty() {
+            session
+                .borrow()
+                .check_defs(&m.defs_text)
+                .context("parsing definitions in the model cell")?;
         }
         Ok(executor)
     });
@@ -1322,9 +1366,10 @@ fn repl(
             Read::Remount => {
                 let read = remount_all(&mut session.borrow_mut(), remount);
                 match read {
-                    Ok(said) => {
+                    Ok((said, told)) => {
                         session.borrow_mut().commit(line, Vec::new());
                         println!("{said}");
+                        tell(&session.borrow(), &told);
                     }
                     Err(e) => eprintln!("{}{}", error_prefix(), e.told()),
                 }
@@ -1372,8 +1417,40 @@ fn repl(
             Read::Query { text, fresh } => {
                 run_and_commit(&mut session.borrow_mut(), remount, &text, fresh)
             }
-            // (a model cell is a file's: no line reads as one)
-            Read::Model(_) => {}
+            // A line that opens with a statement of the model grammar
+            // is a model cell (the user's ruling of 2026-12-22,
+            // IM107): its declarations join the session's model as
+            // they would stand in a model file, checked against the
+            // sources where they are applied. It takes its ordinal
+            // and answers nothing but what a mount among its
+            // statements, or the sources read again, has to tell. A
+            // refused one leaves the session as it was and takes
+            // none.
+            Read::Model(text) => {
+                if remount.is_none() {
+                    eprintln!(
+                        "{}: a model statement changes the model of an in-process session; \
+                         under --daemon the arbor is pinned at start: restart quai with the \
+                         model it should have ('--model FILE')",
+                        error_prefix()
+                    );
+                } else {
+                    match apply_model_cell(&session, remount, &text, None, None) {
+                        Ok(applied) => {
+                            session.borrow_mut().commit(line, Vec::new());
+                            let again =
+                                quarb_session::mounting::read_again_said(&applied.read_again);
+                            if !again.is_empty()
+                                && let Some(ctx) = remount.as_ref()
+                            {
+                                println!("mounted: {}{again}", mounted_line(ctx));
+                            }
+                            tell(&session.borrow(), &applied.warnings);
+                        }
+                        Err(e) => eprintln!("{}{}", error_prefix(), e.told()),
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -1638,12 +1715,27 @@ fn tell(session: &Session, warnings: &[quarb::Diagnostic]) {
     }
 }
 
+/// What a line is told in a notebook's cell: as [`tell`], under the
+/// cell, as a model cell's mounts are told.
+fn tell_in_cell(session: &Session, warnings: &[quarb::Diagnostic]) {
+    let level = session.diagnostics_level();
+    for d in warnings.iter().filter(|d| d.severity.shown_at(level)) {
+        println!("    {}", out_paint().line(d));
+    }
+}
+
 /// `remount` (the user's ruling of 2026-12-01: "re-reading the file
 /// from disk for example, or reloading the page"): every source read
 /// again as it was mounted, target and options, the pages `:follow`
 /// fetched among them. The memory and the history stay. Returns the
-/// line that says what was read.
-fn remount_all(session: &mut Session, remount: &mut Option<Remount>) -> Result<String> {
+/// line that says what was read, and what the line is told: where the
+/// memory holds values with origins, that they answer none after the
+/// read (the user's ruling of 2026-12-19, AS170). The read itself is
+/// the line's work and is told by no info.
+fn remount_all(
+    session: &mut Session,
+    remount: &mut Option<Remount>,
+) -> Result<(String, Vec<quarb::Diagnostic>)> {
     let Some(ctx) = remount else {
         anyhow::bail!(
             "remount reads the sources of an in-process session again; under --daemon '&N!' \
@@ -1679,8 +1771,15 @@ fn remount_all(session: &mut Session, remount: &mut Option<Remount>) -> Result<S
     }
     match local_executor(ctx) {
         Ok(executor) => {
+            // (asked of the reading that stands, before the line
+            // replaces it)
+            let told = if session.origins_at_stake() {
+                vec![quarb_session::mounting::origins_lost_info("remount")]
+            } else {
+                Vec::new()
+            };
             session.set_executor(executor);
-            Ok(format!("remounted: {}", mounted_line(ctx)))
+            Ok((format!("remounted: {}", mounted_line(ctx)), told))
         }
         Err(e) => {
             for (w, (format, text)) in ctx.web.iter_mut().zip(before) {
@@ -1714,12 +1813,12 @@ fn unmount(
         .iter()
         .map(|s| Standing {
             name: s.name.clone(),
-            target: s.path.to_string_lossy().into_owned(),
+            target: s.path.to_string_lossy().into_owned().into(),
         })
         .collect();
     standing.extend(ctx.web.iter().map(|w| Standing {
         name: Some(w.name.clone()),
-        target: w.url.clone(),
+        target: w.url.clone().into(),
     }));
     let under = |old: &str, options: &str| target_under_options(old, options, None);
     let host = Host {
@@ -1754,7 +1853,33 @@ fn unmount(
         }
     }
     ctx.specs = specs;
-    match local_executor(ctx) {
+    // `unmount` is refused where it would leave a declaration of the
+    // session's model with no target, a source that a `ref` points to
+    // (the user's ruling of 2026-12-22, IM108: "agreed, (a)"). The
+    // line was taken, and every line after it was refused under
+    // UNKNOWN_TARGET until the source was mounted again, a
+    // calculation among them. A source that no declaration points to
+    // leaves as before, the reference's own side too.
+    let built = local_executor(ctx).and_then(|executor| match executor.check_model() {
+        Err(e) => match target_left_empty(&e) {
+            Some(declaration) => Err(anyhow::anyhow!(
+                "{} {} the target of a declaration of the session's model, {declaration}, \
+                 and {} mounted; another source is put at such a name by a mount under it, \
+                 'mount NAME=TARGET'",
+                gone.iter()
+                    .map(|n| format!("/{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if gone.len() == 1 { "is" } else { "hold" },
+                if gone.len() == 1 { "stays" } else { "stay" },
+            )),
+            // (any other finding of the check is the next line's to
+            // tell, as it was)
+            None => Ok(executor),
+        },
+        Ok(()) => Ok(executor),
+    });
+    match built {
         Ok(executor) => {
             let origins_at_stake = session.origins_at_stake();
             session.set_executor(executor);
@@ -1790,6 +1915,30 @@ fn unmount(
             Err(e)
         }
     }
+}
+
+/// The declaration that the model's check found with no target
+/// (UNKNOWN_TARGET), as the check quotes it, `ref /books/*::author
+/// --> /authors/row[::name = $]`: `None` for any other finding.
+fn target_left_empty(e: &anyhow::Error) -> Option<String> {
+    let found = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<quarb::QuarbError>())?
+        .diagnostic();
+    if found.code != quarb::diagnostic::UNKNOWN_TARGET {
+        return None;
+    }
+    // (the check closes its sentence with the declaration in
+    // parentheses)
+    let quoted = found
+        .message
+        .rfind(" (")
+        .map(|at| found.message[at + 2..].trim_end_matches(')').to_string())
+        .filter(|d| !d.is_empty());
+    Some(match quoted {
+        Some(declaration) => format!("'{declaration}'"),
+        None => found.message.clone(),
+    })
 }
 
 /// Handle a `:` command; returns true to exit the loop.

@@ -43,7 +43,10 @@ fn quiet(dir: &Path, args: &[&str]) -> String {
 /// the answering threads stand nowhere, as after a built-in reducer.
 /// (They stood on the first input thread's node: `::y` read the
 /// first row's cell beside every line, `%(v = "1"; back = "2"; at =
-/// /row)`.)
+/// /row)`.) The read of the thread's node there is null and told,
+/// once for the read with the count of the threads (NOT_A_NODE; the
+/// user's ruling of 2026-12-23, IM16: "agreed, warn"): it said
+/// nothing until 0.80. The cursor asks nothing.
 #[test]
 fn no_place_after_a_mounted_command_on_the_aggregation_pipe() {
     if !Path::new("/usr/bin/sort").exists() {
@@ -51,8 +54,16 @@ fn no_place_after_a_mounted_command_on_the_aggregation_pipe() {
     }
     let d = dir("a1");
     std::fs::write(d.join("pairs.csv"), "k,y\na,2\na,3\nb,9\n").unwrap();
+    let told = |times: &str| {
+        format!(
+            "warning NOT_A_NODE (::y): '::y' was read {times} after a reduction, where the \
+             thread stands on no node, and answered null; a reduction's result is a value and \
+             has no place, and a query that reads a node after it names the node ('(^::y)' \
+             reads the root). Spell it another way: qua man NOT_A_NODE"
+        )
+    };
     assert_eq!(
-        quiet(
+        qua(
             &d,
             &[
                 "/row::y @| u:sort(-n) | %(v = $_; back = ::y; at = $$_)",
@@ -60,18 +71,26 @@ fn no_place_after_a_mounted_command_on_the_aggregation_pipe() {
                 "u=exec:/usr/bin",
             ],
         ),
-        r#"%(v = "2"; back = null; at = null) %(v = "3"; back = null; at = null) %(v = "9"; back = null; at = null)"#
+        (
+            r#"%(v = "2"; back = null; at = null) %(v = "3"; back = null; at = null) %(v = "9"; back = null; at = null)"#.to_string(),
+            told("3 times"),
+            true
+        )
     );
     // as the built-in reducer leaves it
     assert_eq!(
-        quiet(
+        qua(
             &d,
             &[
                 "/row::y @| count | %(n = $_; back = ::y; at = $$_)",
                 "pairs.csv"
             ],
         ),
-        "%(n = 3; back = null; at = null)"
+        (
+            "%(n = 3; back = null; at = null)".to_string(),
+            told("once"),
+            true
+        )
     );
 }
 
@@ -307,7 +326,14 @@ fn a_json_path_comparison_promises_no_prefilter() {
     );
     assert!(ran, "{said}");
     assert_eq!(out, "2");
-    assert_eq!(said, note);
+    // (a comparison with a text is told without the number's reason,
+    // which it was given too: the review of 2026-12-17, bridges-sql
+    // B-M1)
+    assert_eq!(
+        said,
+        "info TYPE_NOT_PUSHED (query): a JSON-path comparison pushes whole only as \
+         fixed-path string equality, '=' against a text at a path of names; scanning"
+    );
     let (out, said, ran) = qua(
         &d,
         &[
@@ -727,7 +753,7 @@ fn more_refusals_name_what_to_write() {
     assert_eq!(
         refused(&d, &["= 1 | abs(3 - 5; 2)"]),
         "error SYNTAX (query): parse error: 'abs' takes no operand, 2 given; the signature: \
-         abs{number}()"
+         abs{number}() (at character 19)"
     );
     // a macro with no parameter
     assert!(refused(&d, &["macro &gen(): q(= 1); &gen()"]).contains(
@@ -786,14 +812,14 @@ fn a_key_a_grafted_cell_lacks_is_told_of() {
         (
             "null".to_string(),
             "warning UNKNOWN_PROPERTY (::citty): the one node read has no property 'citty'; \
-             its properties: city, geo. Spell it another way: qua man UNKNOWN_PROPERTY"
+             its properties: city. Spell it another way: qua man UNKNOWN_PROPERTY"
                 .to_string()
         )
     );
     assert_eq!(
         told("/orders/*/payload::citty").1,
         "warning UNKNOWN_PROPERTY (::citty): none of the 2 nodes read has the property \
-         'citty'; their properties: city, geo. Spell it another way: qua man UNKNOWN_PROPERTY"
+         'citty'; their properties: city. Spell it another way: qua man UNKNOWN_PROPERTY"
     );
     // the key that is there is read in silence, and a column is told
     // of by the table as it was
@@ -834,7 +860,7 @@ fn a_key_no_row_has_is_told_of_where_the_database_could_answer() {
         (out, err)
     };
     let nowhere = "warning UNKNOWN_PROPERTY (::citty): none of the 2 nodes read has the property \
-                   'citty'; their properties: city, geo, promo. Spell it another way: qua man \
+                   'citty'; their properties: city, promo. Spell it another way: qua man \
                    UNKNOWN_PROPERTY";
     // a comparison the database answers whole, a count over it, and
     // the truth test whose prefilter keeps the rows with the key
@@ -888,7 +914,7 @@ fn a_key_no_row_has_is_told_of_where_the_database_could_answer() {
     ]);
     assert_eq!(out, "1");
     assert!(
-        said.contains("info PUSHED (query): pushdown: SELECT id FROM orders WHERE")
+        said.contains("info PUSHED (query): pushdown: SELECT orders.id FROM orders WHERE")
             && !said.contains("UNKNOWN_PROPERTY"),
         "{said}"
     );
@@ -903,10 +929,10 @@ fn a_key_no_row_has_is_told_of_where_the_database_could_answer() {
     assert_eq!(out, "");
     assert!(
         said.contains("no row the plan would read has the key 'promo' under /payload")
-            && said.contains("partial pushdown: WHERE status = 'open' on orders")
+            && said.contains("partial pushdown: WHERE orders.status = 'open' on orders")
             && said.contains(
                 "warning UNKNOWN_PROPERTY (::promo): the one node read has no property 'promo'; \
-                 its properties: city, geo."
+                 its properties: city."
             ),
         "{said}"
     );

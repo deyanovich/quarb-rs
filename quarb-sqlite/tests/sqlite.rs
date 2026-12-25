@@ -3,7 +3,7 @@
 //! drive `~>` resolution, `->`/`<-` crosslinks, and `<~` reverse
 //! resolution.
 
-use quarb::AstAdapter as _;
+use quarb::ArborAdapter as _;
 use quarb_sqlite::SqliteAdapter;
 use rusqlite::Connection;
 
@@ -780,7 +780,7 @@ fn prefetch_surfaces_bad_filter() {
     }
     let bad = SqliteAdapter::open_filtered(&path, "t", "no_such_function(x)").unwrap();
     assert!(bad.prefetch("t").is_err());
-    let good = SqliteAdapter::open_filtered(&path, "t", "x = \"a\"").unwrap();
+    let good = SqliteAdapter::open_filtered(&path, "t", "x = 'a'").unwrap();
     assert!(good.prefetch("t").is_ok());
 }
 
@@ -1283,4 +1283,276 @@ fn a_key_of_several_columns_declares_no_reference() {
         values("/notes/1 | %(::hall; ::n)"),
         [r#"%(hall = "A"; n = 2)"#]
     );
+}
+
+/// The key the rows of a `top` are fetched by: the row id, under
+/// the name a statement asks for it, of a table that has one. A view
+/// and a table declared WITHOUT ROWID have none.
+#[test]
+fn the_rows_of_a_top_are_fetched_by_the_row_id() {
+    let dir = std::env::temp_dir().join(format!("quarb-sqlite-topkey-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lib.db");
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, pages INTEGER);
+             CREATE TABLE coded (code TEXT PRIMARY KEY, n INTEGER);
+             CREATE TABLE keyed (code TEXT PRIMARY KEY, n INTEGER) WITHOUT ROWID;
+             CREATE TABLE named (rowid TEXT, n INTEGER);
+             CREATE VIEW seen AS SELECT id, pages FROM books;",
+        )
+        .unwrap();
+    }
+    let door = quarb_sqlite::PlanDoor::open(&path).unwrap();
+    let key = |table: &str| door.top_rows_key(table).unwrap();
+    assert_eq!(key("books"), Some(("rowid".to_string(), None)));
+    assert_eq!(key("coded"), Some(("rowid".to_string(), None)));
+    // (a column named rowid hides the row id under that name)
+    assert_eq!(key("named"), Some(("_rowid_".to_string(), None)));
+    assert_eq!(key("keyed"), None);
+    assert_eq!(key("seen"), None);
+    assert_eq!(key("nosuch"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a column refers to, for a plan that follows the reference in
+/// its statement: the far table and its key, by the one key the
+/// table declares for the column; a reference that names no column
+/// lands on the far table's key.
+#[test]
+fn the_door_names_what_a_column_refers_to() {
+    let dir = std::env::temp_dir().join(format!("quarb-sqlite-ref-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lib.db");
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, code TEXT UNIQUE);
+             CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT,
+               author_id INTEGER REFERENCES authors(id), editor_id INTEGER REFERENCES authors,
+               code TEXT REFERENCES authors(code), lost INTEGER REFERENCES nosuch(id));",
+        )
+        .unwrap();
+    }
+    let door = quarb_sqlite::PlanDoor::open(&path).unwrap();
+    let target = |table: &str, column: &str| door.reference_target(table, column).unwrap();
+    let to = |table: &str, key: &str| Some((table.to_string(), key.to_string()));
+    assert_eq!(target("books", "author_id"), to("authors", "id"));
+    assert_eq!(target("books", "editor_id"), to("authors", "id"));
+    assert_eq!(target("books", "code"), to("authors", "code"));
+    assert_eq!(target("books", "lost"), None);
+    assert_eq!(target("books", "title"), None);
+    assert_eq!(target("nosuch", "author_id"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The door of a session's line, over the adapter that stands, asks
+/// the catalog the adapter read at the mount (the user's ruling of
+/// 2026-12-23, L119: "the tables and the columns that a session
+/// knows of a source are the ones it read at the mount, until
+/// remount, whatever the kind of the source"). While the file is as
+/// it was read, such a door answers a plan's questions as a door of
+/// the file's own does. Once the file has moved, a name made since
+/// is unknown to it, a name that is gone is still listed, and the
+/// statement over it is the database's to refuse; the file as it
+/// stands is asked by `columns_listed`.
+#[test]
+fn a_door_over_the_adapter_asks_the_catalog_read_at_the_mount() {
+    let dir = std::env::temp_dir().join(format!("quarb-sqlite-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("music.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE albums (id INTEGER PRIMARY KEY, title TEXT);
+         CREATE TABLE tracks (id INTEGER PRIMARY KEY, title TEXT, secs INTEGER, price REAL,
+                              album_id INTEGER REFERENCES albums(id));
+         CREATE TABLE codes (code TEXT PRIMARY KEY, name TEXT COLLATE NOCASE) WITHOUT ROWID;
+         CREATE UNIQUE INDEX tracks_title ON tracks (title);
+         CREATE VIEW long_tracks AS SELECT title FROM tracks WHERE secs > 400;
+         INSERT INTO albums VALUES (1,'The Planets'), (2,'Suites');
+         INSERT INTO tracks VALUES (1,'Mars',430,1.29,1), (2,'Venus',480,0.99,1),
+           (3,'Jupiter',470,1.29,1), (4,'Bourree',95,0.99,2);
+         INSERT INTO codes VALUES ('a','Alpha'), ('b','Beta');",
+    )
+    .unwrap();
+    let adapter = SqliteAdapter::open(&path).unwrap();
+    adapter.hold_catalog().unwrap();
+    let names = |facts: Vec<(String, bool, bool, bool)>| -> Vec<String> {
+        facts.into_iter().map(|fact| fact.0).collect()
+    };
+    let queries = [
+        "/tracks/*[::secs > 100]::title",
+        "/tracks/* | ::price @| sum",
+        "/tracks/* @| sort_by(::secs) @| [..2] | ::title",
+        "/tracks/* | .a(::album_id) @|{.a} count | .n | %.",
+        "/tracks/* <=> /albums/*[::id = $$0::album_id] | %(t = ::title; a = $$1::title)",
+        "/codes/*::name",
+    ];
+    for q in queries {
+        let plan = quarb_sql::pushdown(q, Some(quarb_sql::Dialect::Sqlite))
+            .unwrap_or_else(|| panic!("{q} is not pushed"));
+        let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
+        let numeric = &plan.column_types.numeric;
+        let door = adapter.door().unwrap();
+        assert_eq!(
+            door.column_catalog(&tables, numeric).unwrap(),
+            quarb_sqlite::column_catalog(&path, &tables, numeric).unwrap(),
+            "{q}"
+        );
+        let join = plan
+            .join_left
+            .as_ref()
+            .map(|(t, c)| (t.as_str(), c.as_slice()));
+        let asked = door.raw_query(&plan.sql, &order_of(&plan), join).unwrap();
+        let alone = quarb_sqlite::raw_query(&path, &plan.sql, &order_of(&plan), join).unwrap();
+        assert_eq!(format!("{asked:?}"), format!("{alone:?}"), "{q}");
+        assert!(!asked.1.is_empty(), "{q}");
+    }
+    let door = adapter.door().unwrap();
+    for table in ["albums", "tracks", "codes", "long_tracks"] {
+        let own = quarb_sqlite::PlanDoor::open(&path).unwrap();
+        assert_eq!(
+            door.column_catalog(&[table], &[]).unwrap(),
+            own.column_catalog(&[table], &[]).unwrap(),
+            "{table}"
+        );
+        assert_eq!(
+            door.top_rows_key(table).unwrap(),
+            own.top_rows_key(table).unwrap(),
+            "{table}"
+        );
+    }
+    assert_eq!(
+        door.reference_target("tracks", "album_id").unwrap(),
+        Some(("albums".to_string(), "id".to_string()))
+    );
+    // the file moves under the adapter: a column renamed, a table
+    // made, a table dropped
+    conn.execute_batch(
+        "DROP VIEW long_tracks;
+         ALTER TABLE tracks RENAME COLUMN secs TO seconds;
+         CREATE TABLE places (id INTEGER PRIMARY KEY, name TEXT);
+         DROP TABLE codes;",
+    )
+    .unwrap();
+    let door = adapter.door().unwrap();
+    // the names are the ones read at the mount
+    assert_eq!(
+        names(door.column_catalog(&["tracks"], &[]).unwrap()),
+        vec!["id", "title", "secs", "price", "album_id"]
+    );
+    assert_eq!(
+        names(door.column_catalog(&["places"], &[]).unwrap()),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        names(door.column_catalog(&["codes"], &[]).unwrap()),
+        vec!["code", "name"]
+    );
+    // the file as it stands is asked itself, by the door and by a
+    // door of the file's own
+    assert_eq!(
+        door.columns_listed("tracks").unwrap(),
+        vec!["id", "title", "seconds", "price", "album_id"]
+    );
+    assert_eq!(door.columns_listed("places").unwrap(), vec!["id", "name"]);
+    assert_eq!(door.columns_listed("codes").unwrap(), Vec::<String>::new());
+    let own = quarb_sqlite::PlanDoor::open(&path).unwrap();
+    assert_eq!(
+        names(own.column_catalog(&["tracks"], &[]).unwrap()),
+        vec!["id", "title", "seconds", "price", "album_id"]
+    );
+    // a plan made of the names the session holds is the database's
+    // to refuse
+    let plan = quarb_sql::pushdown(queries[0], Some(quarb_sql::Dialect::Sqlite)).unwrap();
+    let refused = door
+        .raw_query(&plan.sql, &order_of(&plan), None)
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "sqlite: no such column: tracks.secs in SELECT tracks.title FROM \
+         tracks WHERE tracks.secs > 100 ORDER BY tracks.id at offset 38"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A name in double quotes is a name and nothing else for the row
+/// reads of the reader's own over a table: a column that another
+/// program has renamed under an adapter that stands is refused, "no
+/// such column", as a server refuses it, where SQLite read the name
+/// as a text and every row answered the column's name. The setting
+/// is off for those reads alone. A view of the user's written with a
+/// text in double quotes lists and reads as it did, and a table
+/// declared with one (a default, a check, a partial index) too,
+/// before the rename and after it.
+#[test]
+fn a_column_that_is_gone_is_refused_and_a_text_in_double_quotes_still_reads() {
+    let dir = std::env::temp_dir().join(format!("quarb-sqlite-names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("works.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE works (id INTEGER PRIMARY KEY, title TEXT, kind TEXT DEFAULT \"none\",
+           lines INTEGER CHECK (kind != \"\"));
+         INSERT INTO works (id, title, kind, lines) VALUES (1, 'Iliad', 'epic', 15693),
+           (2, 'Works and Days', 'didactic', 828);
+         INSERT INTO works (id, title, lines) VALUES (3, 'Shield of Heracles', 480);
+         CREATE INDEX works_of_a_kind ON works (title) WHERE kind != \"none\";
+         CREATE VIEW epics AS SELECT id, title, \"a text\" AS note FROM works WHERE kind = \"epic\";",
+    )
+    .unwrap();
+    let ask = |a: &SqliteAdapter, q: &str| -> String {
+        match quarb::run(q, a) {
+            Ok(quarb::QueryResult::Values(vs)) => {
+                format!("{:?}", vs.iter().map(|v| v.to_string()).collect::<Vec<_>>())
+            }
+            Ok(quarb::QueryResult::Nodes(ns)) => format!("{} nodes", ns.len()),
+            Err(e) => e.to_string(),
+        }
+    };
+    // as the file stands: the view's texts, the table's, a key
+    let a = SqliteAdapter::open(&path).unwrap();
+    assert_eq!(
+        ask(&a, "/epics/* | %(::title; ::note)"),
+        "[\"%(title = \\\"Iliad\\\"; note = \\\"a text\\\")\"]"
+    );
+    assert_eq!(
+        ask(&a, "/works/*::kind"),
+        "[\"epic\", \"didactic\", \"none\"]"
+    );
+    // three adapters that stand and have read nothing
+    let (whole, keyed, view) = (
+        SqliteAdapter::open(&path).unwrap(),
+        SqliteAdapter::open(&path).unwrap(),
+        SqliteAdapter::open(&path).unwrap(),
+    );
+    conn.execute_batch("ALTER TABLE works RENAME COLUMN kind TO genre;")
+        .unwrap();
+    // a whole read and a read by key of the table whose column is gone
+    assert_eq!(
+        ask(&whole, "/works/*::title"),
+        "refused: loading table 'works': sqlite: no such column: \"kind\""
+    );
+    assert_eq!(
+        ask(&keyed, "/works/1::title"),
+        "refused: loading table 'works': sqlite: no such column: \"kind\""
+    );
+    // the view reads on, and an adapter opened now reads the table
+    assert_eq!(
+        ask(&view, "/epics/* | %(::title; ::note)"),
+        "[\"%(title = \\\"Iliad\\\"; note = \\\"a text\\\")\"]"
+    );
+    let now = SqliteAdapter::open(&path).unwrap();
+    assert_eq!(
+        ask(&now, "/works/*::genre"),
+        "[\"epic\", \"didactic\", \"none\"]"
+    );
+    assert_eq!(ask(&now, "/epics/*::note"), "[\"a text\"]");
+    let _ = std::fs::remove_dir_all(&dir);
 }

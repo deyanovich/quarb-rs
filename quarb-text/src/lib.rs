@@ -51,7 +51,7 @@
 //!   row exists, the bare cell text otherwise. Empty cells are
 //!   skipped.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 mod ann;
 pub mod render;
@@ -287,6 +287,21 @@ pub enum Block {
     /// is the table itself: a mark met in its header or its caption,
     /// which are no nodes, is the table's and has no place.
     AtCell { row: usize, cell: usize },
+    /// A name borne by a part of the table before it, addressed as
+    /// [`Block::AtCell`] addresses it: the cell `cell` of the body
+    /// row `row`, both 1-based; cell 0 is the row, row 0 the table (a
+    /// header's name, a caption's, which are no nodes). A cell that
+    /// is empty has no node, and its name is its row's. Where the
+    /// part bears a name already, the name is a point in it. (The
+    /// Readings: "any block element's id names its block", and a row
+    /// and a cell are items of the reading; the ids of a table's
+    /// rows and cells named nothing, and a link to one landed
+    /// nowhere.)
+    LabelAt {
+        row: usize,
+        cell: usize,
+        onym: String,
+    },
     /// Where the node just made stands in the source: the block the
     /// event before this one made, or the callout just handed over,
     /// starts at byte `offset` of the text the producer read
@@ -353,23 +368,306 @@ impl From<&str> for Cell {
     }
 }
 
-/// A table as `| #` reads it (spec: The Table, the constructor on a
-/// node), kept on the table's node at the lowering: what the node
-/// answers under [`quarb::adapter::TABLE_GRID`].
+/// A table as its producer handed it, kept on the table's node at
+/// the lowering: the header row, and every row's cells, each with
+/// its spans and the node it was lowered to. The grid `| #` and the
+/// writers read ([`quarb::adapter::TABLE_GRID`]) is laid out from it
+/// when one of them asks ([`TableSource::laid_out`]), and held
+/// nowhere: a document pays for its tables' grids where a query
+/// reads them. (The grid was laid out at the lowering and kept, a
+/// copy of a cell's text for every place of its span: a page of
+/// nine kilobytes, one cell spanning a thousand columns of a
+/// thousand rows, took a gigabyte to mount for a query that counted
+/// its paragraphs. The review of 2026-12-17, text B3.)
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TableGrid {
+struct TableSource {
+    /// The header row's texts by column, white space folded, where
+    /// the table has one.
+    headers: Option<Vec<String>>,
+    /// The rows' cells in the order handed.
+    rows: Vec<Vec<SourceCell>>,
+}
+
+/// One cell of a [`TableSource`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceCell {
+    /// The label a row-shaped dialect attached, as handed.
+    label: Option<String>,
+    /// The cell's text, white space folded: the grid's text of every
+    /// place the cell fills, whatever a later pass makes of its node.
+    text: String,
+    colspan: u16,
+    rowspan: u16,
+    head: bool,
+    /// The node the cell was lowered to; none for an empty cell.
+    node: Option<NodeId>,
+}
+
+/// What stands at a place of a table's grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// An empty cell, or no cell at all.
+    Nothing,
+    /// A cell, by its row and its place in the row as handed: the
+    /// place itself, or one its span covers.
+    Cell(u32, u32),
+    /// The label of a labeled row, by the row, where it stands first
+    /// in a grid without a header.
+    Label(u32),
+}
+
+/// A table's grid laid out ([`TableSource::laid_out`]): what `| #`
+/// reads (spec: The Table, the constructor on a node).
+struct Laid {
     /// The header row's texts by column, or the labels of a table of
     /// labeled rows; none for a table that has neither.
     header: Option<Vec<String>>,
     /// Every body row opens with a header cell: the table's index.
     index: bool,
-    /// The cells' texts by column, a spanning cell repeated across
-    /// its span, an empty cell the empty text.
-    rows: Vec<Vec<String>>,
-    /// The node of the cell each text of `rows` is of, where the
-    /// cell is one: none for an empty cell and for a row's label. A
-    /// writer reads a cell's links and its code from it.
-    nodes: Vec<Vec<Option<NodeId>>>,
+    /// What stands at each place, by row and column: a spanning cell
+    /// at every place of its span.
+    rows: Vec<Vec<Place>>,
+    /// The label of each row as handed that is a labeled row, white
+    /// space folded.
+    labels: Vec<Option<String>>,
+}
+
+impl TableSource {
+    /// The table laid out as its spans say (the HTML table model): a
+    /// cell stands in the first column of its row that no span from
+    /// a row above still covers, and covers `colspan` columns there
+    /// and `rowspan` rows down. A table of labeled rows (an infobox)
+    /// is turned: its labels are the columns, and each column of
+    /// cells a row. [`lower_table`] walks the same columns to name
+    /// each cell by the header it stands under.
+    fn laid_out(&self) -> Laid {
+        let labeled_row = |r: &[SourceCell]| !r.is_empty() && r.iter().all(|c| c.label.is_some());
+        let valued = |r: &[SourceCell]| r.iter().any(|c| !c.text.is_empty());
+        let labeled = self.labeled();
+        let labels: Vec<Option<String>> = self
+            .rows
+            .iter()
+            .map(|row| {
+                (self.headers.is_none() && labeled_row(row))
+                    .then(|| normalize_ws(row[0].label.as_deref().unwrap_or("")))
+            })
+            .collect();
+        // what a span from a row above still fills, with whether it
+        // is a header cell
+        let mut covered: Covered<(Place, bool)> = Covered::default();
+        let mut grid: Vec<Vec<(Place, bool)>> = Vec::with_capacity(self.rows.len());
+        // the labels in the order first met, each with the row that
+        // first bore it and the cells under it
+        let mut by_label: Vec<(usize, Vec<Place>)> = Vec::new();
+        for (i, row) in self.rows.iter().enumerate() {
+            let mut line: Vec<(Place, bool)> = Vec::new();
+            // the row's label, where it is a labeled row: a column
+            // of the table of labeled rows (a row with no value adds
+            // nothing to it), and the first cell of a grid's row
+            let row_label = labels[i].as_deref();
+            let row_valued = valued(row);
+            if !labeled && row_label.is_some() {
+                line.push((Place::Label(i as u32), true));
+            }
+            for (k, cell) in row.iter().enumerate() {
+                covered.pass(line.len(), |columns, filled| {
+                    line.extend(std::iter::repeat_n(filled, columns))
+                });
+                let column = line.len();
+                let across = usize::from(cell.colspan.max(1));
+                let place = if cell.text.is_empty() {
+                    Place::Nothing
+                } else {
+                    Place::Cell(i as u32, k as u32)
+                };
+                line.extend(std::iter::repeat_n((place, cell.head), across));
+                covered.fill(
+                    column..column + across,
+                    cell.rowspan.max(1) - 1,
+                    (place, cell.head),
+                );
+                // (an empty cell keeps its place in its label's column)
+                if labeled
+                    && row_valued
+                    && let Some(l) = row_label
+                {
+                    match by_label
+                        .iter_mut()
+                        .find(|(first, _)| labels[*first].as_deref() == Some(l))
+                    {
+                        Some((_, cells)) => cells.push(place),
+                        None => by_label.push((i, vec![place])),
+                    }
+                }
+            }
+            covered.pass(line.len(), |columns, filled| {
+                line.extend(std::iter::repeat_n(filled, columns))
+            });
+            grid.push(line);
+        }
+        if labeled {
+            // the labels are the columns, and each column of cells a
+            // row: an infobox is one row
+            let depth = by_label.iter().map(|(_, c)| c.len()).max().unwrap_or(0);
+            return Laid {
+                header: Some(
+                    by_label
+                        .iter()
+                        .map(|(first, _)| labels[*first].clone().unwrap_or_default())
+                        .collect(),
+                ),
+                index: false,
+                rows: (0..depth)
+                    .map(|k| {
+                        by_label
+                            .iter()
+                            .map(|(_, c)| c.get(k).copied().unwrap_or(Place::Nothing))
+                            .collect()
+                    })
+                    .collect(),
+                labels,
+            };
+        }
+        let width = grid
+            .iter()
+            .map(Vec::len)
+            .chain(self.headers.iter().map(Vec::len))
+            .max()
+            .unwrap_or(0);
+        let header = self.headers.clone().map(|mut h| {
+            h.resize(width, String::new());
+            h
+        });
+        Laid {
+            index: header.is_some()
+                && width > 1
+                && !grid.is_empty()
+                && grid
+                    .iter()
+                    .all(|r| r.first().is_some_and(|(_, head)| *head)),
+            header,
+            rows: grid
+                .into_iter()
+                .map(|r| {
+                    let mut places: Vec<Place> = r.into_iter().map(|(place, _)| place).collect();
+                    places.resize(width, Place::Nothing);
+                    places
+                })
+                .collect(),
+            labels,
+        }
+    }
+
+    /// A table of labeled rows (an infobox): no header row, and
+    /// every row of two or more cells is a label and its cells, at
+    /// least one of them with a value in it. The producer hands a
+    /// labeled row over as its cells, each carrying the label, and a
+    /// label whose cells are all empty as the label alone, a head
+    /// cell. One plain row of several cells and the table is a grid
+    /// without a header, where a labeled row reads with its label
+    /// standing first. The format's own tree is read by the same
+    /// test (`tabula`), so `| #` answers one table on both levels.
+    fn labeled(&self) -> bool {
+        let labeled_row = |r: &[SourceCell]| !r.is_empty() && r.iter().all(|c| c.label.is_some());
+        let label_alone = |r: &[SourceCell]| {
+            r.first().is_some_and(|c| c.head && c.label.is_none())
+                && r[1..]
+                    .iter()
+                    .all(|c| !c.head && c.label.is_none() && c.text.is_empty())
+        };
+        let valued = |r: &[SourceCell]| r.iter().any(|c| !c.text.is_empty());
+        self.headers.is_none()
+            && self.rows.iter().any(|r| labeled_row(r) && valued(r))
+            && !self
+                .rows
+                .iter()
+                .any(|r| r.len() >= 2 && !labeled_row(r) && !label_alone(r))
+    }
+
+    /// The text at a place of the grid `laid` is of this table.
+    fn text<'a>(&'a self, laid: &'a Laid, place: Place) -> &'a str {
+        match place {
+            Place::Nothing => "",
+            Place::Cell(i, k) => &self.rows[i as usize][k as usize].text,
+            Place::Label(i) => laid.labels[i as usize].as_deref().unwrap_or(""),
+        }
+    }
+}
+
+/// The columns of a table that spans from the rows above still
+/// fill, as runs: the columns from `from` up to `to`, for `left` rows
+/// more, with what fills them. A run, and no entry for each column:
+/// a cell that spans a thousand columns costs what a cell of one
+/// does, at the lowering and at every row its span covers.
+#[derive(Debug)]
+struct Covered<T> {
+    /// By the first column: (the column past the last, the rows
+    /// left, what fills them). No two overlap, none has no row left.
+    runs: std::collections::BTreeMap<usize, (usize, u16, T)>,
+}
+
+impl<T> Default for Covered<T> {
+    fn default() -> Self {
+        Covered {
+            runs: Default::default(),
+        }
+    }
+}
+
+impl<T: Copy> Covered<T> {
+    /// The columns from `column` on that spans from above fill
+    /// without a gap, in the row now read: each run met is told to
+    /// `each`, the count of its columns and what fills them, and has
+    /// one row fewer left. Answers the column after them, where the
+    /// row's next cell stands. (A run may be entered past its first
+    /// column, where a row's label stands before it: the columns
+    /// before keep their rows.)
+    fn pass(&mut self, mut column: usize, mut each: impl FnMut(usize, T)) -> usize {
+        while let Some((&from, &(to, left, of))) = self.runs.range(..=column).next_back()
+            && to > column
+        {
+            each(to - column, of);
+            if from < column {
+                self.runs.insert(from, (column, left, of));
+            } else {
+                self.runs.remove(&from);
+            }
+            if left > 1 {
+                self.runs.insert(column, (to, left - 1, of));
+            }
+            column = to;
+        }
+        column
+    }
+
+    /// A cell stands in `columns` and fills them for `left` rows
+    /// more: what a span from above filled there is the cell's from
+    /// this row on.
+    fn fill(&mut self, columns: std::ops::Range<usize>, left: u16, of: T) {
+        if let Some((&from, &(to, rows, was))) = self.runs.range(..columns.start).next_back()
+            && to > columns.start
+        {
+            self.runs.insert(from, (columns.start, rows, was));
+            if to > columns.end {
+                self.runs.insert(columns.end, (to, rows, was));
+            }
+        }
+        let inside: Vec<usize> = self
+            .runs
+            .range(columns.clone())
+            .map(|(&from, _)| from)
+            .collect();
+        for from in inside {
+            if let Some((to, rows, was)) = self.runs.remove(&from)
+                && to > columns.end
+            {
+                self.runs.insert(columns.end, (to, rows, was));
+            }
+        }
+        if left > 0 && !columns.is_empty() {
+            self.runs.insert(columns.start, (columns.end, left, of));
+        }
+    }
 }
 
 impl From<String> for Cell {
@@ -383,13 +681,12 @@ impl From<String> for Cell {
 /// be a monologue, so the block is no `dialogue`). Litogramma's sim
 /// was `dialogue`, and both names are read.
 pub const SPEECH: &str = "speech";
-/// The name the drama speech bore through 0.74. No node of a text
-/// reading is named so any more: a step that asks for it matches
-/// nothing, and is told the name the kind bears now (KIND_RENAMED,
-/// the user's ruling of 2026-11-26: "The note stays through 0.76
-/// and then goes"). To be removed in 0.77, with the root's
-/// `kinds-renamed` metadata that reads it.
-pub const SPEECH_UNTIL_075: &str = "dialogue";
+// (The names these kinds bore through 0.74, `dialogue`, `verse`,
+// `strophe`, `stichos` and the trait `dangling`, were told to a step
+// that asked for one, KIND_RENAMED, by the user's ruling of
+// 2026-11-26: "The note stays through 0.76 and then goes". They went
+// in 0.80; a bare atrep document keeps the words that are
+// litogramma's own, in the `quarb-atrep` adapter.)
 /// The block of verse and its parts: a `poetry` holds `stanza`s and
 /// a stanza its `line`s (the user's rulings of 2026-11-27: "stanza
 /// and line in 0.75", and of the block, which was `verse`, "Agreed
@@ -399,9 +696,6 @@ pub const POETRY: &str = "poetry";
 pub const STANZA: &str = "stanza";
 /// See [`STANZA`].
 pub const LINE: &str = "line";
-/// The name the block bore through 0.74: told as
-/// [`SPEECH_UNTIL_075`] is, and to be removed with it in 0.77.
-pub const POETRY_UNTIL_075: &str = "verse";
 
 /// What a milestone is, the name of its edge under every scheme, and
 /// the scheme of a source that names none.
@@ -413,22 +707,10 @@ pub const MILESTONE: &str = "milestone";
 pub const START: &str = "start";
 /// See [`START`].
 pub const END: &str = "end";
-/// The names the two bore through 0.74, litogramma's words: told
-/// as [`SPEECH_UNTIL_075`] is, and to be removed with it in 0.77.
-/// An atrep document mounted with no reading keeps them (the
-/// `quarb-atrep` adapter): there they are the format's own.
-pub const STANZA_UNTIL_075: &str = "strophe";
 /// What stands before a trait of reference on a reference that
 /// resolves to nothing (`<undef-ref>`, `<undef-noteref>`,
 /// `<undef-siglum>`; the user's ruling of 2026-11-27).
 pub const UNDEF: &str = "undef-";
-/// The trait such a reference wore through 0.74: told as a kind's
-/// old name is, and to be removed with those in 0.77. A bare atrep
-/// document keeps it (the `quarb-atrep` adapter): there it is
-/// litogramma's own.
-pub const UNDEF_UNTIL_075: &str = "dangling";
-/// See [`STANZA_UNTIL_075`].
-pub const LINE_UNTIL_075: &str = "stichos";
 
 /// The trait of a block that is the speaker's words, under the
 /// literary reading: a paragraph of a speech that wears no sim of
@@ -761,7 +1043,10 @@ impl Kind {
 
 struct Node {
     kind: Kind,
-    lemma: Option<String>,
+    /// Shared: a table's cells bear their column's header, one text
+    /// for the column and no copy a cell (the review of 2026-12-17,
+    /// fix F4).
+    lemma: Option<std::sync::Arc<str>>,
     hypograph: Option<String>,
     taxis: Option<i64>,
     /// Source heading level, on sections.
@@ -777,8 +1062,9 @@ struct Node {
     prose: String,
     /// The node heads a denormalized table (`<table>` trait).
     table: bool,
-    /// The table as `| #` reads it, on the node that heads it.
-    grid: Option<Box<TableGrid>>,
+    /// The table as handed, on the node that heads it: `| #` and the
+    /// writers read the grid laid out from it.
+    grid: Option<Box<TableSource>>,
     /// The node is a denormalized table row (`<row>` trait).
     row: bool,
     /// The node is a denormalized table cell (`<cell>` trait).
@@ -1872,6 +2158,929 @@ pub struct TextModel {
     ann_edeps: std::cell::OnceCell<std::collections::HashMap<u32, Vec<(u32, u32)>>>,
 }
 
+/// Where the stream of blocks stands while a text is lowered
+/// ([`TextModel::build`]): the tree made so far, what is open in it,
+/// and the block a mark met next is filed on, with the part of it
+/// the mark stands in and the text its place is read in.
+///
+/// One home for those. A mark's place is moved from the text as
+/// handed to the text as folded by [`Lowering::fold`], and the text
+/// it is measured in is [`Lowering::measured`]'s to say, for every
+/// kind of mark. (They were locals of one function of 800 lines,
+/// each arm reading them for itself: the move was written three
+/// times, the choice of the text twice and left out of a third arm,
+/// and an event that named a cell which is no node moved nothing.
+/// The review of 2026-12-17, text R1, with B9 and B10.)
+struct Lowering {
+    nodes: Vec<Node>,
+    root: NodeId,
+    /// Innermost-last stack of open *sections* (outline-derived).
+    sections: Vec<NodeId>,
+    /// Innermost-last stack of open explicit containers.
+    containers: Vec<NodeId>,
+    /// The block a NoteRef callout attaches to: the last flow
+    /// node created or appended to.
+    last_flow: Option<NodeId>,
+    /// The text the last flow block was handed as, before its
+    /// white space was folded, and where that text starts in the
+    /// block's own: a callout's place is given in it. `None`
+    /// where the text is kept as handed (a verse line).
+    flow_raw: Option<(usize, String)>,
+    /// the lines of the verse block last lowered ([`Block::AtLine`])
+    verse_lines: Vec<NodeId>,
+    /// the cells of the table last lowered, by row ([`Block::AtCell`])
+    table_cells: Vec<Vec<Option<(NodeId, String)>>>,
+    table_node: Option<NodeId>,
+    /// the part of the block the marks now met stand in, where it
+    /// is not the block's own text ([`Block::AtPart`]): dropped at
+    /// the next block that is no mark
+    flow_part: Option<Part>,
+    /// the container last closed, whose hypograph a mark may
+    /// stand in ([`Block::AtPart`])
+    last_closed: Option<NodeId>,
+    /// the marks now met followed a paragraph that holds nothing
+    /// but them, which is not made: they are filed on the block
+    /// before and have no place in it
+    blockless: bool,
+    /// The block last made, where it holds no flow text of its
+    /// own for a mark to stand in: a code block, a table, a cast
+    /// entry, a bibliography entry, a container just opened. A
+    /// callout met next is that block's, with no place (the
+    /// user's word of 2026-11-27, "Perhaps that should be a
+    /// general rule", written by lang as: "the edge leaves the
+    /// node the callout stands in, or a token of it, and never a
+    /// neighbouring block"). It was filed on the flow block
+    /// before: a note on a bibliography entry left the paragraph
+    /// before the bibliography.
+    stray: Option<NodeId>,
+    /// The last block made that is whole in itself and holds no
+    /// flow text (a code block, a table, a cast entry, a
+    /// bibliography entry), until a flow block follows it: the
+    /// block a callout alone after it closes.
+    whole: Option<NodeId>,
+    /// for [`Block::Source`]: where the nodes of the block event
+    /// now read begin, and the callout last made
+    first_new: usize,
+    last_callout: Option<NodeId>,
+    /// The block a Label names: the most recently opened block
+    /// of any kind — a heading's section, a paragraph, a
+    /// container, a verbatim — the html-id / attached-\label
+    /// parity rule.
+    last_block: Option<NodeId>,
+    /// A note's body is an aside in the stream: where the text's
+    /// flow stood when the note opened, it stands again when the
+    /// note closes (the open notes, each with the flow before it).
+    /// It was not put back: what followed a note's body was filed
+    /// in the note. A chapter marker between two paragraphs, a
+    /// block of its own that stands at the end of the block before
+    /// it, stood at the end of the footnote of the paragraph
+    /// before, and its edge led into the note (four of the 900
+    /// milestones of a gospel).
+    asides: Vec<(NodeId, Resumed)>,
+    /// The milestones met before any block of the text (a
+    /// dialogue's first page and its first section, written before
+    /// its first paragraph): each stands at the start of the first
+    /// block that follows, by the rule of a position ("the
+    /// milestone points to the token following the position it
+    /// designates"). They were dropped, having no block to be
+    /// filed on: lang's finding of 2026-11-27 on the Crito, 69
+    /// milestones where the file holds 71, once the header's
+    /// editor paragraph no longer stood before them (362c6225).
+    early: Vec<(String, String, Vec<String>)>,
+}
+
+impl Lowering {
+    fn new() -> Self {
+        Lowering {
+            nodes: vec![Node::new(Kind::Document, None)],
+            root: NodeId(0),
+            sections: Vec::new(),
+            containers: Vec::new(),
+            last_flow: None,
+            flow_raw: None,
+            verse_lines: Vec::new(),
+            table_cells: Vec::new(),
+            table_node: None,
+            flow_part: None,
+            last_closed: None,
+            blockless: false,
+            stray: None,
+            whole: None,
+            first_new: 0,
+            last_callout: None,
+            last_block: None,
+            asides: Vec::new(),
+            early: Vec::new(),
+        }
+    }
+
+    /// A place taken in the text the block was handed as, moved to
+    /// the block's text as folded. A block whose text is kept as
+    /// handed (a line of verse) keeps the place.
+    fn fold(&self, at: u32) -> u32 {
+        match &self.flow_raw {
+            Some((base, handed)) => (*base + normalized_offset(handed, at as usize)) as u32,
+            None => at,
+        }
+    }
+
+    /// The text of `host` that a mark met now is measured in: the
+    /// part the producer named ([`Block::AtPart`]), a section's
+    /// heading, which is its lemma, else the block's own text.
+    fn measured(&self, host: NodeId) -> &str {
+        let host = &self.nodes[host.0 as usize];
+        match self.flow_part {
+            Some(Part::Lemma) => host.lemma.as_deref().unwrap_or(""),
+            Some(Part::Hypograph) => host.hypograph.as_deref().unwrap_or(""),
+            _ if host.kind == Kind::Section => host.lemma.as_deref().unwrap_or(""),
+            _ => host.text.as_str(),
+        }
+    }
+
+    /// File the milestones that wait for the text's first block on
+    /// the block just made, where it bears prose.
+    fn file_early(&mut self) {
+        if !self.early.is_empty()
+            && let Some(flow) = self.last_flow
+            && bears_prose(&self.nodes[flow.0 as usize])
+        {
+            for (scheme, value, genoses) in self.early.drain(..) {
+                file_milestone(&mut self.nodes, flow, 0, scheme, value, genoses);
+            }
+        }
+    }
+
+    /// Lower one event of the stream.
+    fn block(&mut self, block: Block) {
+        // (filed the moment that block is made, before anything
+        // met after it, so that its scheme lists them first)
+        self.file_early();
+        let resumed = matches!(
+            &block,
+            Block::Open {
+                kind: Container::Note { .. },
+                ..
+            }
+        )
+        .then(|| Resumed {
+            last_flow: self.last_flow,
+            flow_raw: self.flow_raw.clone(),
+            stray: self.stray,
+            whole: self.whole,
+            last_block: self.last_block,
+        });
+        if !matches!(
+            block,
+            Block::NoteRef { .. }
+                | Block::AtPart { .. }
+                | Block::Ref { .. }
+                | Block::Code { .. }
+                | Block::Cite { .. }
+                | Block::IndexMark { .. }
+                | Block::Anchor { .. }
+                | Block::Label { .. }
+                | Block::LabelAt { .. }
+                | Block::Annotate { .. }
+                | Block::Wear { .. }
+                | Block::Source { .. }
+        ) {
+            self.flow_part = None;
+            self.blockless = false;
+            self.first_new = self.nodes.len();
+            self.last_callout = None;
+            // (a paragraph that holds nothing is not made, and
+            // changes nothing of where the stream stands: the
+            // container just opened is still the one a callout
+            // alone in it is filed on, the block just made still
+            // the one a callout alone after it closes; and a
+            // table's cells are parts of it)
+            let nothing = match &block {
+                Block::Paragraph { text } | Block::Text { text } => text.trim().is_empty(),
+                _ => false,
+            };
+            if !nothing {
+                self.stray = None;
+                if !matches!(block, Block::AtCell { .. } | Block::AtLine { .. }) {
+                    self.whole = None;
+                }
+            }
+        }
+        match block {
+            Block::Heading { level, lemma } => {
+                let handed = lemma;
+                let lemma = normalize_ws(&handed);
+                if !self.containers.is_empty() {
+                    // Decorative heading inside a container:
+                    // not sectioning — lower to a paragraph. It
+                    // is the block its marks stand in, as any
+                    // paragraph is (it was not: a callout in a
+                    // heading inside a quotation was filed on the
+                    // block before the quotation, its place read
+                    // there, and the heading's label named a
+                    // block before it).
+                    if lemma.is_empty() {
+                        self.blockless = true;
+                    } else {
+                        let parent = *self.containers.last().unwrap();
+                        let id = push(&mut self.nodes, Kind::Paragraph, parent);
+                        self.nodes[id.0 as usize].text = lemma;
+                        self.last_flow = Some(id);
+                        self.flow_raw = Some((0, handed));
+                        self.last_block = Some(id);
+                    }
+                    return;
+                }
+                while let Some(&open) = self.sections.last() {
+                    if self.nodes[open.0 as usize].level >= Some(level) {
+                        self.sections.pop();
+                    } else {
+                        break;
+                    }
+                }
+                let parent = self.sections.last().copied().unwrap_or(self.root);
+                let id = push(&mut self.nodes, Kind::Section, parent);
+                let n = &mut self.nodes[id.0 as usize];
+                n.lemma = Some(lemma.into());
+                n.level = Some(level);
+                self.sections.push(id);
+                self.last_flow = Some(id);
+                self.flow_raw = Some((0, handed));
+                self.last_block = Some(id);
+            }
+            Block::Paragraph { text: handed } => {
+                let text = normalize_ws(&handed);
+                if text.is_empty() {
+                    self.blockless = true;
+                    return;
+                }
+                let parent = cursor(&self.sections, &self.containers, self.root);
+                let id = push(&mut self.nodes, Kind::Paragraph, parent);
+                self.nodes[id.0 as usize].text = text;
+                self.last_flow = Some(id);
+                self.flow_raw = Some((0, handed));
+                self.last_block = Some(id);
+            }
+            // The literary reading's speech block.
+            Block::DialogueLine {
+                text: handed,
+                genoses,
+                fields,
+            } => {
+                let text = normalize_ws(&handed);
+                if text.is_empty() {
+                    return;
+                }
+                let parent = cursor(&self.sections, &self.containers, self.root);
+                let id = push(&mut self.nodes, Kind::DialogueLine, parent);
+                let n = &mut self.nodes[id.0 as usize];
+                n.text = text;
+                n.genoses = genoses;
+                n.fields = fields;
+                self.last_flow = Some(id);
+                self.flow_raw = Some((0, handed));
+                self.last_block = Some(id);
+            }
+            // An inline span of the last flow block, nested
+            // under the innermost earlier span that contains it.
+            Block::Span {
+                kind,
+                lo,
+                hi,
+                genoses,
+                fields,
+            } => {
+                // The host: the last flow block — or the entry
+                // or sense just opened, when the span was met
+                // in its headword line (the dictionary
+                // vocabulary: a variant beside the headword),
+                // whose text is then the lemma.
+                let Some((flow, in_lemma)) =
+                    inline_host(&self.nodes, &self.containers, self.last_flow)
+                else {
+                    return;
+                };
+                // (A span met in a heading was cut from the
+                // section's own text, which is none, and answered
+                // the empty text at `::` beside its right ends:
+                // the arm read the text for itself, and had not
+                // the case the arms for code and for a reference
+                // had. The review of 2026-12-17, text B10.)
+                let source = if in_lemma {
+                    self.nodes[flow.0 as usize].lemma.as_deref().unwrap_or("")
+                } else {
+                    self.measured(flow)
+                };
+                let text = source
+                    .get(lo as usize..hi as usize)
+                    .unwrap_or("")
+                    .to_string();
+                let parent = enclosing_span(&self.nodes, flow, lo, hi).unwrap_or(flow);
+                let id = push(&mut self.nodes, Kind::Span, parent);
+                let n = &mut self.nodes[id.0 as usize];
+                n.span_kind = Some(kind);
+                n.at = Some((lo, hi));
+                n.at_in_lemma = in_lemma;
+                n.text = text;
+                n.genoses = genoses;
+                n.fields = fields;
+            }
+            // Inline code: a `code` span of the block its marks
+            // stand in, its two ends moved from the text as
+            // handed to the text as folded, as a reference's
+            // place is, and measured in the part the marks stand
+            // in (a heading's text is its section's lemma). Kept
+            // where the block's text holds that stretch: a
+            // paragraph that is not made and a table's header
+            // cell, which is no node, have none to mark.
+            Block::Code { lo, hi } => {
+                if self.blockless {
+                    return;
+                }
+                let Some(flow) = self.last_flow else {
+                    return;
+                };
+                let (lo, hi) = (self.fold(lo), self.fold(hi));
+                let Some(marked) = self.measured(flow).get(lo as usize..hi as usize) else {
+                    return;
+                };
+                // (white space at the stretch's ends is the
+                // prose's, not the code's)
+                let lead = marked.len() - marked.trim_start().len();
+                let text = marked.trim().to_string();
+                if text.is_empty() {
+                    return;
+                }
+                let lo = lo + lead as u32;
+                let hi = lo + text.len() as u32;
+                let id = push(&mut self.nodes, Kind::Span, flow);
+                let n = &mut self.nodes[id.0 as usize];
+                n.span_kind = Some("code".to_string());
+                n.at = Some((lo, hi));
+                n.at_in_lemma = self.flow_part == Some(Part::Lemma);
+                n.at_in_hypograph = self.flow_part == Some(Part::Hypograph);
+                n.text = text;
+            }
+            Block::Hidden {
+                kind,
+                text,
+                mut genoses,
+                fields,
+            } => {
+                let Some((flow, in_lemma)) =
+                    inline_host(&self.nodes, &self.containers, self.last_flow)
+                else {
+                    return;
+                };
+                let end = if in_lemma {
+                    self.nodes[flow.0 as usize]
+                        .lemma
+                        .as_deref()
+                        .map_or(0, str::len)
+                } else {
+                    self.measured(flow).len()
+                } as u32;
+                let id = push(&mut self.nodes, Kind::Span, flow);
+                if !genoses.iter().any(|g| g == "hidden") {
+                    genoses.push("hidden".to_string());
+                }
+                let n = &mut self.nodes[id.0 as usize];
+                n.span_kind = Some(kind);
+                n.at = Some((end, end));
+                n.at_in_lemma = in_lemma;
+                n.text = normalize_ws(&text);
+                n.genoses = genoses;
+                n.fields = fields;
+            }
+            Block::Character {
+                lemma,
+                onym,
+                text,
+                genoses,
+            } => {
+                let parent = cursor(&self.sections, &self.containers, self.root);
+                let id = push(&mut self.nodes, Kind::Character, parent);
+                let n = &mut self.nodes[id.0 as usize];
+                n.lemma = Some(normalize_ws(&lemma))
+                    .filter(|l| !l.is_empty())
+                    .map(Into::into);
+                n.onym = onym;
+                n.text = normalize_ws(&text);
+                n.genoses = genoses;
+                self.last_block = Some(id);
+                self.stray = Some(id);
+                self.whole = Some(id);
+            }
+            Block::Parsed {
+                lo,
+                hi,
+                onym,
+                parsings,
+            } => {
+                let Some(flow) = self.last_flow else { return };
+                self.nodes[flow.0 as usize]
+                    .declared_tokens
+                    .push(DeclaredToken {
+                        lo,
+                        hi,
+                        onym,
+                        parsings,
+                    });
+            }
+            Block::Periodos { lo, hi, id } => {
+                let Some(flow) = self.last_flow else { return };
+                self.nodes[flow.0 as usize]
+                    .declared_sentences
+                    .push((lo, hi, id));
+            }
+            Block::Milestone {
+                scheme,
+                value,
+                at,
+                genoses,
+            } => {
+                let Some(flow) = self.last_flow else {
+                    self.early.push((scheme, value, genoses));
+                    return;
+                };
+                // `u32::MAX`: the milestone stood in a block with
+                // no prose of its own — the end of the flow
+                // block before it. A section's own text is its
+                // heading: a milestone right after a heading
+                // stands at the heading's END (it stood at 0
+                // there, the heading's start: its edge led to the
+                // heading's own first word, which read the
+                // milestone as its own, where it leads to the
+                // first word after the heading).
+                let at = if at == u32::MAX {
+                    self.measured(flow).len() as u32
+                } else {
+                    at
+                };
+                file_milestone(&mut self.nodes, flow, at, scheme, value, genoses);
+            }
+            Block::Annotate { fields } => {
+                if let Some(b) = self.last_block {
+                    self.nodes[b.0 as usize].fields.extend(fields);
+                }
+            }
+            Block::Wear { genoses } => {
+                if let Some(b) = self.last_block {
+                    let own = &mut self.nodes[b.0 as usize].genoses;
+                    for g in genoses {
+                        if !own.contains(&g) {
+                            own.push(g);
+                        }
+                    }
+                }
+            }
+            Block::Text { text: handed } => {
+                let text = normalize_ws(&handed);
+                if text.is_empty() {
+                    self.blockless = true;
+                    return;
+                }
+                match self.containers.last() {
+                    Some(&open) => {
+                        let own = &mut self.nodes[open.0 as usize].text;
+                        if !own.is_empty() {
+                            own.push(' ');
+                        }
+                        // (the chunk starts here in the block's text)
+                        self.flow_raw = Some((own.len(), handed));
+                        own.push_str(&text);
+                        self.last_flow = Some(open);
+                    }
+                    None => {
+                        let parent = self.sections.last().copied().unwrap_or(self.root);
+                        let id = push(&mut self.nodes, Kind::Paragraph, parent);
+                        self.nodes[id.0 as usize].text = text;
+                        self.last_flow = Some(id);
+                        self.flow_raw = Some((0, handed));
+                    }
+                }
+            }
+            Block::Open { kind, lemma } => {
+                // A note body opens at the document root —
+                // litogramma's canonical document-end
+                // placement — whatever else is open.
+                let kind = match kind {
+                    Container::Note {
+                        onym,
+                        family,
+                        margin,
+                    } => {
+                        let id = push(&mut self.nodes, family.kind(), self.root);
+                        let n = &mut self.nodes[id.0 as usize];
+                        n.onym = Some(onym.trim().to_string()).filter(|o| !o.is_empty());
+                        n.margin = margin;
+                        self.containers.push(id);
+                        if let Some(before) = resumed {
+                            self.asides.push((id, before));
+                        }
+                        self.last_flow = Some(id);
+                        self.flow_raw = None;
+                        return;
+                    }
+                    other => other,
+                };
+                let parent = cursor(&self.sections, &self.containers, self.root);
+                let (taxis, onym) = match &kind {
+                    Container::Entry { taxis, onym } => (*taxis, onym.clone()),
+                    Container::Sense { taxis } => (*taxis, None),
+                    _ => (None, None),
+                };
+                let (nkind, start) = match kind {
+                    Container::Blockquote => (Kind::Blockquote, None),
+                    Container::Speech => (Kind::Speech, None),
+                    Container::UnorderedList => (Kind::UnorderedList, None),
+                    Container::OrderedList { start } => (Kind::OrderedList, Some(start)),
+                    Container::Entry { .. } => (Kind::Entry, None),
+                    Container::Sense { .. } => (Kind::Sense, None),
+                    Container::Item => (
+                        match self.nodes[parent.0 as usize].kind {
+                            Kind::OrderedList => Kind::OrderedItem,
+                            _ => Kind::UnorderedItem,
+                        },
+                        None,
+                    ),
+                    Container::Note { .. } => unreachable!("handled above"),
+                };
+                let id = push(&mut self.nodes, nkind, parent);
+                self.last_block = Some(id);
+                self.stray = Some(id);
+                self.nodes[id.0 as usize].lemma = lemma
+                    .map(|l| normalize_ws(&l))
+                    .filter(|l| !l.is_empty())
+                    .map(Into::into);
+                if let Some(start) = start {
+                    self.nodes[id.0 as usize].start = start;
+                }
+                if taxis.is_some() {
+                    self.nodes[id.0 as usize].taxis = taxis;
+                }
+                // An entry is autonym: the headword registers
+                // as the onym a ref (`See Liberalism`) lands on,
+                // the first bearer winning among homographs.
+                if nkind == Kind::Entry {
+                    let n = &mut self.nodes[id.0 as usize];
+                    n.onym = onym
+                        .map(|o| normalize_ws(&o))
+                        .filter(|o| !o.is_empty())
+                        .or_else(|| n.lemma.as_deref().map(str::to_string));
+                }
+                if nkind == Kind::OrderedItem {
+                    // `push` already appended this item, so the
+                    // count includes it.
+                    let nth = self.nodes[parent.0 as usize]
+                        .children
+                        .iter()
+                        .filter(|&&c| self.nodes[c.0 as usize].kind == Kind::OrderedItem)
+                        .count() as i64;
+                    let start = self.nodes[parent.0 as usize].start;
+                    // (a number past the integer's range is no
+                    // taxis: the sum wrapped, `start` at the top of
+                    // the range numbering its second item with the
+                    // lowest integer, and a build that checks
+                    // overflow ended there. The review of
+                    // 2026-12-17, text B17.)
+                    self.nodes[id.0 as usize].taxis = start.checked_add(nth - 1);
+                }
+                self.containers.push(id);
+            }
+            Block::Close { hypograph } => {
+                if let Some(open) = self.containers.pop() {
+                    self.nodes[open.0 as usize].hypograph = hypograph
+                        .map(|h| normalize_ws(&h))
+                        .filter(|h| !h.is_empty());
+                    self.last_closed = Some(open);
+                    if self.asides.last().is_some_and(|(note, _)| *note == open) {
+                        let (_, before) = self.asides.pop().unwrap();
+                        self.last_flow = before.last_flow;
+                        self.flow_raw = before.flow_raw;
+                        self.stray = before.stray;
+                        self.whole = before.whole;
+                        self.last_block = before.last_block;
+                    }
+                }
+            }
+            // The callout: recorded under the flow block it sits
+            // in; the edge to its body resolves after the stream,
+            // and takes it out of the tree.
+            Block::NoteRef {
+                onym,
+                family,
+                margin,
+                at,
+            } => {
+                // A callout that is a block by itself, a
+                // paragraph that holds nothing else, stands in
+                // none (the user's ruling of 2026-11-27, the
+                // Readings: "it is read as closing the block
+                // before it, so its edge leaves that block's last
+                // token, or the block where the reading holds no
+                // tokens, and its at is the length of the block's
+                // prose. Where no block precedes it, the edge
+                // leaves the document."). Alone in a container
+                // just opened it is the container's, with no
+                // place: nothing of the container stands before
+                // it. (The place it was handed is one in the
+                // paragraph that is not made.)
+                let just_opened = self.stray.filter(|s| Some(*s) != self.whole);
+                let (parent, at, closes) = match (self.blockless, just_opened, self.stray) {
+                    (true, Some(container), _) => (container, None, false),
+                    (true, None, _) => match self.whole.or(self.last_flow) {
+                        Some(before) => (before, None, true),
+                        None => (self.root, None, false),
+                    },
+                    (false, _, Some(block)) => (block, None, false),
+                    (false, _, None) => (self.last_flow.unwrap_or(self.root), at, false),
+                };
+                // (the place in the text as handed, moved to the
+                // text as folded)
+                let at = at.map(|a| self.fold(a));
+                // A declared family names the callout now; an
+                // undeclared one is settled at resolution from
+                // the body it reaches (footnote when dangling).
+                let kind = family.map(NoteFamily::kind).unwrap_or(Kind::Footnote);
+                let id = push(&mut self.nodes, kind, parent);
+                let n = &mut self.nodes[id.0 as usize];
+                n.deixis = true;
+                n.closes = closes;
+                n.family_open = family.is_none();
+                n.margin = margin;
+                n.at = at.map(|a| (a, a));
+                n.at_in_lemma = self.flow_part == Some(Part::Lemma);
+                n.at_in_hypograph = self.flow_part == Some(Part::Hypograph);
+                n.onym = Some(onym.trim().to_string()).filter(|o| !o.is_empty());
+                self.last_callout = Some(id);
+            }
+            // The callout just made, else the block the event
+            // before made (its first node: the section, the
+            // paragraph, the container, the table), stands there.
+            Block::Source { offset } => {
+                let made =
+                    (self.nodes.len() > self.first_new).then_some(NodeId(self.first_new as u64));
+                if let Some(n) = self.last_callout.take().or(made) {
+                    self.nodes[n.0 as usize].source = Some(offset);
+                }
+            }
+            Block::Ref {
+                target,
+                text,
+                internal,
+                at,
+            } => {
+                let parent = self.last_flow.unwrap_or(self.root);
+                let id = push(&mut self.nodes, Kind::Ref, parent);
+                let n = &mut self.nodes[id.0 as usize];
+                n.internal = internal;
+                n.target = Some(target.trim().to_string()).filter(|t| !t.is_empty());
+                n.text = text.map(|t| normalize_ws(&t)).unwrap_or_default();
+                // (the place in the text as handed, moved to the
+                // text as folded, as a callout's is; kept only
+                // where the block's text has the link's words
+                // there, so `:::at` is never a guess)
+                if self.last_flow.is_some()
+                    && let Some(a) = at
+                {
+                    let lo = self.fold(a);
+                    let words = self.nodes[id.0 as usize].text.clone();
+                    let in_part = self.measured(parent);
+                    // a link that opens with white space starts
+                    // after it in the folded text
+                    let found = [lo, lo + 1].into_iter().find(|&s| {
+                        !words.is_empty()
+                            && in_part
+                                .get(s as usize..)
+                                .is_some_and(|rest| rest.starts_with(words.as_str()))
+                    });
+                    if let Some(s) = found {
+                        let n = &mut self.nodes[id.0 as usize];
+                        n.at = Some((s, s + words.len() as u32));
+                        n.at_in_lemma = self.flow_part == Some(Part::Lemma);
+                        n.at_in_hypograph = self.flow_part == Some(Part::Hypograph);
+                    }
+                }
+            }
+            Block::Cite { target, locator } => {
+                let parent = self.last_flow.unwrap_or(self.root);
+                let id = push(&mut self.nodes, Kind::Cit, parent);
+                let n = &mut self.nodes[id.0 as usize];
+                n.internal = true;
+                n.target = Some(target.trim().to_string()).filter(|t| !t.is_empty());
+                n.locator = locator
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty());
+            }
+            Block::Bib {
+                key,
+                text,
+                fields,
+                genus,
+            } => {
+                let parent = cursor(&self.sections, &self.containers, self.root);
+                let id = push(&mut self.nodes, Kind::Bib, parent);
+                self.last_block = Some(id);
+                self.stray = Some(id);
+                self.whole = Some(id);
+                let n = &mut self.nodes[id.0 as usize];
+                n.onym = Some(key.trim().to_string()).filter(|k| !k.is_empty());
+                n.text = normalize_ws(&text);
+                n.fields = fields
+                    .into_iter()
+                    .map(|(k, v)| (k.trim().to_string(), normalize_ws(&v)))
+                    .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+                    .collect();
+                n.genus = genus
+                    .map(|g| g.trim().to_string())
+                    .filter(|g| !g.is_empty());
+            }
+            Block::Anchor { onym } => {
+                let parent = self.last_flow.unwrap_or(self.root);
+                let id = push(&mut self.nodes, Kind::Anchor, parent);
+                self.nodes[id.0 as usize].onym =
+                    Some(onym.trim().to_string()).filter(|o| !o.is_empty());
+            }
+            Block::Label { onym } => {
+                let onym = onym.trim().to_string();
+                if onym.is_empty() {
+                    return;
+                }
+                // The most recently opened block bears the
+                // name — a heading's section, a paragraph, a
+                // blockquote: the html-id / attached-\label
+                // parity rule. A label before any block, or on
+                // a block already named, degrades to a point.
+                let free = self
+                    .last_block
+                    .map(|b| self.nodes[b.0 as usize].onym.is_none())
+                    .unwrap_or(false);
+                match (self.last_block, free) {
+                    (Some(b), true) => {
+                        self.nodes[b.0 as usize].onym = Some(onym);
+                    }
+                    _ => {
+                        let parent = self.last_flow.unwrap_or(self.root);
+                        let id = push(&mut self.nodes, Kind::Anchor, parent);
+                        self.nodes[id.0 as usize].onym = Some(onym);
+                    }
+                }
+            }
+            Block::LabelAt { row, cell, onym } => {
+                let onym = onym.trim().to_string();
+                if onym.is_empty() {
+                    return;
+                }
+                let Some(table) = self.table_node else {
+                    return;
+                };
+                let of_row = row
+                    .checked_sub(1)
+                    .and_then(|r| self.nodes[table.0 as usize].children.get(r).copied());
+                let of_cell = row
+                    .checked_sub(1)
+                    .and_then(|r| self.table_cells.get(r))
+                    .and_then(|r| cell.checked_sub(1).and_then(|c| r.get(c)))
+                    .and_then(|c| c.as_ref().map(|(id, _)| *id));
+                // (the cell, its row where it is no node, the table
+                // where the row is none)
+                let host = of_cell.or(of_row).unwrap_or(table);
+                if self.nodes[host.0 as usize].onym.is_none() {
+                    self.nodes[host.0 as usize].onym = Some(onym);
+                } else {
+                    let id = push(&mut self.nodes, Kind::Anchor, host);
+                    self.nodes[id.0 as usize].onym = Some(onym);
+                }
+            }
+            Block::IndexMark { term } => {
+                let parent = self.last_flow.unwrap_or(self.root);
+                let id = push(&mut self.nodes, Kind::IndexMark, parent);
+                self.nodes[id.0 as usize].onym = Some(quarb_term(&term)).filter(|t| !t.is_empty());
+            }
+            Block::Verbatim { lang, text } => {
+                let parent = cursor(&self.sections, &self.containers, self.root);
+                let id = push(&mut self.nodes, Kind::Verbatim, parent);
+                self.last_block = Some(id);
+                self.stray = Some(id);
+                self.whole = Some(id);
+                let n = &mut self.nodes[id.0 as usize];
+                n.lang = lang.filter(|l| !l.is_empty());
+                n.text = text;
+            }
+            Block::Table {
+                lemma,
+                headers,
+                rows,
+            } => {
+                let parent = cursor(&self.sections, &self.containers, self.root);
+                let (table, cells) = lower_table(&mut self.nodes, parent, lemma, headers, rows);
+                self.table_node = Some(table);
+                self.table_cells = cells;
+                self.stray = Some(table);
+                self.whole = Some(table);
+                // (a label after it names the table, as it names any
+                // block before it: it named the block before the
+                // table, or stood as a point)
+                self.last_block = Some(table);
+            }
+            Block::Verse {
+                lemma,
+                strophes,
+                hypograph,
+            } => {
+                let parent = cursor(&self.sections, &self.containers, self.root);
+                let (id, lines) = lower_verse(&mut self.nodes, parent, lemma, strophes, hypograph);
+                self.verse_lines = lines;
+                self.last_flow = Some(id);
+                self.flow_raw = None;
+                self.last_block = Some(id);
+                // (a verse block opens and closes at once)
+                self.last_closed = Some(id);
+            }
+            // A mark inside a line of the verse is the line's: a
+            // milestone there governs from that line on. (The
+            // marks of every line were filed on the verse block,
+            // each with the offset it had in its own line: a
+            // verse marker at the head of the third line stood
+            // at offset 0 of the block, and all five lines of
+            // Mark 1:2 to 3 were cited `mrk.1.3`. The articles'
+            // review of 2026-11-26, D6.)
+            Block::AtLine { line } => {
+                if let Some(&id) = line.checked_sub(1).and_then(|at| self.verse_lines.get(at)) {
+                    self.last_flow = Some(id);
+                    self.flow_raw = None;
+                }
+            }
+            // A mark inside a cell of the table is the cell's. (A
+            // callout met in a cell was filed on whatever flow
+            // block stood before the table, or after it.)
+            // A mark in a block's lemma or hypograph is the
+            // block's, at its place in that part.
+            Block::AtPart { part } => {
+                // (the lemma is the block's just opened, the
+                // hypograph the container's just closed)
+                let of = match part {
+                    Part::Lemma => self.last_block,
+                    Part::Hypograph => self.last_closed,
+                };
+                if let Some(b) = of {
+                    self.last_flow = Some(b);
+                    self.flow_raw = None;
+                    self.flow_part = Some(part);
+                    // (the producer says where the marks stand)
+                    self.stray = None;
+                }
+            }
+            Block::AtCell { row: 0, .. } => {
+                if let Some(table) = self.table_node {
+                    self.last_flow = Some(table);
+                    self.flow_raw = None;
+                }
+            }
+            Block::AtCell { row, cell } => {
+                let found = row
+                    .checked_sub(1)
+                    .and_then(|r| self.table_cells.get(r))
+                    .and_then(|r| cell.checked_sub(1).and_then(|c| r.get(c)))
+                    .and_then(|c| c.clone());
+                match found {
+                    Some((id, handed)) => {
+                        self.last_flow = Some(id);
+                        self.flow_raw = Some((0, handed));
+                    }
+                    // A cell that holds no text is no node, and
+                    // what stands in it is its row's,
+                    // with no place. (The marks stayed where the
+                    // stream stood: a callout alone in a cell
+                    // left the paragraph before the table, at 0,
+                    // where "the edge leaves the node the callout
+                    // stands in, or a token of it, and never a
+                    // neighbouring block". The review of
+                    // 2026-12-17, text B9.)
+                    None => {
+                        let host = self.table_node.and_then(|table| {
+                            row.checked_sub(1)
+                                .and_then(|r| self.nodes[table.0 as usize].children.get(r).copied())
+                        });
+                        if let Some(host) = host {
+                            self.last_flow = Some(host);
+                            self.flow_raw = None;
+                            self.stray = Some(host);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The tree and its root, the stream read to its end.
+    fn finish(mut self) -> (Vec<Node>, NodeId) {
+        // (the first block of the text was the last thing handed)
+        self.file_early();
+        (self.nodes, self.root)
+    }
+}
+
 impl TextModel {
     /// Assemble the document tree from a adapter's event stream.
     ///
@@ -1880,815 +3089,11 @@ impl TextModel {
     /// the call stack. Lenient on malformed streams: a stray
     /// `Close` is ignored, unclosed containers close at the end.
     pub fn build(blocks: Vec<Block>) -> Self {
-        let mut nodes = vec![Node::new(Kind::Document, None)];
-        let root = NodeId(0);
-        // Innermost-last stack of open *sections* (outline-derived).
-        let mut sections: Vec<NodeId> = Vec::new();
-        // Innermost-last stack of open explicit containers.
-        let mut containers: Vec<NodeId> = Vec::new();
-        // The block a NoteRef callout attaches to: the last flow
-        // node created or appended to.
-        let mut last_flow: Option<NodeId> = None;
-        // The text the last flow block was handed as, before its
-        // white space was folded, and where that text starts in the
-        // block's own: a callout's place is given in it. `None`
-        // where the text is kept as handed (a verse line).
-        let mut flow_raw: Option<(usize, String)> = None;
-        // the lines of the verse block last lowered ([`Block::AtLine`])
-        let mut verse_lines: Vec<NodeId> = Vec::new();
-        // the cells of the table last lowered, by row ([`Block::AtCell`])
-        let mut table_cells: Vec<Vec<Option<(NodeId, String)>>> = Vec::new();
-        let mut table_node: Option<NodeId> = None;
-        // the part of the block the marks now met stand in, where it
-        // is not the block's own text ([`Block::AtPart`]): dropped at
-        // the next block that is no mark
-        let mut flow_part: Option<Part> = None;
-        // the container last closed, whose hypograph a mark may
-        // stand in ([`Block::AtPart`])
-        let mut last_closed: Option<NodeId> = None;
-        // the marks now met followed a paragraph that holds nothing
-        // but them, which is not made: they are filed on the block
-        // before and have no place in it
-        let mut blockless = false;
-        // The block last made, where it holds no flow text of its
-        // own for a mark to stand in: a code block, a table, a cast
-        // entry, a bibliography entry, a container just opened. A
-        // callout met next is that block's, with no place (the
-        // user's word of 2026-11-27, "Perhaps that should be a
-        // general rule", written by lang as: "the edge leaves the
-        // node the callout stands in, or a token of it, and never a
-        // neighbouring block"). It was filed on the flow block
-        // before: a note on a bibliography entry left the paragraph
-        // before the bibliography.
-        let mut stray: Option<NodeId> = None;
-        // The last block made that is whole in itself and holds no
-        // flow text (a code block, a table, a cast entry, a
-        // bibliography entry), until a flow block follows it: the
-        // block a callout alone after it closes.
-        let mut whole: Option<NodeId> = None;
-        // for [`Block::Source`]: where the nodes of the block event
-        // now read begin, and the callout last made
-        let mut first_new = 0usize;
-        let mut last_callout: Option<NodeId> = None;
-        // The block a Label names: the most recently opened block
-        // of any kind — a heading's section, a paragraph, a
-        // container, a verbatim — the html-id / attached-\label
-        // parity rule.
-        let mut last_block: Option<NodeId> = None;
-        // A note's body is an aside in the stream: where the text's
-        // flow stood when the note opened, it stands again when the
-        // note closes (the open notes, each with the flow before it).
-        // It was not put back: what followed a note's body was filed
-        // in the note. A chapter marker between two paragraphs, a
-        // block of its own that stands at the end of the block before
-        // it, stood at the end of the footnote of the paragraph
-        // before, and its edge led into the note (four of the 900
-        // milestones of a gospel).
-        let mut asides: Vec<(NodeId, Resumed)> = Vec::new();
-        // The milestones met before any block of the text (a
-        // dialogue's first page and its first section, written before
-        // its first paragraph): each stands at the start of the first
-        // block that follows, by the rule of a position ("the
-        // milestone points to the token following the position it
-        // designates"). They were dropped, having no block to be
-        // filed on: lang's finding of 2026-11-27 on the Crito, 69
-        // milestones where the file holds 71, once the header's
-        // editor paragraph no longer stood before them (362c6225).
-        let mut early: Vec<(String, String, Vec<String>)> = Vec::new();
-
+        let mut lowering = Lowering::new();
         for block in blocks {
-            // (filed the moment that block is made, before anything
-            // met after it, so that its scheme lists them first)
-            if !early.is_empty()
-                && let Some(flow) = last_flow
-                && bears_prose(&nodes[flow.0 as usize])
-            {
-                for (scheme, value, genoses) in early.drain(..) {
-                    file_milestone(&mut nodes, flow, 0, scheme, value, genoses);
-                }
-            }
-            let resumed = matches!(
-                &block,
-                Block::Open {
-                    kind: Container::Note { .. },
-                    ..
-                }
-            )
-            .then(|| Resumed {
-                last_flow,
-                flow_raw: flow_raw.clone(),
-                stray,
-                whole,
-                last_block,
-            });
-            if !matches!(
-                block,
-                Block::NoteRef { .. }
-                    | Block::AtPart { .. }
-                    | Block::Ref { .. }
-                    | Block::Code { .. }
-                    | Block::Cite { .. }
-                    | Block::IndexMark { .. }
-                    | Block::Anchor { .. }
-                    | Block::Label { .. }
-                    | Block::Annotate { .. }
-                    | Block::Wear { .. }
-                    | Block::Source { .. }
-            ) {
-                flow_part = None;
-                blockless = false;
-                first_new = nodes.len();
-                last_callout = None;
-                // (a paragraph that holds nothing is not made, and
-                // changes nothing of where the stream stands: the
-                // container just opened is still the one a callout
-                // alone in it is filed on, the block just made still
-                // the one a callout alone after it closes; and a
-                // table's cells are parts of it)
-                let nothing = match &block {
-                    Block::Paragraph { text } | Block::Text { text } => text.trim().is_empty(),
-                    _ => false,
-                };
-                if !nothing {
-                    stray = None;
-                    if !matches!(block, Block::AtCell { .. } | Block::AtLine { .. }) {
-                        whole = None;
-                    }
-                }
-            }
-            match block {
-                Block::Heading { level, lemma } => {
-                    let handed = lemma;
-                    let lemma = normalize_ws(&handed);
-                    if !containers.is_empty() {
-                        // Decorative heading inside a container:
-                        // not sectioning — lower to a paragraph. It
-                        // is the block its marks stand in, as any
-                        // paragraph is (it was not: a callout in a
-                        // heading inside a quotation was filed on the
-                        // block before the quotation, its place read
-                        // there, and the heading's label named a
-                        // block before it).
-                        if lemma.is_empty() {
-                            blockless = true;
-                        } else {
-                            let parent = *containers.last().unwrap();
-                            let id = push(&mut nodes, Kind::Paragraph, parent);
-                            nodes[id.0 as usize].text = lemma;
-                            last_flow = Some(id);
-                            flow_raw = Some((0, handed));
-                            last_block = Some(id);
-                        }
-                        continue;
-                    }
-                    while let Some(&open) = sections.last() {
-                        if nodes[open.0 as usize].level >= Some(level) {
-                            sections.pop();
-                        } else {
-                            break;
-                        }
-                    }
-                    let parent = sections.last().copied().unwrap_or(root);
-                    let id = push(&mut nodes, Kind::Section, parent);
-                    let n = &mut nodes[id.0 as usize];
-                    n.lemma = Some(lemma);
-                    n.level = Some(level);
-                    sections.push(id);
-                    last_flow = Some(id);
-                    flow_raw = Some((0, handed));
-                    last_block = Some(id);
-                }
-                Block::Paragraph { text: handed } => {
-                    let text = normalize_ws(&handed);
-                    if text.is_empty() {
-                        blockless = true;
-                        continue;
-                    }
-                    let parent = cursor(&sections, &containers, root);
-                    let id = push(&mut nodes, Kind::Paragraph, parent);
-                    nodes[id.0 as usize].text = text;
-                    last_flow = Some(id);
-                    flow_raw = Some((0, handed));
-                    last_block = Some(id);
-                }
-                // The literary reading's speech block.
-                Block::DialogueLine {
-                    text: handed,
-                    genoses,
-                    fields,
-                } => {
-                    let text = normalize_ws(&handed);
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let parent = cursor(&sections, &containers, root);
-                    let id = push(&mut nodes, Kind::DialogueLine, parent);
-                    let n = &mut nodes[id.0 as usize];
-                    n.text = text;
-                    n.genoses = genoses;
-                    n.fields = fields;
-                    last_flow = Some(id);
-                    flow_raw = Some((0, handed));
-                    last_block = Some(id);
-                }
-                // An inline span of the last flow block, nested
-                // under the innermost earlier span that contains it.
-                Block::Span {
-                    kind,
-                    lo,
-                    hi,
-                    genoses,
-                    fields,
-                } => {
-                    // The host: the last flow block — or the entry
-                    // or sense just opened, when the span was met
-                    // in its headword line (the dictionary
-                    // vocabulary: a variant beside the headword),
-                    // whose text is then the lemma.
-                    let Some((flow, in_lemma)) = inline_host(&nodes, &containers, last_flow) else {
-                        continue;
-                    };
-                    let host = &nodes[flow.0 as usize];
-                    let source = if in_lemma {
-                        host.lemma.as_deref().unwrap_or("")
-                    } else {
-                        host.text.as_str()
-                    };
-                    let text = source
-                        .get(lo as usize..hi as usize)
-                        .unwrap_or("")
-                        .to_string();
-                    let parent = enclosing_span(&nodes, flow, lo, hi).unwrap_or(flow);
-                    let id = push(&mut nodes, Kind::Span, parent);
-                    let n = &mut nodes[id.0 as usize];
-                    n.span_kind = Some(kind);
-                    n.at = Some((lo, hi));
-                    n.at_in_lemma = in_lemma;
-                    n.text = text;
-                    n.genoses = genoses;
-                    n.fields = fields;
-                }
-                // Inline code: a `code` span of the block its marks
-                // stand in, its two ends moved from the text as
-                // handed to the text as folded, as a reference's
-                // place is, and measured in the part the marks stand
-                // in (a heading's text is its section's lemma). Kept
-                // where the block's text holds that stretch: a
-                // paragraph that is not made and a table's header
-                // cell, which is no node, have none to mark.
-                Block::Code { lo, hi } => {
-                    if blockless {
-                        continue;
-                    }
-                    let Some(flow) = last_flow else {
-                        continue;
-                    };
-                    let fold = |a: u32| match &flow_raw {
-                        Some((base, handed)) => {
-                            (*base + normalized_offset(handed, a as usize)) as u32
-                        }
-                        None => a,
-                    };
-                    let (lo, hi) = (fold(lo), fold(hi));
-                    let host = &nodes[flow.0 as usize];
-                    let in_part = match flow_part {
-                        Some(Part::Lemma) => host.lemma.as_deref().unwrap_or(""),
-                        Some(Part::Hypograph) => host.hypograph.as_deref().unwrap_or(""),
-                        _ if host.kind == Kind::Section => host.lemma.as_deref().unwrap_or(""),
-                        _ => host.text.as_str(),
-                    };
-                    let Some(marked) = in_part.get(lo as usize..hi as usize) else {
-                        continue;
-                    };
-                    // (white space at the stretch's ends is the
-                    // prose's, not the code's)
-                    let lead = marked.len() - marked.trim_start().len();
-                    let text = marked.trim().to_string();
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let lo = lo + lead as u32;
-                    let hi = lo + text.len() as u32;
-                    let id = push(&mut nodes, Kind::Span, flow);
-                    let n = &mut nodes[id.0 as usize];
-                    n.span_kind = Some("code".to_string());
-                    n.at = Some((lo, hi));
-                    n.at_in_lemma = flow_part == Some(Part::Lemma);
-                    n.at_in_hypograph = flow_part == Some(Part::Hypograph);
-                    n.text = text;
-                }
-                Block::Hidden {
-                    kind,
-                    text,
-                    mut genoses,
-                    fields,
-                } => {
-                    let Some((flow, in_lemma)) = inline_host(&nodes, &containers, last_flow) else {
-                        continue;
-                    };
-                    let host = &nodes[flow.0 as usize];
-                    let end = if in_lemma {
-                        host.lemma.as_deref().map_or(0, str::len) as u32
-                    } else {
-                        host.text.len() as u32
-                    };
-                    let id = push(&mut nodes, Kind::Span, flow);
-                    if !genoses.iter().any(|g| g == "hidden") {
-                        genoses.push("hidden".to_string());
-                    }
-                    let n = &mut nodes[id.0 as usize];
-                    n.span_kind = Some(kind);
-                    n.at = Some((end, end));
-                    n.at_in_lemma = in_lemma;
-                    n.text = normalize_ws(&text);
-                    n.genoses = genoses;
-                    n.fields = fields;
-                }
-                Block::Character {
-                    lemma,
-                    onym,
-                    text,
-                    genoses,
-                } => {
-                    let parent = cursor(&sections, &containers, root);
-                    let id = push(&mut nodes, Kind::Character, parent);
-                    let n = &mut nodes[id.0 as usize];
-                    n.lemma = Some(normalize_ws(&lemma)).filter(|l| !l.is_empty());
-                    n.onym = onym;
-                    n.text = normalize_ws(&text);
-                    n.genoses = genoses;
-                    last_block = Some(id);
-                    stray = Some(id);
-                    whole = Some(id);
-                }
-                Block::Parsed {
-                    lo,
-                    hi,
-                    onym,
-                    parsings,
-                } => {
-                    let Some(flow) = last_flow else { continue };
-                    nodes[flow.0 as usize].declared_tokens.push(DeclaredToken {
-                        lo,
-                        hi,
-                        onym,
-                        parsings,
-                    });
-                }
-                Block::Periodos { lo, hi, id } => {
-                    let Some(flow) = last_flow else { continue };
-                    nodes[flow.0 as usize].declared_sentences.push((lo, hi, id));
-                }
-                Block::Milestone {
-                    scheme,
-                    value,
-                    at,
-                    genoses,
-                } => {
-                    let Some(flow) = last_flow else {
-                        early.push((scheme, value, genoses));
-                        continue;
-                    };
-                    // `u32::MAX`: the milestone stood in a block with
-                    // no prose of its own — the end of the flow
-                    // block before it. A section's own text is its
-                    // heading: a milestone right after a heading
-                    // stands at the heading's END (it stood at 0
-                    // there, the heading's start: its edge led to the
-                    // heading's own first word, which read the
-                    // milestone as its own, where it leads to the
-                    // first word after the heading).
-                    let at = if at == u32::MAX {
-                        let before = &nodes[flow.0 as usize];
-                        let own = match before.kind {
-                            Kind::Section => before.lemma.as_deref().unwrap_or(""),
-                            _ => before.text.as_str(),
-                        };
-                        own.len() as u32
-                    } else {
-                        at
-                    };
-                    file_milestone(&mut nodes, flow, at, scheme, value, genoses);
-                }
-                Block::Annotate { fields } => {
-                    if let Some(b) = last_block {
-                        nodes[b.0 as usize].fields.extend(fields);
-                    }
-                }
-                Block::Wear { genoses } => {
-                    if let Some(b) = last_block {
-                        let own = &mut nodes[b.0 as usize].genoses;
-                        for g in genoses {
-                            if !own.contains(&g) {
-                                own.push(g);
-                            }
-                        }
-                    }
-                }
-                Block::Text { text: handed } => {
-                    let text = normalize_ws(&handed);
-                    if text.is_empty() {
-                        blockless = true;
-                        continue;
-                    }
-                    match containers.last() {
-                        Some(&open) => {
-                            let own = &mut nodes[open.0 as usize].text;
-                            if !own.is_empty() {
-                                own.push(' ');
-                            }
-                            // (the chunk starts here in the block's text)
-                            flow_raw = Some((own.len(), handed));
-                            own.push_str(&text);
-                            last_flow = Some(open);
-                        }
-                        None => {
-                            let parent = sections.last().copied().unwrap_or(root);
-                            let id = push(&mut nodes, Kind::Paragraph, parent);
-                            nodes[id.0 as usize].text = text;
-                            last_flow = Some(id);
-                            flow_raw = Some((0, handed));
-                        }
-                    }
-                }
-                Block::Open { kind, lemma } => {
-                    // A note body opens at the document root —
-                    // litogramma's canonical document-end
-                    // placement — whatever else is open.
-                    let kind = match kind {
-                        Container::Note {
-                            onym,
-                            family,
-                            margin,
-                        } => {
-                            let id = push(&mut nodes, family.kind(), root);
-                            let n = &mut nodes[id.0 as usize];
-                            n.onym = Some(onym.trim().to_string()).filter(|o| !o.is_empty());
-                            n.margin = margin;
-                            containers.push(id);
-                            if let Some(before) = resumed {
-                                asides.push((id, before));
-                            }
-                            last_flow = Some(id);
-                            flow_raw = None;
-                            continue;
-                        }
-                        other => other,
-                    };
-                    let parent = cursor(&sections, &containers, root);
-                    let (taxis, onym) = match &kind {
-                        Container::Entry { taxis, onym } => (*taxis, onym.clone()),
-                        Container::Sense { taxis } => (*taxis, None),
-                        _ => (None, None),
-                    };
-                    let (nkind, start) = match kind {
-                        Container::Blockquote => (Kind::Blockquote, None),
-                        Container::Speech => (Kind::Speech, None),
-                        Container::UnorderedList => (Kind::UnorderedList, None),
-                        Container::OrderedList { start } => (Kind::OrderedList, Some(start)),
-                        Container::Entry { .. } => (Kind::Entry, None),
-                        Container::Sense { .. } => (Kind::Sense, None),
-                        Container::Item => (
-                            match nodes[parent.0 as usize].kind {
-                                Kind::OrderedList => Kind::OrderedItem,
-                                _ => Kind::UnorderedItem,
-                            },
-                            None,
-                        ),
-                        Container::Note { .. } => unreachable!("handled above"),
-                    };
-                    let id = push(&mut nodes, nkind, parent);
-                    last_block = Some(id);
-                    stray = Some(id);
-                    nodes[id.0 as usize].lemma =
-                        lemma.map(|l| normalize_ws(&l)).filter(|l| !l.is_empty());
-                    if let Some(start) = start {
-                        nodes[id.0 as usize].start = start;
-                    }
-                    if taxis.is_some() {
-                        nodes[id.0 as usize].taxis = taxis;
-                    }
-                    // An entry is autonym: the headword registers
-                    // as the onym a ref (`See Liberalism`) lands on,
-                    // the first bearer winning among homographs.
-                    if nkind == Kind::Entry {
-                        let n = &mut nodes[id.0 as usize];
-                        n.onym = onym
-                            .map(|o| normalize_ws(&o))
-                            .filter(|o| !o.is_empty())
-                            .or_else(|| n.lemma.clone());
-                    }
-                    if nkind == Kind::OrderedItem {
-                        // `push` already appended this item, so the
-                        // count includes it.
-                        let nth = nodes[parent.0 as usize]
-                            .children
-                            .iter()
-                            .filter(|&&c| nodes[c.0 as usize].kind == Kind::OrderedItem)
-                            .count() as i64;
-                        let start = nodes[parent.0 as usize].start;
-                        nodes[id.0 as usize].taxis = Some(start + nth - 1);
-                    }
-                    containers.push(id);
-                }
-                Block::Close { hypograph } => {
-                    if let Some(open) = containers.pop() {
-                        nodes[open.0 as usize].hypograph = hypograph
-                            .map(|h| normalize_ws(&h))
-                            .filter(|h| !h.is_empty());
-                        last_closed = Some(open);
-                        if asides.last().is_some_and(|(note, _)| *note == open) {
-                            let (_, before) = asides.pop().unwrap();
-                            last_flow = before.last_flow;
-                            flow_raw = before.flow_raw;
-                            stray = before.stray;
-                            whole = before.whole;
-                            last_block = before.last_block;
-                        }
-                    }
-                }
-                // The callout: recorded under the flow block it sits
-                // in; the edge to its body resolves after the stream,
-                // and takes it out of the tree.
-                Block::NoteRef {
-                    onym,
-                    family,
-                    margin,
-                    at,
-                } => {
-                    // A callout that is a block by itself, a
-                    // paragraph that holds nothing else, stands in
-                    // none (the user's ruling of 2026-11-27, the
-                    // Readings: "it is read as closing the block
-                    // before it, so its edge leaves that block's last
-                    // token, or the block where the reading holds no
-                    // tokens, and its at is the length of the block's
-                    // prose. Where no block precedes it, the edge
-                    // leaves the document."). Alone in a container
-                    // just opened it is the container's, with no
-                    // place: nothing of the container stands before
-                    // it. (The place it was handed is one in the
-                    // paragraph that is not made.)
-                    let just_opened = stray.filter(|s| Some(*s) != whole);
-                    let (parent, at, closes) = match (blockless, just_opened, stray) {
-                        (true, Some(container), _) => (container, None, false),
-                        (true, None, _) => match whole.or(last_flow) {
-                            Some(before) => (before, None, true),
-                            None => (root, None, false),
-                        },
-                        (false, _, Some(block)) => (block, None, false),
-                        (false, _, None) => (last_flow.unwrap_or(root), at, false),
-                    };
-                    // A declared family names the callout now; an
-                    // undeclared one is settled at resolution from
-                    // the body it reaches (footnote when dangling).
-                    let kind = family.map(NoteFamily::kind).unwrap_or(Kind::Footnote);
-                    let id = push(&mut nodes, kind, parent);
-                    let n = &mut nodes[id.0 as usize];
-                    n.deixis = true;
-                    n.closes = closes;
-                    n.family_open = family.is_none();
-                    n.margin = margin;
-                    // (the place in the text as handed, moved to the
-                    // text as folded)
-                    let at = at.map(|a| match &flow_raw {
-                        Some((base, handed)) => {
-                            (*base + normalized_offset(handed, a as usize)) as u32
-                        }
-                        None => a,
-                    });
-                    n.at = at.map(|a| (a, a));
-                    n.at_in_lemma = flow_part == Some(Part::Lemma);
-                    n.at_in_hypograph = flow_part == Some(Part::Hypograph);
-                    n.onym = Some(onym.trim().to_string()).filter(|o| !o.is_empty());
-                    last_callout = Some(id);
-                }
-                // The callout just made, else the block the event
-                // before made (its first node: the section, the
-                // paragraph, the container, the table), stands there.
-                Block::Source { offset } => {
-                    let made = (nodes.len() > first_new).then_some(NodeId(first_new as u64));
-                    if let Some(n) = last_callout.take().or(made) {
-                        nodes[n.0 as usize].source = Some(offset);
-                    }
-                }
-                Block::Ref {
-                    target,
-                    text,
-                    internal,
-                    at,
-                } => {
-                    let parent = last_flow.unwrap_or(root);
-                    let id = push(&mut nodes, Kind::Ref, parent);
-                    let n = &mut nodes[id.0 as usize];
-                    n.internal = internal;
-                    n.target = Some(target.trim().to_string()).filter(|t| !t.is_empty());
-                    n.text = text.map(|t| normalize_ws(&t)).unwrap_or_default();
-                    // (the place in the text as handed, moved to the
-                    // text as folded, as a callout's is; kept only
-                    // where the block's text has the link's words
-                    // there, so `:::at` is never a guess)
-                    if last_flow.is_some()
-                        && let Some(a) = at
-                    {
-                        let lo = match &flow_raw {
-                            Some((base, handed)) => {
-                                (*base + normalized_offset(handed, a as usize)) as u32
-                            }
-                            None => a,
-                        };
-                        let words = nodes[id.0 as usize].text.clone();
-                        let host = &nodes[parent.0 as usize];
-                        let in_part = match flow_part {
-                            Some(Part::Lemma) => host.lemma.as_deref().unwrap_or(""),
-                            Some(Part::Hypograph) => host.hypograph.as_deref().unwrap_or(""),
-                            // (a heading's text is its section's lemma)
-                            _ if host.kind == Kind::Section => host.lemma.as_deref().unwrap_or(""),
-                            _ => host.text.as_str(),
-                        };
-                        // a link that opens with white space starts
-                        // after it in the folded text
-                        let found = [lo, lo + 1].into_iter().find(|&s| {
-                            !words.is_empty()
-                                && in_part
-                                    .get(s as usize..)
-                                    .is_some_and(|rest| rest.starts_with(words.as_str()))
-                        });
-                        if let Some(s) = found {
-                            let n = &mut nodes[id.0 as usize];
-                            n.at = Some((s, s + words.len() as u32));
-                            n.at_in_lemma = flow_part == Some(Part::Lemma);
-                            n.at_in_hypograph = flow_part == Some(Part::Hypograph);
-                        }
-                    }
-                }
-                Block::Cite { target, locator } => {
-                    let parent = last_flow.unwrap_or(root);
-                    let id = push(&mut nodes, Kind::Cit, parent);
-                    let n = &mut nodes[id.0 as usize];
-                    n.internal = true;
-                    n.target = Some(target.trim().to_string()).filter(|t| !t.is_empty());
-                    n.locator = locator
-                        .map(|l| l.trim().to_string())
-                        .filter(|l| !l.is_empty());
-                }
-                Block::Bib {
-                    key,
-                    text,
-                    fields,
-                    genus,
-                } => {
-                    let parent = cursor(&sections, &containers, root);
-                    let id = push(&mut nodes, Kind::Bib, parent);
-                    last_block = Some(id);
-                    stray = Some(id);
-                    whole = Some(id);
-                    let n = &mut nodes[id.0 as usize];
-                    n.onym = Some(key.trim().to_string()).filter(|k| !k.is_empty());
-                    n.text = normalize_ws(&text);
-                    n.fields = fields
-                        .into_iter()
-                        .map(|(k, v)| (k.trim().to_string(), normalize_ws(&v)))
-                        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
-                        .collect();
-                    n.genus = genus
-                        .map(|g| g.trim().to_string())
-                        .filter(|g| !g.is_empty());
-                }
-                Block::Anchor { onym } => {
-                    let parent = last_flow.unwrap_or(root);
-                    let id = push(&mut nodes, Kind::Anchor, parent);
-                    nodes[id.0 as usize].onym =
-                        Some(onym.trim().to_string()).filter(|o| !o.is_empty());
-                }
-                Block::Label { onym } => {
-                    let onym = onym.trim().to_string();
-                    if onym.is_empty() {
-                        continue;
-                    }
-                    // The most recently opened block bears the
-                    // name — a heading's section, a paragraph, a
-                    // blockquote: the html-id / attached-\label
-                    // parity rule. A label before any block, or on
-                    // a block already named, degrades to a point.
-                    let free = last_block
-                        .map(|b| nodes[b.0 as usize].onym.is_none())
-                        .unwrap_or(false);
-                    match (last_block, free) {
-                        (Some(b), true) => {
-                            nodes[b.0 as usize].onym = Some(onym);
-                        }
-                        _ => {
-                            let parent = last_flow.unwrap_or(root);
-                            let id = push(&mut nodes, Kind::Anchor, parent);
-                            nodes[id.0 as usize].onym = Some(onym);
-                        }
-                    }
-                }
-                Block::IndexMark { term } => {
-                    let parent = last_flow.unwrap_or(root);
-                    let id = push(&mut nodes, Kind::IndexMark, parent);
-                    nodes[id.0 as usize].onym = Some(quarb_term(&term)).filter(|t| !t.is_empty());
-                }
-                Block::Verbatim { lang, text } => {
-                    let parent = cursor(&sections, &containers, root);
-                    let id = push(&mut nodes, Kind::Verbatim, parent);
-                    last_block = Some(id);
-                    stray = Some(id);
-                    whole = Some(id);
-                    let n = &mut nodes[id.0 as usize];
-                    n.lang = lang.filter(|l| !l.is_empty());
-                    n.text = text;
-                }
-                Block::Table {
-                    lemma,
-                    headers,
-                    rows,
-                } => {
-                    let parent = cursor(&sections, &containers, root);
-                    let (table, cells) = lower_table(&mut nodes, parent, lemma, headers, rows);
-                    table_node = Some(table);
-                    table_cells = cells;
-                    stray = Some(table);
-                    whole = Some(table);
-                }
-                Block::Verse {
-                    lemma,
-                    strophes,
-                    hypograph,
-                } => {
-                    let parent = cursor(&sections, &containers, root);
-                    let (id, lines) = lower_verse(&mut nodes, parent, lemma, strophes, hypograph);
-                    verse_lines = lines;
-                    last_flow = Some(id);
-                    flow_raw = None;
-                    last_block = Some(id);
-                    // (a verse block opens and closes at once)
-                    last_closed = Some(id);
-                }
-                // A mark inside a line of the verse is the line's: a
-                // milestone there governs from that line on. (The
-                // marks of every line were filed on the verse block,
-                // each with the offset it had in its own line: a
-                // verse marker at the head of the third line stood
-                // at offset 0 of the block, and all five lines of
-                // Mark 1:2 to 3 were cited `mrk.1.3`. The articles'
-                // review of 2026-11-26, D6.)
-                Block::AtLine { line } => {
-                    if let Some(&id) = line.checked_sub(1).and_then(|at| verse_lines.get(at)) {
-                        last_flow = Some(id);
-                        flow_raw = None;
-                    }
-                }
-                // A mark inside a cell of the table is the cell's. (A
-                // callout met in a cell was filed on whatever flow
-                // block stood before the table, or after it.)
-                // A mark in a block's lemma or hypograph is the
-                // block's, at its place in that part.
-                Block::AtPart { part } => {
-                    // (the lemma is the block's just opened, the
-                    // hypograph the container's just closed)
-                    let of = match part {
-                        Part::Lemma => last_block,
-                        Part::Hypograph => last_closed,
-                    };
-                    if let Some(b) = of {
-                        last_flow = Some(b);
-                        flow_raw = None;
-                        flow_part = Some(part);
-                        // (the producer says where the marks stand)
-                        stray = None;
-                    }
-                }
-                Block::AtCell { row: 0, .. } => {
-                    if let Some(table) = table_node {
-                        last_flow = Some(table);
-                        flow_raw = None;
-                    }
-                }
-                Block::AtCell { row, cell } => {
-                    let found = row
-                        .checked_sub(1)
-                        .and_then(|r| table_cells.get(r))
-                        .and_then(|r| cell.checked_sub(1).and_then(|c| r.get(c)))
-                        .and_then(|c| c.clone());
-                    if let Some((id, handed)) = found {
-                        last_flow = Some(id);
-                        flow_raw = Some((0, handed));
-                    }
-                }
-            }
+            lowering.block(block);
         }
-
-        // (the first block of the text was the last thing handed)
-        if !early.is_empty()
-            && let Some(flow) = last_flow
-            && bears_prose(&nodes[flow.0 as usize])
-        {
-            for (scheme, value, genoses) in early.drain(..) {
-                file_milestone(&mut nodes, flow, 0, scheme, value, genoses);
-            }
-        }
+        let (mut nodes, root) = lowering.finish();
         resolve_notes(&mut nodes);
         detach_notes(&mut nodes, root);
         detach_milestones(&mut nodes);
@@ -3209,6 +3614,31 @@ impl TextModel {
             let callout = caches.callout_of_body.get(&body).copied();
             return callout.and_then(|c| self.milestone_under(table, c));
         }
+        // A milestone answers "the coordinate in force at its own
+        // place, so where two stand at one token, a page and its
+        // first section, both answer the later of the two"
+        // (Readings, Citation coordinates). Its place is where its
+        // edge leads: the token it stands at, the next block's first
+        // token where it closes its own, a block under a reading
+        // that holds no tokens. It read the table at its own byte,
+        // so a mark kept at the end of the block before answered
+        // itself: a chapter's `jhn.1` beside the verse's `jhn.1.1`,
+        // both at the token `In`. (The review of 2026-12-17, text
+        // W10.) One that nothing follows, and one that stands inside
+        // its block where the reading holds no tokens, reads its own
+        // byte, as before.
+        if n.kind == Kind::Milestone
+            && let Some(&target) = self.milestone_edges().to.get(&node)
+            && target != self.milestone_block(node)
+        {
+            return match tier::virt(target) {
+                Some(v) => {
+                    let (block, at) = self.v_point(v)?;
+                    self.milestone_in_block(table, block, at)
+                }
+                None => self.milestone_under(table, target),
+            };
+        }
         // Everything else: its point in the document.
         let (block, at) = match n.kind {
             _ if n.deixis && n.at.is_some() => {
@@ -3327,7 +3757,7 @@ impl TextModel {
                 && let Some(l) = &node.lemma
                 && !l.is_empty()
             {
-                names.push(Value::Str(l.clone()));
+                names.push(Value::Str(l.to_string()));
             }
             cur = node.parent;
         }
@@ -3432,7 +3862,7 @@ impl TextModel {
             .iter()
             .map(|c| &self.nodes[c.0 as usize])
             .find(|n| n.kind == Kind::Section)
-            .and_then(|n| n.lemma.clone())
+            .and_then(|n| n.lemma.as_deref().map(str::to_string))
     }
 
     /// Attach what the document declares about itself; the format
@@ -3768,7 +4198,9 @@ impl TextModel {
             let root = NodeId(0);
             let id = push(&mut self.nodes, Kind::Character, root);
             let n = &mut self.nodes[id.0 as usize];
-            n.lemma = Some(row.name.clone()).filter(|l| !l.is_empty());
+            n.lemma = Some(row.name.clone())
+                .filter(|l| !l.is_empty())
+                .map(Into::into);
             n.onym = Some(row.id.clone());
             n.fields = row.fields.clone();
         }
@@ -3931,7 +4363,9 @@ impl TextModel {
             let root = NodeId(0);
             let id = push(&mut self.nodes, Kind::Place, root);
             let n = &mut self.nodes[id.0 as usize];
-            n.lemma = Some(row.name.clone()).filter(|l| !l.is_empty());
+            n.lemma = Some(row.name.clone())
+                .filter(|l| !l.is_empty())
+                .map(Into::into);
             n.onym = Some(row.id.clone());
             n.fields = row.fields.clone();
         }
@@ -4391,26 +4825,34 @@ impl TextModel {
             let declared_sentences = std::mem::take(&mut self.nodes[id].declared_sentences);
             let mut declared_tokens = std::mem::take(&mut self.nodes[id].declared_tokens);
             declared_tokens.sort_by_key(|t| t.lo);
-            let mut spans = if declared_sentences.is_empty() {
+            // (A declared sentence is one the block's prose holds:
+            // its ends within the prose and between two characters.
+            // One that is neither is left out, as one past the prose
+            // always was, and its id with it: the ids were counted
+            // off the sentences as declared, so the sentence after
+            // one left out answered that one's. An end inside a
+            // character ended the process: a sentence declared in a
+            // table's cell is filed on the block before the table,
+            // and its ends are places in another text.)
+            let held: Vec<(usize, usize, &String)> = declared_sentences
+                .iter()
+                .map(|(lo, hi, sid)| (*lo as usize, *hi as usize, sid))
+                .filter(|(lo, hi, _)| {
+                    lo < hi && prose.is_char_boundary(*lo) && prose.is_char_boundary(*hi)
+                })
+                .collect();
+            let mut spans: Vec<(usize, usize)> = if declared_sentences.is_empty() {
                 sentence_spans(&prose, bonds)
             } else {
-                declared_sentences
-                    .iter()
-                    .map(|(lo, hi, _)| (*lo as usize, *hi as usize))
-                    .filter(|(lo, hi)| lo < hi && *hi <= prose.len())
-                    .collect()
+                held.iter().map(|(lo, hi, _)| (*lo, *hi)).collect()
             };
             if spans.is_empty() {
                 spans.push((0, prose.len()));
             }
-            let sentence_ids: Vec<Option<String>> = if declared_sentences.is_empty() {
-                Vec::new()
-            } else {
-                declared_sentences
-                    .iter()
-                    .map(|(_, _, sid)| Some(sid.clone()))
-                    .collect()
-            };
+            let sentence_ids: Vec<Option<String>> = held
+                .iter()
+                .map(|(_, _, sid)| Some((*sid).clone()))
+                .collect();
             let sentences: Vec<(usize, usize, u32, NodeId)> = spans
                 .into_iter()
                 .enumerate()
@@ -4442,23 +4884,24 @@ impl TextModel {
                 {
                     next_declared += 1;
                 }
+                // (and its end between two characters of the prose,
+                // as a declared sentence's is)
                 if let Some(d) = declared_tokens.get(next_declared)
                     && d.lo as usize == at
                     && (d.hi as usize) > at
-                    && (d.hi as usize) <= prose.len()
+                    && prose.is_char_boundary(d.hi as usize)
                 {
                     let d = d.clone();
                     next_declared += 1;
                     skip_until = d.hi as usize;
                     let form = &prose[d.lo as usize..d.hi as usize];
                     n += 1;
-                    let (in_sentence, span, parent) = sentences
+                    let (in_sentence, parent) = sentences
                         .iter()
                         .find(|(lo, hi, _, _)| *lo <= at && at < *hi)
                         .or_else(|| sentences.last())
-                        .map(|(lo, hi, s, node)| (*s, (*lo as u32, *hi as u32), *node))
+                        .map(|(_, _, s, node)| (*s, *node))
                         .expect("a block has at least one sentence");
-                    let _ = span;
                     let tok = self.push_parsed(parent, form, &d, n, in_sentence, at as u32);
                     if let Some(o) = &d.onym {
                         by_onym.push((o.clone(), tok));
@@ -4577,7 +5020,62 @@ impl TextModel {
         s.prose = s.text.clone();
         s.taxis = Some(ordinal as i64);
         s.derived = true;
+        // Among the block's children the sentence stands where the
+        // text reads it: the sentences of an item's, a note body's
+        // or a quotation's own text before the blocks it holds, as
+        // the computed tier lists them ([`children`](Self::children)).
+        // It was appended after them, so a text's walk met a gloss
+        // after its definition once any sentence of the text was
+        // declared, where `:::n` counted it first. (The review of
+        // 2026-12-17, text W5.)
+        if self.own_text_before_blocks(block.0 as usize) {
+            let kids = &self.nodes[block.0 as usize].children;
+            let at = kids
+                .iter()
+                .take_while(|c| {
+                    let c = &self.nodes[c.0 as usize];
+                    c.kind == Kind::Sentence && c.derived
+                })
+                .count();
+            let kids = &mut self.nodes[block.0 as usize].children;
+            if kids.last() == Some(&node) && at < kids.len() - 1 {
+                kids.pop();
+                kids.insert(at, node);
+            }
+        }
         node
+    }
+
+    /// Whether a block's own text reads before the blocks it holds:
+    /// an item, a note body or a quotation with a block among its
+    /// children (`- alpha` over a nested list is `alpha`, then the
+    /// list). What stands in the block's prose is no such child (a
+    /// reference, an anchor, a span, a milestone, an index mark, a
+    /// callout), nor is a sentence of its own.
+    fn own_text_before_blocks(&self, block: usize) -> bool {
+        let n = &self.nodes[block];
+        matches!(
+            n.kind,
+            Kind::UnorderedItem
+                | Kind::OrderedItem
+                | Kind::Footnote
+                | Kind::Endnote
+                | Kind::Aside
+                | Kind::Blockquote
+        ) && n.children.iter().any(|c| {
+            let c = &self.nodes[c.0 as usize];
+            !c.deixis
+                && !matches!(
+                    c.kind,
+                    Kind::Ref
+                        | Kind::Cit
+                        | Kind::Anchor
+                        | Kind::Span
+                        | Kind::Milestone
+                        | Kind::IndexMark
+                        | Kind::Sentence
+                )
+        })
     }
 
     /// The corpus reading from a CoNLL-U annotation (the corpus
@@ -4837,7 +5335,7 @@ impl TextModel {
             let (base, doc_level) = match name {
                 Some(n) => {
                     let sec = push(&mut nodes, Kind::Section, root);
-                    nodes[sec.0 as usize].lemma = Some(n.to_string());
+                    nodes[sec.0 as usize].lemma = Some(n.to_string().into());
                     nodes[sec.0 as usize].level = Some(1);
                     (sec, 2)
                 }
@@ -4848,7 +5346,7 @@ impl TextModel {
             for (si, s) in doc.sentences.iter().enumerate() {
                 if let Some(id) = &s.newdoc {
                     let sec = push(&mut nodes, Kind::Section, base);
-                    nodes[sec.0 as usize].lemma = id.clone();
+                    nodes[sec.0 as usize].lemma = id.clone().map(Into::into);
                     nodes[sec.0 as usize].level = Some(doc_level);
                     section = Some(sec);
                     para = None;
@@ -4912,7 +5410,6 @@ impl TextModel {
             for (i, (sent, fi, si)) in sentences.into_iter().enumerate() {
                 let s = &parsed[fi].1.sentences[si];
                 let ordinal = i as u32 + 1;
-                let len = model.nodes[sent.0 as usize].prose.len() as u32;
                 let mut made: Vec<(NodeId, &ConlluToken)> = Vec::new();
                 let mut cursor = 0usize;
                 // A multiword range in force: last word id, id, form.
@@ -4942,7 +5439,6 @@ impl TextModel {
                         ordinal,
                         mwt,
                     );
-                    let _ = len;
                     // The token's offset along the sentence's surface
                     // (`# text`, or the forms joined by SpaceAfter):
                     // the next occurrence of the form from the cursor.
@@ -5071,6 +5567,9 @@ fn push(nodes: &mut Vec<Node>, kind: Kind, parent: NodeId) -> NodeId {
 /// label (a row's `th`) wins over the positional header entry —
 /// and never as folded text: addressing is property projection,
 /// the flattening rule alone spells `lemma: value`.
+///
+/// The table as handed is kept on its node ([`TableSource`]), and
+/// its grid is laid out from that when `| #` or a writer asks.
 fn lower_table(
     nodes: &mut Vec<Node>,
     parent: NodeId,
@@ -5078,198 +5577,115 @@ fn lower_table(
     headers: Option<Vec<String>>,
     rows: Vec<Vec<Cell>>,
 ) -> (NodeId, Vec<Vec<Option<(NodeId, String)>>>) {
-    // each cell's node and its text as handed, by row and place in
-    // the row; none for a cell that is empty ([`Block::AtCell`])
-    let mut placed = Vec::with_capacity(rows.len());
     let list = push(nodes, Kind::OrderedList, parent);
     {
         let n = &mut nodes[list.0 as usize];
         n.table = true;
-        n.lemma = lemma.map(|l| normalize_ws(&l)).filter(|l| !l.is_empty());
+        n.lemma = lemma
+            .map(|l| normalize_ws(&l))
+            .filter(|l| !l.is_empty())
+            .map(Into::into);
     }
-    let headers: Option<Vec<String>> = headers.map(|h| h.iter().map(|c| normalize_ws(c)).collect());
-    // The table laid out as its spans say (the HTML table model): a
-    // cell stands in the first column of its row that no span from a
-    // row above still covers, and covers `colspan` columns there and
-    // `rowspan` rows down. `covered[j]` is the rows a span from above
-    // still fills in column `j`, with the cell's text and whether it
-    // is a header cell. (A cell was named by its place among the
-    // row's cells: the one after a spanning cell took the next
-    // header by count.)
-    let mut covered: Vec<(u16, String, bool, Option<NodeId>)> = Vec::new();
-    // (text, head cell, the cell's node)
-    let mut grid: Vec<Vec<(String, bool, Option<NodeId>)>> = Vec::with_capacity(rows.len());
-    // A table of labeled rows (an infobox): no header row, and
-    // every row of two or more cells is a label and its cells, at
-    // least one of them with a value in it. The producer hands a
-    // labeled row over as its cells, each carrying the label, and a
-    // label whose cells are all empty as the label alone, a head
-    // cell. One plain row of several cells and the table is a grid
-    // without a header, where a labeled row reads with its label
-    // standing first. The format's own tree is read by the same
-    // test (`tabula`), so `| #` answers one table on both levels.
-    let labeled_row = |r: &[Cell]| !r.is_empty() && r.iter().all(|c| c.label.is_some());
-    let label_alone = |r: &[Cell]| {
-        r.first().is_some_and(|c| c.head && c.label.is_none())
-            && r[1..]
-                .iter()
-                .all(|c| !c.head && c.label.is_none() && c.text.trim().is_empty())
+    // The table as handed, and beside it each cell's text before
+    // its white space was folded, for the marks that stand in the
+    // cell ([`Block::AtCell`]).
+    let mut handed: Vec<Vec<String>> = Vec::with_capacity(rows.len());
+    let mut source = TableSource {
+        headers: headers.map(|h| h.iter().map(|c| normalize_ws(c)).collect()),
+        rows: Vec::with_capacity(rows.len()),
     };
-    let valued = |r: &[Cell]| r.iter().any(|c| !c.text.trim().is_empty());
-    let labeled = headers.is_none()
-        && rows.iter().any(|r| labeled_row(r) && valued(r))
-        && !rows
-            .iter()
-            .any(|r| r.len() >= 2 && !labeled_row(r) && !label_alone(r));
-    let mut by_label: Vec<(String, Vec<(String, Option<NodeId>)>)> = Vec::new();
-    for (i, row) in rows.into_iter().enumerate() {
+    for row in rows {
+        let mut texts = Vec::with_capacity(row.len());
+        source.rows.push(
+            row.into_iter()
+                .map(|cell| {
+                    let text = normalize_ws(&cell.text);
+                    texts.push(cell.text);
+                    SourceCell {
+                        label: cell.label,
+                        text,
+                        colspan: cell.colspan,
+                        rowspan: cell.rowspan,
+                        head: cell.head,
+                        node: None,
+                    }
+                })
+                .collect(),
+        );
+        handed.push(texts);
+    }
+    let labeled = source.labeled();
+    // each cell's node and its text as handed, by row and place in
+    // the row; none for a cell that is empty ([`Block::AtCell`])
+    let mut placed = Vec::with_capacity(source.rows.len());
+    // The columns, walked as [`TableSource::laid_out`] walks them: a
+    // cell is named by the header of the column it stands in, the
+    // first of its row that no span from a row above still covers.
+    // (A cell was named by its place among the row's cells: the one
+    // after a spanning cell took the next header by count.)
+    let mut covered: Covered<()> = Covered::default();
+    let TableSource {
+        headers,
+        rows: cells_of,
+    } = &mut source;
+    // Each column's header as its cells bear it, made once and
+    // shared. A cell held a copy of its column's header, so a
+    // table's memory at the mount was its cells times the header's
+    // bytes.
+    let shared: Vec<Option<std::sync::Arc<str>>> = headers
+        .as_ref()
+        .map(|h| {
+            h.iter()
+                .map(|c| {
+                    Some(normalize_ws(c))
+                        .filter(|c| !c.is_empty())
+                        .map(Into::into)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for (i, texts) in handed.into_iter().enumerate() {
         let item = push(nodes, Kind::OrderedItem, list);
         nodes[item.0 as usize].taxis = Some(i as i64 + 1);
         nodes[item.0 as usize].row = true;
         let cells = push(nodes, Kind::UnorderedList, item);
-        let mut placed_row = Vec::with_capacity(row.len());
-        let mut line: Vec<(String, bool, Option<NodeId>)> = Vec::new();
-        // the row's label, where it is a labeled row: a column of
-        // the table of labeled rows (a row with no value adds
-        // nothing to it), and the first cell of a grid's row
-        let row_label = (headers.is_none() && labeled_row(&row))
-            .then(|| normalize_ws(row[0].label.as_deref().unwrap_or("")));
-        let row_valued = valued(&row);
-        if !labeled && let Some(l) = &row_label {
-            line.push((l.clone(), true, None));
-        }
-        let take_covered =
-            |line: &mut Vec<(String, bool, Option<NodeId>)>,
-             covered: &mut Vec<(u16, String, bool, Option<NodeId>)>| {
-                while line.len() < covered.len() && covered[line.len()].0 > 0 {
-                    let j = line.len();
-                    covered[j].0 -= 1;
-                    line.push((covered[j].1.clone(), covered[j].2, covered[j].3));
-                }
-            };
-        for cell in row {
-            take_covered(&mut line, &mut covered);
-            let column = line.len();
-            let value = normalize_ws(&cell.text);
-            let across = usize::from(cell.colspan.max(1));
-            let down = cell.rowspan.max(1);
-            for j in column..column + across {
-                line.push((value.clone(), cell.head, None));
-                if covered.len() <= j {
-                    covered.resize(j + 1, (0, String::new(), false, None));
-                }
-                covered[j] = (down - 1, value.clone(), cell.head, None);
-            }
-            // (an empty cell keeps its place in its label's column)
-            let in_label_column = labeled && row_valued && row_label.is_some();
-            if in_label_column && let Some(l) = &row_label {
-                match by_label.iter_mut().find(|(name, _)| name == l) {
-                    Some((_, cells)) => cells.push((value.clone(), None)),
-                    None => by_label.push((l.clone(), vec![(value.clone(), None)])),
-                }
-            }
-            if value.is_empty() {
+        let mut placed_row = Vec::with_capacity(texts.len());
+        let row = &mut cells_of[i];
+        // (a labeled row of a grid without a header opens with its
+        // label, a place before its first cell)
+        let opens_with_label = !labeled
+            && headers.is_none()
+            && !row.is_empty()
+            && row.iter().all(|c| c.label.is_some());
+        let mut column = usize::from(opens_with_label);
+        for (cell, text) in row.iter_mut().zip(texts) {
+            let at = covered.pass(column, |_, ()| ());
+            column = at + usize::from(cell.colspan.max(1));
+            covered.fill(at..column, cell.rowspan.max(1) - 1, ());
+            if cell.text.is_empty() {
                 placed_row.push(None);
                 continue;
             }
-            let label = cell
-                .label
-                .as_deref()
-                .or_else(|| {
-                    headers
-                        .as_ref()
-                        .and_then(|h| h.get(column))
-                        .map(|h| h.as_str())
-                })
-                .map(normalize_ws)
-                .filter(|h| !h.is_empty());
+            // (a cell's own label is its own text, and its
+            // column's header the column's one)
+            let label: Option<std::sync::Arc<str>> = match cell.label.as_deref() {
+                Some(own) => Some(normalize_ws(own))
+                    .filter(|h| !h.is_empty())
+                    .map(Into::into),
+                None => shared.get(at).cloned().flatten(),
+            };
             let cell_item = push(nodes, Kind::UnorderedItem, cells);
             let n = &mut nodes[cell_item.0 as usize];
             n.cell = true;
             n.lemma = label;
-            n.text = value;
-            // the cell's node, wherever its text stands in the grid:
-            // across its span in this row, in the rows its span
-            // still covers, and in its label's column
-            for j in column..column + across {
-                line[j].2 = Some(cell_item);
-                covered[j].3 = Some(cell_item);
-            }
-            if in_label_column
-                && let Some(l) = &row_label
-                && let Some((_, cells)) = by_label.iter_mut().find(|(name, _)| name == l)
-                && let Some(last) = cells.last_mut()
-            {
-                last.1 = Some(cell_item);
-            }
-            placed_row.push(Some((cell_item, cell.text)));
+            n.text = cell.text.clone();
+            cell.node = Some(cell_item);
+            placed_row.push(Some((cell_item, text)));
         }
-        take_covered(&mut line, &mut covered);
-        grid.push(line);
+        covered.pass(column, |_, ()| ());
         placed.push(placed_row);
     }
-    let table_grid = if labeled {
-        // the labels are the columns, and each column of cells a
-        // row: an infobox is one row
-        let depth = by_label.iter().map(|(_, c)| c.len()).max().unwrap_or(0);
-        TableGrid {
-            header: Some(by_label.iter().map(|(l, _)| l.clone()).collect()),
-            index: false,
-            rows: (0..depth)
-                .map(|k| {
-                    by_label
-                        .iter()
-                        .map(|(_, c)| c.get(k).map(|(t, _)| t.clone()).unwrap_or_default())
-                        .collect()
-                })
-                .collect(),
-            nodes: (0..depth)
-                .map(|k| {
-                    by_label
-                        .iter()
-                        .map(|(_, c)| c.get(k).and_then(|(_, n)| *n))
-                        .collect()
-                })
-                .collect(),
-        }
-    } else {
-        let width = grid
-            .iter()
-            .map(Vec::len)
-            .chain(headers.iter().map(Vec::len))
-            .max()
-            .unwrap_or(0);
-        let header = headers.map(|mut h| {
-            h.resize(width, String::new());
-            h
-        });
-        TableGrid {
-            index: header.is_some()
-                && width > 1
-                && !grid.is_empty()
-                && grid
-                    .iter()
-                    .all(|r| r.first().is_some_and(|(_, head, _)| *head)),
-            header,
-            nodes: grid
-                .iter()
-                .map(|r| {
-                    let mut of: Vec<Option<NodeId>> = r.iter().map(|(_, _, n)| *n).collect();
-                    of.resize(width, None);
-                    of
-                })
-                .collect(),
-            rows: grid
-                .into_iter()
-                .map(|r| {
-                    let mut texts: Vec<String> = r.into_iter().map(|(t, _, _)| t).collect();
-                    texts.resize(width, String::new());
-                    texts
-                })
-                .collect(),
-        }
-    };
-    nodes[list.0 as usize].grid = Some(Box::new(table_grid));
+    nodes[list.0 as usize].grid = Some(Box::new(source));
     (list, placed)
 }
 
@@ -5288,7 +5704,10 @@ fn lower_verse(
     let verse = push(nodes, Kind::Verse, parent);
     {
         let n = &mut nodes[verse.0 as usize];
-        n.lemma = lemma.map(|l| normalize_ws(&l)).filter(|l| !l.is_empty());
+        n.lemma = lemma
+            .map(|l| normalize_ws(&l))
+            .filter(|l| !l.is_empty())
+            .map(Into::into);
         n.hypograph = hypograph
             .map(|h| normalize_ws(&h))
             .filter(|h| !h.is_empty());
@@ -5339,13 +5758,13 @@ fn flatten_node(nodes: &mut [Node], i: usize) {
         && !lemma.is_empty()
     {
         if inline_lemma {
-            lemma_part = Some(lemma.clone());
+            lemma_part = Some(lemma.to_string());
         } else if matches!(nodes[i].kind, Kind::Paragraph | Kind::Speech) {
             // A speech's lemma is its speaker — who said it,
             // not what was said: `::lemma`, never prose, so
             // the words alone are read, tokenized, counted.
         } else {
-            parts.push(lemma.clone());
+            parts.push(lemma.to_string());
         }
     }
     if !nodes[i].text.is_empty() {
@@ -5471,7 +5890,7 @@ impl TextModel {
         let mut s = n.prose.as_str();
         if let Some(lemma) = &n.lemma
             && !lemma.is_empty()
-            && let Some(rest) = s.strip_prefix(lemma.as_str())
+            && let Some(rest) = s.strip_prefix(&**lemma)
         {
             s = rest
                 .strip_prefix(": ")
@@ -5517,7 +5936,7 @@ impl TextModel {
 /// the anatomy and its aliases, the document's declared identity,
 /// the links, the corpus reading's token and sentence properties,
 /// an annotation's columns, and the annotations that answer at `::`
-/// ([`aliased_metadata`](AstAdapter::aliased_metadata)). What the
+/// ([`aliased_metadata`](ArborAdapter::aliased_metadata)). What the
 /// reads match on by name, and the keys the readings file a node's
 /// fields under themselves, written once: `tests/vocabulary.rs`
 /// holds the list to the reads' own arms and to those keys (the
@@ -5525,10 +5944,10 @@ impl TextModel {
 /// writes (a sim passed through under its name, a treebank's
 /// comment, a token's feature) is not here. A node that lacks one of these
 /// is data, never a mistyped name
-/// ([`judged_by_the_run`](AstAdapter::judged_by_the_run)).
+/// ([`judged_by_the_run`](ArborAdapter::judged_by_the_run)).
 /// The properties a node of the text level may hold as its own, in
 /// the order its record lists them
-/// ([`property_names`](AstAdapter::property_names)): the anatomy
+/// ([`property_names`](ArborAdapter::property_names)): the anatomy
 /// under its canonical names, what a kind adds (an index mark's
 /// term, a reference's target, a citation's locator), a document's
 /// declared identity. Each is of [`VOCABULARY`].
@@ -6164,7 +6583,7 @@ impl TextModel {
 
     /// The names borne by the roots outside the tree and by no node
     /// that is some node's child: no node of that name stands below
-    /// any other ([`AstAdapter::may_hold_below`]). The children are
+    /// any other ([`ArborAdapter::may_hold_below`]). The children are
     /// the arena's own lists, which is what `children` answers
     /// besides the sentences and tokens of a tier; those two names
     /// are never among them.
@@ -6389,7 +6808,88 @@ impl TextModel {
     }
 }
 
-impl AstAdapter for TextModel {
+impl TextModel {
+    /// Where the nodes of a table's cells stand in its grid
+    /// ([`quarb::adapter::TABLE_CELLS`]): `of`, by row and column of
+    /// the grid, the number of a cell in `paths` or null; `paths`,
+    /// each cell's way down from the table, the place among the
+    /// children at every step. A way, and no node id: this model's
+    /// ids are its own, and the adapter a writer holds may be one
+    /// that composes it with others and numbers its nodes anew. Its
+    /// children it hands on in their order, so a way holds under
+    /// every such adapter. (The grid answered the ids themselves, in
+    /// a value: a writer over two mounts asked the mount table for
+    /// them and lost every cell's links, and over a directory of
+    /// documents it asked for a node that was not there, and the
+    /// process ended. The review of 2026-12-17, text B1.)
+    fn table_cells(&self, table: NodeId, source: &TableSource) -> Value {
+        let laid = source.laid_out();
+        // each node's place among its parent's children, the
+        // children listed once
+        let mut places: std::collections::HashMap<
+            NodeId,
+            std::collections::HashMap<NodeId, usize>,
+        > = Default::default();
+        let mut place_of = |model: &TextModel, node: NodeId| -> Option<(NodeId, usize)> {
+            let parent = model.parent(node)?;
+            let at = *places
+                .entry(parent)
+                .or_insert_with(|| {
+                    model
+                        .children(parent)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(k, c)| (c, k))
+                        .collect()
+                })
+                .get(&node)?;
+            Some((parent, at))
+        };
+        let mut paths: Vec<Value> = Vec::new();
+        // a cell's number in `paths`, by its row and its place there
+        let numbers: Vec<Vec<Option<usize>>> = source
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| {
+                        let mut at = cell.node?;
+                        let mut way = Vec::new();
+                        while at != table {
+                            let (parent, k) = place_of(self, at)?;
+                            way.push(Value::Int(k as i64));
+                            at = parent;
+                        }
+                        way.reverse();
+                        paths.push(Value::list(way));
+                        Some(paths.len() - 1)
+                    })
+                    .collect()
+            })
+            .collect();
+        let of = laid
+            .rows
+            .iter()
+            .map(|row| {
+                Value::list(
+                    row.iter()
+                        .map(|place| match place {
+                            Place::Cell(i, k) => numbers[*i as usize][*k as usize]
+                                .map_or(Value::Null, |n| Value::Int(n as i64)),
+                            _ => Value::Null,
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        Value::record(vec![
+            ("of".to_string(), Value::list(of)),
+            ("paths".to_string(), Value::list(paths)),
+        ])
+    }
+}
+
+impl ArborAdapter for TextModel {
     /// The shelf knows how many documents, sections and tokens a
     /// step reaches; nothing is read again.
     fn estimate(&self, scope: &[&str], plan: &quarb::StepPlan<'_>) -> Option<quarb::Estimate> {
@@ -6511,28 +7011,7 @@ impl AstAdapter for TextModel {
             // own text before the blocks it holds, as the text
             // reads: `- alpha` over a nested list is `alpha`, then
             // the list.
-            let n = &self.nodes[node.0 as usize];
-            let holds_blocks = matches!(
-                n.kind,
-                Kind::UnorderedItem
-                    | Kind::OrderedItem
-                    | Kind::Footnote
-                    | Kind::Endnote
-                    | Kind::Aside
-                    | Kind::Blockquote
-            ) && n.children.iter().any(|c| {
-                let c = &self.nodes[c.0 as usize];
-                !c.deixis
-                    && !matches!(
-                        c.kind,
-                        Kind::Ref
-                            | Kind::Cit
-                            | Kind::Anchor
-                            | Kind::Span
-                            | Kind::Milestone
-                            | Kind::IndexMark
-                    )
-            });
+            let holds_blocks = self.own_text_before_blocks(node.0 as usize);
             if self.heading_text(node.0 as usize).is_some() || holds_blocks {
                 c.splice(0..0, sentences);
             } else {
@@ -6580,6 +7059,37 @@ impl AstAdapter for TextModel {
             return None;
         }
         n.parent
+    }
+
+    /// A node of the arena, a sentence or a token of a block's tier,
+    /// an annotated token's row: what this model minted, and no
+    /// other id. (The default guard asks `name`, and a virtual id is
+    /// named by its bits alone: `((!N))` over any id with bit 55 set
+    /// was a `sentence` or a `token` of no block.) A virtual id is
+    /// one the model would mint again, bit for bit, for a sentence
+    /// or a token that is there.
+    fn has_node(&self, node: NodeId) -> bool {
+        match tier::virt(node) {
+            None => {
+                (node.0 as usize) < self.nodes.len()
+                    && (node == self.root
+                        || self.parent(node).is_some()
+                        || self.name(node).is_some())
+            }
+            Some(tier::Virt::Ann { row }) => {
+                ann::ann_id(row) == node && (row as usize) < self.ann.len()
+            }
+            Some(tier::Virt::Sentence { block, k }) => {
+                tier::sentence_id(block, k) == node
+                    && self.virtual_block(block)
+                    && (k as usize) < self.tier(block).sents.len()
+            }
+            Some(tier::Virt::Token { block, k }) => {
+                tier::token_id(block, k) == node
+                    && self.virtual_block(block)
+                    && (k as usize) < self.tier(block).toks.len()
+            }
+        }
     }
 
     /// The positional index: `//token[::lower
@@ -6926,7 +7436,7 @@ impl AstAdapter for TextModel {
                 .iter()
                 .find(|(k, _)| k == "sent_id")
                 .map(|(_, v)| Value::Str(v.clone())),
-            "lemma" | "title" => n.lemma.clone().map(Value::Str),
+            "lemma" | "title" => n.lemma.as_deref().map(|l| Value::Str(l.to_string())),
             "onym" => n.onym.clone().map(Value::Str),
             // On an index mark the onym IS the term.
             "term" if n.kind == Kind::IndexMark => n.onym.clone().map(Value::Str),
@@ -6936,9 +7446,24 @@ impl AstAdapter for TextModel {
             // A cit's pinpoint, as written: `\cite[I.1]{key}`,
             // `[@key, I.1]`.
             "locator" if n.kind == Kind::Cit => n.locator.clone().map(Value::Str),
+            "grammata" | "body" => {
+                let g = self.grammata(node);
+                if g.is_empty() {
+                    None
+                } else {
+                    Some(Value::Str(g))
+                }
+            }
+            "text" => Some(Value::Str(n.prose.clone())),
             // A structured entry answers its campi (auctor,
             // titulus, annus, …) — the bibliogramma vocabulary,
-            // canonicalized upstream.
+            // canonicalized upstream. (The arm stood above the two
+            // before it, so an entry answered null for
+            // `::text`, `::grammata` and `::body`, where "the bare
+            // projection of any node is the flattened prose of its
+            // subtree (`::text` answers the same)" and "`::grammata`
+            // is the body" (Readings, The Vocabulary). The review of
+            // 2026-12-17, text B14.)
             _ if n.kind == Kind::Bib => {
                 let canon = self
                     .bib_aliases
@@ -6950,17 +7475,11 @@ impl AstAdapter for TextModel {
                     .find(|(k, _)| k == canon)
                     .map(|(_, v)| Value::Str(v.clone()))
             }
+            // (below the entry's arm, as they stood: an entry's
+            // number is its `::onym`, and whether it is a taxis too
+            // is the Readings' to say)
             "hypograph" | "attribution" => n.hypograph.clone().map(Value::Str),
             "taxis" | "ord" => n.taxis.map(Value::Int),
-            "grammata" | "body" => {
-                let g = self.grammata(node);
-                if g.is_empty() {
-                    None
-                } else {
-                    Some(Value::Str(g))
-                }
-            }
-            "text" => Some(Value::Str(n.prose.clone())),
             // Every `Key=Value` of FEATS, MISC and a CoNLL-U Plus
             // column, as the annotation spells it or case-folded.
             // A cast table's own annotation on the token (its
@@ -7086,7 +7605,9 @@ impl AstAdapter for TextModel {
             return Some(Value::Str(match n.ref_edge {
                 Some(t) => {
                     let b = &self.nodes[t.0 as usize];
-                    b.lemma.clone().unwrap_or_else(|| b.prose.clone())
+                    b.lemma
+                        .as_deref()
+                        .map_or_else(|| b.prose.clone(), str::to_string)
                 }
                 None => n.target.clone().unwrap_or_default(),
             }));
@@ -7190,9 +7711,6 @@ impl AstAdapter for TextModel {
         }
         if let Some(row) = ann::ann_row(source) {
             return self.a_link_property(row, label, target);
-        }
-        if tier::virt(source).is_some() {
-            return None;
         }
         None
     }
@@ -7351,73 +7869,29 @@ impl AstAdapter for TextModel {
         // What the document declares is the record `::head` (ruling
         // 2026-11-14); three colons are the adapter's own facts.
         match key {
-            // (to leave in 0.77) the name a kind of this reading bore
-            // in an earlier release, for the engine's note
-            quarb::adapter::KINDS_RENAMED if node == self.root => Some(Value::record(vec![
-                (
-                    SPEECH_UNTIL_075.to_string(),
-                    Value::Str(format!(
-                        "no node of a text reading is named '{SPEECH_UNTIL_075}': the \
-                         drama speech is '{SPEECH}' since 0.75"
-                    )),
-                ),
-                (
-                    POETRY_UNTIL_075.to_string(),
-                    Value::Str(format!(
-                        "no node of a text reading is named '{POETRY_UNTIL_075}': the \
-                         block of verse is '{POETRY}' since 0.75"
-                    )),
-                ),
-                (
-                    STANZA_UNTIL_075.to_string(),
-                    Value::Str(format!(
-                        "no node of a text reading is named '{STANZA_UNTIL_075}': the \
-                         stanza of a poetry block is '{STANZA}' since 0.75"
-                    )),
-                ),
-                (
-                    LINE_UNTIL_075.to_string(),
-                    Value::Str(format!(
-                        "no node of a text reading is named '{LINE_UNTIL_075}': the \
-                         line of a poetry block is '{LINE}' since 0.75"
-                    )),
-                ),
-                // (in angle brackets: a trait no node wears any more)
-                (
-                    format!("<{UNDEF_UNTIL_075}>"),
-                    Value::Str(format!(
-                        "no node of a text reading carries '{UNDEF_UNTIL_075}': an \
-                         undefined reference carries '{UNDEF}ref' since 0.75"
-                    )),
-                ),
-            ])),
             // a table's grid as its producer laid it out, for `| #`
-            quarb::adapter::TABLE_GRID => n.grid.as_ref().map(|g| {
-                let texts =
-                    |row: &[String]| Value::list(row.iter().cloned().map(Value::Str).collect());
+            // and the writers: laid out now, and kept nowhere
+            quarb::adapter::TABLE_GRID => n.grid.as_ref().map(|table| {
+                let laid = table.laid_out();
                 Value::record(vec![
                     (
                         "header".to_string(),
-                        g.header.as_deref().map(texts).unwrap_or(Value::Null),
+                        match &laid.header {
+                            Some(h) => Value::list(h.iter().cloned().map(Value::Str).collect()),
+                            None => Value::Null,
+                        },
                     ),
-                    ("index".to_string(), Value::Bool(g.index)),
+                    ("index".to_string(), Value::Bool(laid.index)),
                     (
                         "rows".to_string(),
-                        Value::list(g.rows.iter().map(|r| texts(r)).collect()),
-                    ),
-                    // (each cell's node, for a writer: its links and
-                    // its code are read from it)
-                    (
-                        "nodes".to_string(),
                         Value::list(
-                            g.nodes
+                            laid.rows
                                 .iter()
-                                .map(|r| {
+                                .map(|row| {
                                     Value::list(
-                                        r.iter()
-                                            .map(|n| match n {
-                                                Some(id) => Value::Int(id.0 as i64),
-                                                None => Value::Null,
+                                        row.iter()
+                                            .map(|&place| {
+                                                Value::Str(table.text(&laid, place).to_string())
                                             })
                                             .collect(),
                                     )
@@ -7427,6 +7901,11 @@ impl AstAdapter for TextModel {
                     ),
                 ])
             }),
+            // (and where each cell's node stands in it, for a writer:
+            // a cell's links and its code are read from its node)
+            quarb::adapter::TABLE_CELLS => {
+                n.grid.as_ref().map(|table| self.table_cells(node, table))
+            }
             "level" => n.level.map(|l| Value::Int(l as i64)),
             // A verbatim block's declared language; on the
             // literary reading, the genos after `foreign`

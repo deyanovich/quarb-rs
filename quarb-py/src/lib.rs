@@ -28,9 +28,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use quarb::AstAdapter;
+use quarb::ArborAdapter;
 use quarb::{NodeId, QueryResult, Value};
 use quarb_pyvalue::{Quantity, answer_to_py, value_to_py};
+
+/// A refusal as Python raises it, a `ValueError`. Every refusal of
+/// this module is raised here, and its words pass through the mask
+/// here ([`quarb::target::masked`]): the engine's error is masked
+/// where it is made, and what an opener says of a target it could
+/// not open, and the words of an adapter's driver, are not. (Each
+/// line raised its own `ValueError`, and a target refused by an
+/// opener reached a notebook's cell as written, its password with
+/// it.)
+fn value_error(message: impl Into<String>) -> PyErr {
+    let message = message.into();
+    PyValueError::new_err(match quarb::target::masked(&message) {
+        std::borrow::Cow::Owned(masked) => masked,
+        std::borrow::Cow::Borrowed(_) => message,
+    })
+}
 
 /// The invocation instant for `now()`, as (seconds, subsecond
 /// nanoseconds) since the Unix epoch.
@@ -210,9 +226,12 @@ impl Doc {
                     .ok_or_else(|| "the query does not close in @| pretty".to_string())?;
                 let rows: Vec<Value> =
                     quarb::table_rows_of($a, out.result, &closing.columns, &|n| self.render(n));
-                let columns = (!closing.columns.is_empty()).then_some(closing.columns.as_slice());
-                let text = quarb::tabulate_with(&rows, columns, false, b',');
-                let html = quarb::table_html_plain(&rows, columns);
+                // The two grids under the command's options, as the
+                // tool draws its closing table (the backlog's WI139):
+                // the digits, the grid's own locale and its grouping.
+                // This host prints under no locale of its own. (The
+                // plain grid was drawn, and no option read.)
+                let (text, html) = closing.drawn(&rows, None);
                 Ok((rows, text, html))
             }};
         }
@@ -280,7 +299,7 @@ impl Doc {
 /// A boxed adapter behind the one trait — the remote targets'
 /// uniform carrier, a local type so `Doc` can name it; every
 /// method forwards.
-struct Dyn(Box<dyn AstAdapter>);
+struct Dyn(Box<dyn ArborAdapter>);
 
 impl Doc {
     /// The code level rides the boxed door (no typed variant).
@@ -294,8 +313,8 @@ impl Doc {
     }
 }
 
-impl AstAdapter for Dyn {
-    quarb::forward_ast_adapter!(0);
+impl ArborAdapter for Dyn {
+    quarb::forward_arbor_adapter!(0);
 }
 
 /// Open one source as a boxed adapter — the building block for a
@@ -304,7 +323,7 @@ fn open_boxed(
     path: &str,
     graft: bool,
     no_graft: bool,
-) -> Result<(Box<dyn AstAdapter>, Render), String> {
+) -> Result<(Box<dyn ArborAdapter>, Render), String> {
     let opts = quarb_open::OpenOpts {
         graft,
         no_graft,
@@ -327,12 +346,10 @@ fn open_boxed(
 #[pyo3(signature = (paths, graft=false, no_graft=false, descend=false))]
 fn mount(paths: Vec<String>, graft: bool, no_graft: bool, descend: bool) -> PyResult<Document> {
     if descend {
-        return Err(PyValueError::new_err(
-            "descend= is retired: write graft=True",
-        ));
+        return Err(value_error("descend= is retired: write graft=True"));
     }
     if paths.is_empty() {
-        return Err(PyValueError::new_err("mount needs at least one path"));
+        return Err(value_error("mount needs at least one path"));
     }
     if paths.len() == 1 {
         return open(&paths[0], graft, no_graft, false);
@@ -340,23 +357,29 @@ fn mount(paths: Vec<String>, graft: bool, no_graft: bool, descend: bool) -> PyRe
     let mut mounts: Vec<quarb_mount::Mount> = Vec::new();
     let mut renders: Vec<Render> = Vec::new();
     for path in &paths {
-        let stem = Path::new(path.strip_prefix("git:").unwrap_or(path))
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(path)
-            .to_string();
+        // (the opener's rule first, as the other hosts name a
+        // source: the readings in front and the options set aside.
+        // The stem was taken of the whole string after `git:` alone.
+        // The review of 2026-12-17, frontends B6.)
+        let stem = quarb_open::default_mount_name(path).unwrap_or_else(|| {
+            Path::new(path.strip_prefix("git:").unwrap_or(path))
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path)
+                .to_string()
+        });
         // (in the words of every host's refusal of a name the root
         // holds; this function names a source by its file's name, so
         // the way out it names is the session's)
         if let Some(earlier) = mounts.iter().find(|m| m.name == stem) {
-            return Err(PyValueError::new_err(format!(
+            return Err(value_error(format!(
                 "mount '{path}': the root holds '{stem}' already, the source '{}'; two sources \
                  do not share a name: this function names a source by its file's name, and a \
                  Session mounts one under a name written, 'NAME=TARGET'",
                 earlier.target.as_deref().unwrap_or(&earlier.name)
             )));
         }
-        let (adapter, render) = open_boxed(path, graft, no_graft).map_err(PyValueError::new_err)?;
+        let (adapter, render) = open_boxed(path, graft, no_graft).map_err(value_error)?;
         renders.push(render);
         mounts.push(quarb_mount::Mount {
             name: stem,
@@ -367,12 +390,13 @@ fn mount(paths: Vec<String>, graft: bool, no_graft: bool, descend: bool) -> PyRe
     Ok(Document {
         doc: Doc::Mount(
             quarb_mount::MountAdapter::try_new(mounts)
-                .map_err(|e| PyValueError::new_err(format!("mount: {e}")))?,
+                .map_err(|e| value_error(format!("mount: {e}")))?,
             renders,
         ),
         fmt: "mount".into(),
         session: notebook_session(),
         hosted: Default::default(),
+        apex: None,
     })
 }
 
@@ -405,12 +429,11 @@ fn _session_mount(
     let mut incoming = Vec::new();
     for string in &strings {
         if let Some(e) = quarb::refused_mount_name(string) {
-            return Err(PyValueError::new_err(e.to_string()));
+            return Err(value_error(e.to_string()));
         }
-        let read = quarb_open::read_mount_string(string)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        if quarb::Environment::is_environment_target(&read.target) {
-            return Err(PyValueError::new_err(format!(
+        let read = quarb_open::read_mount_string(string).map_err(|e| value_error(e.to_string()))?;
+        if quarb::Environment::is_environment_target(read.target.raw()) {
+            return Err(value_error(format!(
                 "'{string}' names an environment; a notebook's own namespace is the \
                  environment 'py', and another is mounted from a command line"
             )));
@@ -419,14 +442,17 @@ fn _session_mount(
     }
     let standing: Vec<Standing> = standing
         .into_iter()
-        .map(|(name, target)| Standing { name, target })
+        .map(|(name, target)| Standing {
+            name,
+            target: target.into(),
+        })
         .collect();
     let host = Host {
         default_name: &quarb_open::default_mount_name,
         under_options: &quarb_open::target_under_options,
     };
-    let mounting = mount_into(&standing, &incoming, &host).map_err(PyValueError::new_err)?;
-    let brought = incoming.iter().any(|m| !m.target.starts_with('?'));
+    let mounting = mount_into(&standing, &incoming, &host).map_err(value_error)?;
+    let brought = incoming.iter().any(|m| !m.target.raw().starts_with('?'));
     let level = match &memory_of {
         Some(had) => had.session.borrow().diagnostics,
         None => quarb::Severity::Warning,
@@ -435,7 +461,7 @@ fn _session_mount(
         mounting
             .sources
             .into_iter()
-            .map(|s| (s.name, s.target))
+            .map(|s| (s.name, s.target.into_raw()))
             .collect(),
         mounting
             .warnings
@@ -461,17 +487,20 @@ fn _session_unmount(
     use quarb::mounting::{Host, Standing, unmount_from};
     let standing: Vec<Standing> = standing
         .into_iter()
-        .map(|(name, target)| Standing { name, target })
+        .map(|(name, target)| Standing {
+            name,
+            target: target.into(),
+        })
         .collect();
     let host = Host {
         default_name: &quarb_open::default_mount_name,
         under_options: &quarb_open::target_under_options,
     };
-    let left = unmount_from(&standing, &gone, &host).map_err(PyValueError::new_err)?;
+    let left = unmount_from(&standing, &gone, &host).map_err(value_error)?;
     Ok((
         left.sources
             .into_iter()
-            .map(|s| (s.name, s.target))
+            .map(|s| (s.name, s.target.into_raw()))
             .collect(),
         left.read_again,
     ))
@@ -505,10 +534,10 @@ fn _model_cell_statements(text: &str) -> PyResult<Option<Vec<String>>> {
     if !quarb_model::STATEMENTS.contains(&first) || matches!(first, "def" | "macro") {
         return Ok(None);
     }
-    quarb_model::parse_model(text).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    quarb_model::parse_model(text).map_err(|e| value_error(e.to_string()))?;
     quarb_model::model_statements(text)
         .map(Some)
-        .map_err(|e| PyValueError::new_err(e.to_string()))
+        .map_err(|e| value_error(e.to_string()))
 }
 
 /// Whether a text opens as a model cell does: its first word is a
@@ -543,7 +572,7 @@ fn _model_cell(text: &str) -> PyResult<Option<(Vec<String>, String)>> {
                 name: (!m.name.is_empty()).then(|| m.name.clone()),
                 target: m.target.clone(),
             }
-            .text()
+            .raw_text()
         })
         .collect();
     Ok(Some((strings, model.defs_text)))
@@ -553,7 +582,7 @@ fn _model_cell(text: &str) -> PyResult<Option<(Vec<String>, String)>> {
 /// under the refusal's code and with the statement as its site where
 /// it bears one, `context` in front of the sentence.
 fn model_told(context: &str, e: quarb_model::Refusal) -> PyErr {
-    PyValueError::new_err(match e.code() {
+    value_error(match e.code() {
         Some(_) => e
             .map_message(|m| format!("{context}: {m}"))
             .into_error()
@@ -586,7 +615,7 @@ fn modeled(doc: Doc, model: quarb_model::Model) -> PyResult<Doc> {
     // (a node the model derives renders as the model names it, and
     // every other as its source does: `ModelAdapter::locator` over
     // the document's own renderer)
-    fn over<A: AstAdapter + 'static>(
+    fn over<A: ArborAdapter + 'static>(
         base: A,
         render: impl Fn(&A, NodeId) -> String + 'static,
         model: quarb_model::Model,
@@ -655,7 +684,7 @@ fn _mount_statements(text: &str) -> PyResult<Option<Vec<String>>> {
     if !any {
         return Ok(None);
     }
-    let model = quarb_model::parse_model(text).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let model = quarb_model::parse_model(text).map_err(|e| value_error(e.to_string()))?;
     Ok(Some(
         model
             .mounts
@@ -665,7 +694,7 @@ fn _mount_statements(text: &str) -> PyResult<Option<Vec<String>>> {
                     name: (!m.name.is_empty()).then(|| m.name.clone()),
                     target: m.target.clone(),
                 }
-                .text()
+                .raw_text()
             })
             .collect(),
     ))
@@ -714,10 +743,11 @@ fn session_sources(
         // no source, as a session started with none: a bare root,
         // where an expression answers and a path finds nothing
         [] => Ok(Document {
-            doc: Doc::parse("null", "json").map_err(PyValueError::new_err)?,
+            doc: Doc::parse("null", "json").map_err(value_error)?,
             fmt: "json".into(),
             session,
             hosted: Default::default(),
+            apex: None,
         }),
         [(None, target)] => {
             let opts = quarb_open::OpenOpts {
@@ -726,12 +756,13 @@ fn session_sources(
                 ..Default::default()
             };
             let m = quarb_open::open_target(target, &opts)
-                .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+                .map_err(|e| value_error(format!("{e:#}")))?;
             Ok(Document {
                 doc: Doc::Remote(Dyn(m.adapter), m.render),
                 fmt: m.family.to_string(),
                 session,
                 hosted: Default::default(),
+                apex: Some(quarb::target::source_name(target)),
             })
         }
         many => {
@@ -742,13 +773,12 @@ fn session_sources(
                     .clone()
                     .or_else(|| quarb_open::default_mount_name(target))
                     .ok_or_else(|| {
-                        PyValueError::new_err(format!(
+                        value_error(format!(
                             "'{target}' gives no name to mount it under: write one, \
                              'NAME={target}'"
                         ))
                     })?;
-                let (adapter, render) =
-                    open_boxed(target, graft, no_graft).map_err(PyValueError::new_err)?;
+                let (adapter, render) = open_boxed(target, graft, no_graft).map_err(value_error)?;
                 renders.push(render);
                 mounts.push(quarb_mount::Mount {
                     name,
@@ -759,12 +789,13 @@ fn session_sources(
             Ok(Document {
                 doc: Doc::Mount(
                     quarb_mount::MountAdapter::try_new(mounts)
-                        .map_err(|e| PyValueError::new_err(format!("mount: {e}")))?,
+                        .map_err(|e| value_error(format!("mount: {e}")))?,
                     renders,
                 ),
                 fmt: "mount".into(),
                 session,
                 hosted: Default::default(),
+                apex: None,
             })
         }
     }
@@ -834,6 +865,12 @@ struct Document {
     /// What the notebook the document stands in gives its runs: its
     /// variables and its commands. Empty outside one.
     hosted: std::cell::RefCell<Hosted>,
+    /// The name a provenance gives the document's one source where it
+    /// is mounted alone (`quarb::Run::apex_source`): the name of its
+    /// target, where the document was opened from one. A document
+    /// made from a text has no target and no name, and several
+    /// sources are named by their mounts.
+    apex: Option<String>,
 }
 
 /// What a notebook gives the runs of its documents (the user's
@@ -865,6 +902,9 @@ struct Host {
     libraries: Vec<std::sync::Arc<dyn quarb::CommandLibrary>>,
     /// The arbor the run reads; `None` outside a document.
     arbor: Option<u64>,
+    /// The name of the document's one source mounted alone
+    /// (`Document::apex`).
+    apex: Option<String>,
 }
 
 impl Host {
@@ -875,6 +915,7 @@ impl Host {
             names: None,
             libraries: Vec::new(),
             arbor: None,
+            apex: None,
         }
     }
 
@@ -882,8 +923,13 @@ impl Host {
     /// notebook's names with a memo that lives as long as the run.
     fn run(&self) -> quarb::Run {
         let (secs, nanos) = now_parts();
+        // (the digests an entry of a provenance bears are the
+        // session's settings as the run starts)
+        let entry_digests = self.session.borrow().digests;
         quarb::Run {
             arbor: self.arbor,
+            apex_source: self.apex.clone(),
+            entry_digests,
             now: Some((secs, nanos)),
             session: Some(self.session.clone()),
             host_names: self.names.clone().map(|lookup| {
@@ -992,25 +1038,22 @@ impl Document {
             names: hosted.names.clone(),
             libraries: hosted.libraries.clone(),
             arbor: Some(*hosted.arbor.get_or_init(quarb::next_arbor)),
+            apex: self.apex.clone(),
         }
     }
 
     fn run_query(&self, query: &str, budget: Option<&str>) -> PyResult<QueryResult> {
         if let Some(spec) = budget {
-            let b = quarb::plan::Budget::parse(spec).map_err(PyValueError::new_err)?;
+            let b = quarb::plan::Budget::parse(spec).map_err(value_error)?;
             let plan = self
                 .doc
                 .plan(query, Some(&b), &self.host())
-                .map_err(PyValueError::new_err)?;
+                .map_err(value_error)?;
             if let Some(why) = b.exceeded_by(&plan) {
-                return Err(PyValueError::new_err(
-                    quarb::QuarbError::refused(why).to_string(),
-                ));
+                return Err(value_error(quarb::QuarbError::refused(why).to_string()));
             }
         }
-        self.doc
-            .execute(query, &self.host())
-            .map_err(PyValueError::new_err)
+        self.doc.execute(query, &self.host()).map_err(value_error)
     }
 }
 
@@ -1032,23 +1075,18 @@ impl Document {
         budget: Option<&str>,
     ) -> PyResult<(Vec<Py<PyAny>>, Option<String>, Option<String>)> {
         if let Some(spec) = budget {
-            let b = quarb::plan::Budget::parse(spec).map_err(PyValueError::new_err)?;
+            let b = quarb::plan::Budget::parse(spec).map_err(value_error)?;
             let plan = self
                 .doc
                 .plan(query, Some(&b), &self.host())
-                .map_err(PyValueError::new_err)?;
+                .map_err(value_error)?;
             if let Some(why) = b.exceeded_by(&plan) {
-                return Err(PyValueError::new_err(
-                    quarb::QuarbError::refused(why).to_string(),
-                ));
+                return Err(value_error(quarb::QuarbError::refused(why).to_string()));
             }
         }
         let mode = self.session.borrow().pretty;
         if quarb::closes_with_table(query) {
-            let (rows, text, grid) = self
-                .doc
-                .table(query, &self.host())
-                .map_err(PyValueError::new_err)?;
+            let (rows, text, grid) = self.doc.table(query, &self.host()).map_err(value_error)?;
             let values = rows
                 .iter()
                 .map(|v| value_to_py(py, v))
@@ -1059,7 +1097,7 @@ impl Document {
         let (result, drawing) = self
             .doc
             .execute_html(query, &self.host())
-            .map_err(PyValueError::new_err)?;
+            .map_err(value_error)?;
         let (values, plain): (Vec<Py<PyAny>>, Vec<Value>) = match result {
             QueryResult::Values(vs) => (
                 vs.iter()
@@ -1087,7 +1125,7 @@ impl Document {
 
     fn set_pretty(&self, word: &str) -> PyResult<()> {
         let mode = quarb::PrettyMode::parse(word).ok_or_else(|| {
-            PyValueError::new_err(format!(
+            value_error(format!(
                 "set_pretty({word:?}): the setting is off, structures or always"
             ))
         })?;
@@ -1121,7 +1159,7 @@ impl Document {
     /// again. Mounting an alias a second time replaces the first.
     fn mount_namespace(&self, alias: &str, module: &str) -> PyResult<()> {
         let env = quarb_pyvalue::ModuleEnvironment::namespace(alias, module, "the notebook")
-            .map_err(PyValueError::new_err)?;
+            .map_err(value_error)?;
         let mut hosted = self.hosted.borrow_mut();
         hosted.libraries.retain(|l| l.prefix() != alias);
         hosted.libraries.push(std::sync::Arc::new(env));
@@ -1175,21 +1213,19 @@ impl Document {
         budget: Option<&str>,
     ) -> PyResult<(Vec<Py<PyAny>>, Option<String>)> {
         if let Some(spec) = budget {
-            let b = quarb::plan::Budget::parse(spec).map_err(PyValueError::new_err)?;
+            let b = quarb::plan::Budget::parse(spec).map_err(value_error)?;
             let plan = self
                 .doc
                 .plan(query, Some(&b), &self.host())
-                .map_err(PyValueError::new_err)?;
+                .map_err(value_error)?;
             if let Some(why) = b.exceeded_by(&plan) {
-                return Err(PyValueError::new_err(
-                    quarb::QuarbError::refused(why).to_string(),
-                ));
+                return Err(value_error(quarb::QuarbError::refused(why).to_string()));
             }
         }
         let (result, html) = self
             .doc
             .execute_html(query, &self.host())
-            .map_err(PyValueError::new_err)?;
+            .map_err(value_error)?;
         let values = match result {
             QueryResult::Values(vs) => vs
                 .iter()
@@ -1212,7 +1248,7 @@ impl Document {
         match vs.len() {
             0 => Ok(py.None()),
             1 => Ok(vs.pop().unwrap()),
-            n => Err(PyValueError::new_err(format!(
+            n => Err(value_error(format!(
                 "query returned {n} values; use values() for streams"
             ))),
         }
@@ -1282,21 +1318,16 @@ impl Document {
         budget: Option<&str>,
     ) -> PyResult<(Vec<Py<PyAny>>, String, String)> {
         if let Some(spec) = budget {
-            let b = quarb::plan::Budget::parse(spec).map_err(PyValueError::new_err)?;
+            let b = quarb::plan::Budget::parse(spec).map_err(value_error)?;
             let plan = self
                 .doc
                 .plan(query, Some(&b), &self.host())
-                .map_err(PyValueError::new_err)?;
+                .map_err(value_error)?;
             if let Some(why) = b.exceeded_by(&plan) {
-                return Err(PyValueError::new_err(
-                    quarb::QuarbError::refused(why).to_string(),
-                ));
+                return Err(value_error(quarb::QuarbError::refused(why).to_string()));
             }
         }
-        let (rows, text, html) = self
-            .doc
-            .table(query, &self.host())
-            .map_err(PyValueError::new_err)?;
+        let (rows, text, html) = self.doc.table(query, &self.host()).map_err(value_error)?;
         let rows = rows
             .iter()
             .map(|v| value_to_py(py, v))
@@ -1315,11 +1346,11 @@ impl Document {
         let b = budget
             .map(quarb::plan::Budget::parse)
             .transpose()
-            .map_err(PyValueError::new_err)?;
+            .map_err(value_error)?;
         let plan = self
             .doc
             .plan(query, b.as_ref(), &self.host())
-            .map_err(PyValueError::new_err)?;
+            .map_err(value_error)?;
         Ok(plan.to_kaiv(query))
     }
 
@@ -1333,10 +1364,11 @@ impl Document {
 #[pyfunction]
 fn loads(text: &str, format: &str) -> PyResult<Document> {
     Ok(Document {
-        doc: Doc::parse(text, format).map_err(PyValueError::new_err)?,
+        doc: Doc::parse(text, format).map_err(value_error)?,
         fmt: format.to_string(),
         session: notebook_session(),
         hosted: Default::default(),
+        apex: None,
     })
 }
 
@@ -1349,7 +1381,7 @@ fn load(path: PathBuf, format: Option<&str>) -> PyResult<Document> {
         Some(f) => f.to_string(),
         None => format_of(&path)
             .ok_or_else(|| {
-                PyValueError::new_err(format!(
+                value_error(format!(
                     "cannot infer format from extension: {}",
                     path.display()
                 ))
@@ -1358,10 +1390,11 @@ fn load(path: PathBuf, format: Option<&str>) -> PyResult<Document> {
     };
     let text = std::fs::read_to_string(&path)?;
     Ok(Document {
-        doc: Doc::parse(&text, &format).map_err(PyValueError::new_err)?,
+        doc: Doc::parse(&text, &format).map_err(value_error)?,
         fmt: format,
         session: notebook_session(),
         hosted: Default::default(),
+        apex: Some(quarb::target::source_name(&path.display().to_string())),
     })
 }
 
@@ -1390,22 +1423,20 @@ fn load(path: PathBuf, format: Option<&str>) -> PyResult<Document> {
 #[pyo3(signature = (path, graft=false, no_graft=false, descend=false))]
 fn open(path: &str, graft: bool, no_graft: bool, descend: bool) -> PyResult<Document> {
     if descend {
-        return Err(PyValueError::new_err(
-            "descend= is retired: write graft=True",
-        ));
+        return Err(value_error("descend= is retired: write graft=True"));
     }
     let opts = quarb_open::OpenOpts {
         graft,
         no_graft,
         ..Default::default()
     };
-    let m = quarb_open::open_target(path, &opts)
-        .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+    let m = quarb_open::open_target(path, &opts).map_err(|e| value_error(format!("{e:#}")))?;
     Ok(Document {
         doc: Doc::Remote(Dyn(m.adapter), m.render),
         fmt: m.family.to_string(),
         session: notebook_session(),
         hosted: Default::default(),
+        apex: Some(quarb::target::source_name(path)),
     })
 }
 
@@ -1469,7 +1500,7 @@ fn translate(py: Python<'_>, source: &str, lang: &str, lenient: bool) -> PyResul
             "unknown source language: {other} (jq | xpath | sql)"
         )),
     }
-    .map_err(PyValueError::new_err)?;
+    .map_err(value_error)?;
     if !warnings.is_empty() {
         let warn = py.import("warnings")?;
         for w in warnings {
@@ -1487,7 +1518,7 @@ fn translate(py: Python<'_>, source: &str, lang: &str, lenient: bool) -> PyResul
 fn parse_defs(text: &str) -> PyResult<()> {
     quarb::parse_defs(text)
         .map(|_| ())
-        .map_err(|e| PyValueError::new_err(e.to_string()))
+        .map_err(|e| value_error(e.to_string()))
 }
 
 /// The previous-line forms of the interactive hosts (`&_`, `&-N`
@@ -1501,7 +1532,7 @@ fn resolve_previous_line(line: &str, labels: Vec<usize>) -> PyResult<Option<Stri
     quarb::resolve_previous_line_with(line, labels.len(), |back| {
         labels.len().checked_sub(back).map(|i| labels[i])
     })
-    .map_err(PyValueError::new_err)
+    .map_err(value_error)
 }
 
 /// Whether `text` is definitions and nothing else: False when a
@@ -1513,12 +1544,12 @@ fn resolve_previous_line(line: &str, labels: Vec<usize>) -> PyResult<Option<Stri
 #[pyo3(signature = (*args))]
 fn man(args: Vec<String>) -> PyResult<String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    quarb::man::man(&args).map_err(pyo3::exceptions::PyValueError::new_err)
+    quarb::man::man(&args).map_err(value_error)
 }
 
 #[pyfunction]
 fn defs_only(text: &str) -> PyResult<bool> {
-    quarb::defs_only(text).map_err(|e| PyValueError::new_err(e.to_string()))
+    quarb::defs_only(text).map_err(|e| value_error(e.to_string()))
 }
 
 /// Execute `query` against `input` parsed as `format` and return
@@ -1527,7 +1558,7 @@ fn defs_only(text: &str) -> PyResult<bool> {
 /// results.
 #[pyfunction]
 fn run(query: &str, input: &str, format: &str) -> PyResult<Vec<String>> {
-    let doc = Doc::parse(input, format).map_err(PyValueError::new_err)?;
+    let doc = Doc::parse(input, format).map_err(value_error)?;
     render_lines(&doc, query, &Host::plain(notebook_session()))
 }
 
@@ -1537,18 +1568,18 @@ fn run(query: &str, input: &str, format: &str) -> PyResult<Vec<String>> {
 #[pyfunction]
 fn run_file(query: &str, path: PathBuf) -> PyResult<Vec<String>> {
     let format = format_of(&path).ok_or_else(|| {
-        PyValueError::new_err(format!(
+        value_error(format!(
             "cannot infer format from extension: {}",
             path.display()
         ))
     })?;
     let input = std::fs::read_to_string(&path)?;
-    let doc = Doc::parse(&input, format).map_err(PyValueError::new_err)?;
+    let doc = Doc::parse(&input, format).map_err(value_error)?;
     render_lines(&doc, query, &Host::plain(notebook_session()))
 }
 
 fn render_lines(doc: &Doc, query: &str, host: &Host) -> PyResult<Vec<String>> {
-    match doc.execute(query, host).map_err(PyValueError::new_err)? {
+    match doc.execute(query, host).map_err(value_error)? {
         QueryResult::Nodes(ns) => Ok(ns.into_iter().map(|n| doc.render(n)).collect()),
         QueryResult::Values(vs) => Ok(vs.into_iter().map(|v| v.display_form()).collect()),
     }

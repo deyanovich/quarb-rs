@@ -305,12 +305,18 @@ fn provenance_is_path_and_mtime() {
     );
     // No dpid: the filesystem assigns none (null displays empty).
     assert_eq!(values("//guide.txt:dpid", &dir), vec![""]);
-    // The composite carries source and instant only; the kaiv
+    // The composite carries the locator and the instant; the kaiv
     // spelling prints the instant to the whole second, with its
-    // offset: an mtime is an epoch, so `Z` (ruling 2026-11-10).
+    // offset: an mtime is an epoch, so `Z` (ruling 2026-11-10). A
+    // digest stands in it only where the run asks for one (the
+    // user's rulings of 2026-12-23 on the provenance string), and
+    // the one the node answers is 64 characters with no word before
+    // them.
     let composite = values("//guide.txt:provenance", &dir);
     let instant = values("//guide.txt:instant", &dir)[0].clone();
     assert!(instant.ends_with('Z'), "{instant}");
+    let digest = values("//guide.txt:ancestry-digest", &dir)[0].clone();
+    assert!(digest.len() == 64, "{digest}");
     let expected = format!(
         "?/docs/guide.txt@{}Z",
         instant.split('.').next().unwrap().trim_end_matches('Z')
@@ -365,6 +371,33 @@ fn a_directory_link_is_transparent_to_a_child_step() {
     assert_eq!(names("/x/to-y/to-x/to-y", &dir), vec!["x/to-y"]);
     // A broken link stays a leaf.
     assert_eq!(names("/broken/*", &dir), Vec::<String>::new());
+}
+
+/// A count after a lead `//` step ends over a link to an ancestor,
+/// and counts what the walk finds. (The streamed forms asked a
+/// link's host at every node of their descendant walk, against the
+/// trait's own word, "a cycle of links cannot trap it": `//*/x.txt
+/// @| count` went round without end, a named lead step too. The
+/// review of 2026-12-17, graph B6.)
+#[test]
+#[cfg(unix)]
+fn a_streamed_count_ends_over_a_link_to_an_ancestor() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    fs::create_dir(p.join("a")).unwrap();
+    fs::write(p.join("a/x.txt"), "x").unwrap();
+    std::os::unix::fs::symlink("..", p.join("a/up")).unwrap();
+    // the walk, and the count that streams
+    assert_eq!(values("//*/x.txt | 1 @| count", &dir), vec!["1"]);
+    assert_eq!(values("//*/x.txt @| count", &dir), vec!["1"]);
+    assert_eq!(values("//a/x.txt @| count", &dir), vec!["1"]);
+    assert_eq!(values("//* @| count", &dir), vec!["3"]);
+    // a descendant step does not go through a link, streamed or
+    // walked: what stands under the link's target is not under it
+    assert_eq!(names("/a/up//x.txt", &dir), Vec::<String>::new());
+    assert_eq!(values("/a/up//x.txt @| count", &dir), vec!["0"]);
+    // a child step does
+    assert_eq!(values("/a/up/a/x.txt @| count", &dir), vec!["1"]);
 }
 
 /// A shelf for the include pattern:
@@ -522,4 +555,209 @@ fn a_listing_under_a_directory_keeps_the_mount_s_anchor() {
     assert_eq!(under("**/*.md"), ["notes.md"]);
     // the root's files are not this directory's
     assert!(under("*.txt").is_empty());
+}
+
+/// A link beside the directory it names lends that directory's
+/// children, and a node is one node however many of the frontier
+/// hold it: `//*/x.txt @| count` counted the file once for the
+/// directory and once for the link, 2 where the collected form
+/// answers one thread (the review of 2026-12-17, graph B14). The
+/// streamed count kept the nodes it visited only where its last step
+/// was no child step, "a child has one parent".
+#[test]
+#[cfg(unix)]
+fn a_link_beside_its_directory_counts_a_child_once() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    fs::create_dir_all(p.join("d")).unwrap();
+    fs::create_dir_all(p.join("e")).unwrap();
+    fs::write(p.join("d/x.txt"), "x").unwrap();
+    std::os::unix::fs::symlink("../d", p.join("e/ln")).unwrap();
+    assert_eq!(values("//*/x.txt | 1 @| count", &dir), vec!["1"]);
+    assert_eq!(values("//*/x.txt @| count", &dir), vec!["1"]);
+    assert_eq!(values("//*/x.txt:path", &dir), vec!["/d/x.txt"]);
+    // the link's own step still reaches the file
+    assert_eq!(values("/e/ln/x.txt @| count", &dir), vec!["1"]);
+    assert_eq!(
+        values("//* @| count", &dir),
+        values("//* | 1 @| count", &dir)
+    );
+}
+
+/// A file's text is read under the mount's rule
+/// (`FsAdapter::with_decoding`): its option, a byte order mark, then
+/// UTF-8; a file none of them makes a text is its bytes.
+#[test]
+fn a_files_text_is_read_under_the_mounts_rule() {
+    let dir = TempDir::new().unwrap();
+    let mut marked = vec![0xFF, 0xFE];
+    marked.extend("Sing".encode_utf16().flat_map(u16::to_le_bytes));
+    fs::write(dir.path().join("marked.txt"), &marked).unwrap();
+    fs::write(dir.path().join("latin1.txt"), [b'c', b'a', b'f', 0xE9]).unwrap();
+    fs::write(dir.path().join("plain.txt"), "Sing, goddess").unwrap();
+    let read = |adapter: &FsAdapter| -> Vec<String> {
+        match quarb::run("/* | %(:name; kind = (:: | type); t = ::)", adapter).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect(),
+            quarb::QueryResult::Nodes(_) => panic!("nodes"),
+        }
+    };
+    let plain = FsAdapter::new(dir.path()).unwrap();
+    assert_eq!(
+        read(&plain),
+        [
+            r#"%(name = "latin1.txt"; kind = "bytes"; t = [bin 4_B])"#,
+            r#"%(name = "marked.txt"; kind = "text"; t = "Sing")"#,
+            r#"%(name = "plain.txt"; kind = "text"; t = "Sing, goddess")"#,
+        ]
+    );
+    let decoding = quarb::source::SourceDecoding::default()
+        .with_option(Some("windows-1252"))
+        .unwrap();
+    let told = FsAdapter::new(dir.path()).unwrap().with_decoding(decoding);
+    assert_eq!(
+        read(&told)[0],
+        r#"%(name = "latin1.txt"; kind = "text"; t = "café")"#
+    );
+}
+
+/// A run's answer and what it was told beside it, as a host tells
+/// it: what waits from the reads outside a run, then the run's own.
+#[cfg(unix)]
+fn told(query: &str, adapter: &FsAdapter) -> (Vec<String>, Vec<String>) {
+    let (result, diagnostics) =
+        quarb::run_told_with_defs(query, &quarb::Defs::default(), adapter).unwrap();
+    let values = match result {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect(),
+        quarb::QueryResult::Nodes(_) => panic!("expected values"),
+    };
+    let lines = quarb::take_at_mount()
+        .iter()
+        .chain(diagnostics.iter())
+        .map(|d| d.line())
+        .collect();
+    (values, lines)
+}
+
+/// The value of a file that is there and cannot be read, for want of
+/// a permission, is null, and READING, the warning, names the file
+/// with the reason (the user's ruling of 2026-12-21, lang's L28). It
+/// answered null with nothing said. Once a file in a run, however
+/// many times its value is asked; a file that reads is not told of.
+/// A symbolic link whose content cannot be read is told the same
+/// way: one that leads to nothing in words of its own, one that
+/// loops in the system's (lang's readings of 2026-12-23).
+#[test]
+#[cfg(unix)]
+fn a_file_that_cannot_be_read_answers_null_and_is_told_of() {
+    use quarb::ArborAdapter;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    fs::write(p.join("notes.json"), r#"{"keeper": "Aristarchus"}"#).unwrap();
+    fs::write(
+        p.join("iliad.txt"),
+        "Sing, O goddess, the anger of Achilles",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("gone.txt", p.join("lost.txt")).unwrap();
+    std::os::unix::fs::symlink("ring-b.txt", p.join("ring-a.txt")).unwrap();
+    std::os::unix::fs::symlink("ring-a.txt", p.join("ring-b.txt")).unwrap();
+    let locked = p.join("notes.json");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // (a run as root reads it all the same: nothing to hold then)
+    if fs::read(&locked).is_ok() {
+        return;
+    }
+    let adapter = FsAdapter::new(p).unwrap();
+    let _ = quarb::take_at_mount();
+    // the file is named as the mount's target wrote it
+    let line = format!(
+        "warning READING (/notes.json): '{}' could not be read: Permission denied (os error \
+         13); its value is null. Repair or unpack it: qua man READING",
+        locked.display()
+    );
+    // outside a run (a host that reads the value to print it) the
+    // warning waits with what the mounts raised, once
+    let node = adapter
+        .children(adapter.root())
+        .into_iter()
+        .find(|&n| adapter.name(n).as_deref() == Some("notes.json"))
+        .unwrap();
+    assert_eq!(adapter.default_value(node), None);
+    assert_eq!(adapter.default_value(node), None);
+    let waiting: Vec<String> = quarb::take_at_mount().iter().map(|d| d.line()).collect();
+    assert_eq!(waiting, [line.clone()]);
+    // in a run it is the run's own, once however often the value is
+    // read, and every run that asks the value is told
+    let (values, lines) = told("/notes.json | %(a = ::; b = ::)", &adapter);
+    assert_eq!(values, ["%(a = null; b = null)"]);
+    assert_eq!(lines, [line.clone()]);
+    let (values, lines) = told("/notes.json::", &adapter);
+    assert_eq!(values, ["null"]);
+    assert_eq!(lines, [line.clone()]);
+    // a file that reads, and a symbolic link to nothing
+    let (values, lines) = told("/iliad.txt::", &adapter);
+    assert_eq!(values, [r#""Sing, O goddess, the anger of Achilles""#]);
+    assert_eq!(lines, [] as [&str; 0]);
+    // (the link's value is null, and READING says so in the link's
+    // own words: lang's reading of the ruling, 2026-12-23, "where a
+    // path enters it and where its value is asked". It read null
+    // with no word. No UNKNOWN_PROPERTY stands beside it.)
+    let lost = format!(
+        "warning READING (/lost.txt): '{}' is a symbolic link to nothing (it points at \
+         'gone.txt'); its value is null. Repair or unpack it: qua man READING",
+        p.join("lost.txt").display()
+    );
+    let (values, lines) = told("/lost.txt::", &adapter);
+    assert_eq!(values, ["null"]);
+    assert_eq!(lines, [lost.clone()]);
+    // a link that loops is refused by the system, and the line has
+    // the system's words as a file's has ("whatever the system
+    // refuses when a file's content is read for its value is the
+    // reason")
+    let ring = |name: &str| {
+        format!(
+            "warning READING (/{name}): '{}' could not be read: Too many levels of symbolic \
+             links (os error 40); its value is null. Repair or unpack it: qua man READING",
+            p.join(name).display()
+        )
+    };
+    let (values, lines) = told("/ring-a.txt::", &adapter);
+    assert_eq!(values, ["null"]);
+    assert_eq!(lines, [ring("ring-a.txt")]);
+    // in a walk each is named, as the file that cannot be read is
+    let (_, lines) = told("/*::", &adapter);
+    assert_eq!(
+        lines,
+        [lost, line.clone(), ring("ring-a.txt"), ring("ring-b.txt")]
+    );
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+/// A file that is a text under the mount's rule answers the encoding
+/// that was decided and the count of what was replaced, as a member
+/// of an archive does. It answered null to both unless it was
+/// grafted, and a malformed sequence was replaced and counted
+/// nowhere. A file that is no text under the rule answers neither.
+#[test]
+fn a_files_text_answers_its_encoding_and_what_was_replaced() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    fs::write(p.join("plain.txt"), "Sing, goddess.\n").unwrap();
+    // a byte order mark decides UTF-8, and one byte is no UTF-8
+    fs::write(p.join("marked.txt"), b"\xEF\xBB\xBFSing\xFF, goddess\n").unwrap();
+    // no mark and no UTF-8: bytes under the rule
+    fs::write(p.join("latin.bin"), b"caf\xE9\n").unwrap();
+    assert_eq!(
+        values("/* | %(:name; :::encoding; :::replaced)", &dir),
+        [
+            r#"%(name = "latin.bin"; encoding = null; replaced = null)"#,
+            r#"%(name = "marked.txt"; encoding = "UTF-8"; replaced = 1)"#,
+            r#"%(name = "plain.txt"; encoding = "UTF-8"; replaced = 0)"#
+        ]
+    );
+    assert_eq!(
+        values("/marked.txt | :meta", &dir),
+        ["size, is-dir, is-file, modified, extension, mode, permissions, fspath, encoding"]
+    );
 }

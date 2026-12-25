@@ -36,7 +36,7 @@
 //! field set (comma-separated Logpull field names).
 
 use quarb::temporal::parse_iso;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_logs::{duration_secs, percent_decode};
 use serde_json::Value as Json;
 use std::cell::RefCell;
@@ -132,9 +132,9 @@ fn parse_target(target: &str, now_secs: i64) -> Result<(Target, Option<String>),
             } else if let Some((secs, ..)) = parse_iso(&s) {
                 secs
             } else {
-                return Err(CflError::Target(quarb::target::Quoted::of(&format!(
-                    "since={s}: not a span (30min, 1h, 2d) or an ISO instant"
-                ))));
+                return Err(CflError::Target(quarb::target::Quoted::of(
+                    &quarb_logs::not_a_span(&s),
+                )));
             }
         }
     };
@@ -311,18 +311,27 @@ impl CflAdapter {
     }
 
     /// The ray of the request the node is: the identifier the service
-    /// gives every request.
+    /// gives every request. It is one step, written as a step writes
+    /// a name, so in quotes where a bare name does not spell it (the
+    /// user's ruling of 2026-12-23, L123: "one that a source keeps as
+    /// a single text is one step"). Until 0.80 the ray stood as the
+    /// service writes it.
     fn entry_id(&self, node: NodeId) -> Option<String> {
         let nodes = self.nodes.borrow();
         let mut at = Some(node);
         while let Some(id) = at {
             let n = &nodes[id.0 as usize];
             if let Kind::Entry(i) = &n.kind {
-                return self.recs[*i]
-                    .fields
-                    .iter()
-                    .find(|(k, _)| k == "RayID")
-                    .map(|(_, v)| v.to_string());
+                // (a ray the service left null names nothing. Its
+                // text was the empty one: an identifier, and the
+                // same for every such request. The review of
+                // 2026-12-17.)
+                return self.recs[*i].fields.iter().find_map(|(k, v)| match v {
+                    Value::Str(ray) if k == "RayID" && !ray.is_empty() => {
+                        Some(quarb::step_name(ray))
+                    }
+                    _ => None,
+                });
             }
             at = n.parent;
         }
@@ -345,7 +354,7 @@ impl CflAdapter {
     }
 }
 
-impl AstAdapter for CflAdapter {
+impl ArborAdapter for CflAdapter {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false
@@ -388,6 +397,16 @@ impl AstAdapter for CflAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// The requests stand in the order the log gave them and bear no
+    /// name (spec: Digests, "The chain and the nesting"): `entry` is
+    /// this reader's word for each.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root => Some(quarb::adapter::ChildrenStand::Items),
+            _ => None,
+        }
     }
 
     fn traits(&self, node: NodeId) -> Vec<String> {
@@ -555,5 +574,59 @@ mod tests {
             below.extend(a.children(n));
         }
         assert!(seen > 1, "{seen} nodes");
+    }
+
+    /// A request answers its ray, the identifier the service gives
+    /// it, and one whose ray the service left null answers none. (No
+    /// test held a store's identifier, and the null ray answered the
+    /// empty text, one identifier for every such request. The review
+    /// of 2026-12-17.) The ray is one step, written as a step writes
+    /// a name: in quotes where a bare step does not spell it, as the
+    /// last here, which holds a colon (the user's ruling of
+    /// 2026-12-23, L123).
+    #[test]
+    fn a_request_answers_its_ray() {
+        let mut docs = fixture();
+        docs.push(serde_json::json!({
+            "RayID": null,
+            "EdgeStartTimestamp": "2026-07-25T14:03:00.000Z",
+            "ClientRequestMethod": "GET"
+        }));
+        docs.push(serde_json::json!({
+            "RayID": "8a1b2c3d4e5f0002:IAD",
+            "EdgeStartTimestamp": "2026-07-25T14:04:00.000Z",
+            "ClientRequestMethod": "GET"
+        }));
+        let a = CflAdapter::from_json("zone9", &docs);
+        let rays: Vec<Option<String>> = a
+            .children(a.root())
+            .iter()
+            .map(|n| a.provenance(*n).dpid)
+            .collect();
+        assert_eq!(
+            rays,
+            vec![
+                Some("8a1b2c3d4e5f0000".to_string()),
+                Some("8a1b2c3d4e5f0001".to_string()),
+                None,
+                Some(r#""8a1b2c3d4e5f0002:IAD""#.to_string())
+            ]
+        );
+    }
+
+    /// The requests stand in the order the log gave them and bear no
+    /// name (spec: Digests, "The chain and the nesting"):
+    /// `entry` is this reader's word for each. An entry says nothing
+    /// of its fields: its traits decide.
+    #[test]
+    fn the_entries_are_items() {
+        use quarb::adapter::ChildrenStand;
+        let a = CflAdapter::from_json("zone9", &fixture());
+        assert_eq!(a.children_stand(a.root()), Some(ChildrenStand::Items));
+        let entries = a.children(a.root());
+        assert!(!entries.is_empty());
+        for entry in entries {
+            assert_eq!(a.children_stand(entry), None);
+        }
     }
 }

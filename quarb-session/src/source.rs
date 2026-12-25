@@ -46,12 +46,50 @@ pub struct Source<'a> {
 /// The readings a format word may open with.
 const READINGS: [&str; 4] = ["text", "corpus", "lit", "koine"];
 
-/// The options every source takes, as [`OPTIONS`] lists them in a
-/// refusal.
-const OPTIONS: &str = "format=, graft=, delimiter=, decimal=, null=, autounits, autounit=, units=, \
-                       slugs, sci, root=, base=; a text reading takes notes=, scheme=, \
-                       milestones= as well, a corpus: or lit: reading conllu=, sentences=, \
-                       cast=, places=, desm=, modernize= too";
+/// The name of the option that says which row holds a tabular
+/// source's header, as the engine spells it (one place:
+/// [`quarb::adapter::HEADER_ROW_OPTION`]).
+const HEADER_ROW: &str = quarb::adapter::HEADER_ROW_OPTION;
+
+/// The options every source takes, as a refusal lists them.
+fn options_listed() -> String {
+    format!(
+        "format=, graft=, delimiter=, decimal=, null=, {HEADER_ROW}=, autounits, autounit=, \
+         units=, slugs, sci, root=, base=, crosslinks=; a text reading takes notes=, scheme=, \
+         milestones=, references= as well, a corpus: or lit: reading conllu=, sentences=, \
+         cast=, places=, desm=, modernize= too"
+    )
+}
+
+/// What a source's options alone show wrong, as the native opener
+/// tells it (`quarb-open`'s `mount_string_fault`): `error SYNTAX
+/// (mount): parse error: …`, the words as they were. An option that
+/// is not known, a value that an option does not take, an option
+/// that the source's kind does not take (the documents' session's
+/// ruling of 2026-12-23 on the row of SOURCE_NOT_OPENED). What the
+/// reading of the source shows is left with no code, for the host
+/// to tell under SOURCE_NOT_OPENED.
+fn options_fault(words: String) -> anyhow::Error {
+    quarb::QuarbError::parse(words).with_site("mount").into()
+}
+
+/// Refuse a source for what its options alone show wrong
+/// ([`options_fault`]), in the words given as `format!` takes them.
+macro_rules! bail_options {
+    ($($words:tt)+) => {
+        return Err(options_fault(format!($($words)+)))
+    };
+}
+
+/// Hold a source's options to a condition, or refuse them
+/// ([`bail_options`]).
+macro_rules! ensure_options {
+    ($held:expr, $($words:tt)+) => {
+        if !$held {
+            bail_options!($($words)+);
+        }
+    };
+}
 
 /// The options of the corpus and literary readings (the native
 /// opener's `corpus_level` and `lit_level` take the same): the
@@ -73,6 +111,13 @@ struct Reading<'a> {
     /// (each the pair as written and its value).
     scheme: Option<(&'a str, &'a str)>,
     milestones: Option<(&'a str, &'a str)>,
+    /// `references=STANDARD`: every text reading's, the reference
+    /// list lowered under the standard, as the native opener's
+    /// `apply_references` lowers it (the pair as written and the
+    /// standard). The option was unknown here, so `text-html` under
+    /// `references=gost` was refused where every native text mount
+    /// takes it. (The review of 2026-12-17, frontends W3.)
+    references: Option<(&'a str, &'a str)>,
     /// The first of the corpus and literary readings' own a query
     /// named, for the refusal on a source under another reading.
     named: Option<&'a str>,
@@ -91,10 +136,21 @@ struct Options<'a> {
     /// The CSV option a query named, for the refusal on a source
     /// that is no CSV.
     csv_named: Option<&'a str>,
+    /// `headerrow=N`: the row that holds a tabular source's header,
+    /// a delimited file's line or a row of every sheet of a workbook
+    /// (the user's ruling of 2026-12-22, L107), as the native opener
+    /// reads it. The option was unknown here.
+    header_row: Option<usize>,
     base: Option<&'a str>,
     /// `graft=json2`: the pair as written and its value, the
     /// reading of the documents the mount grafts of its own.
     graft: Option<(&'a str, &'a str)>,
+    /// `crosslinks=order,customer` on a database file: the
+    /// references of these labels held in memory, as the native
+    /// opener holds them (the pair as written and its labels). The
+    /// option was unknown here. (The review of 2026-12-17, frontends
+    /// W3.)
+    crosslinks: Option<(&'a str, &'a str)>,
     reading: Reading<'a>,
 }
 
@@ -106,7 +162,7 @@ impl<'a> Options<'a> {
             .map(str::trim)
             .filter(|p| !p.is_empty());
         let (suffixes, slugs, units, rest) =
-            quarb::autounits::take_options_with_units(pairs).map_err(anyhow::Error::msg)?;
+            quarb::autounits::take_options_with_units(pairs).map_err(options_fault)?;
         let mut o = Options {
             suffixes,
             slugs,
@@ -114,37 +170,51 @@ impl<'a> Options<'a> {
             ..Options::default()
         };
         for pair in rest {
+            // (a refusal names an option and never writes its value)
+            let named = quarb::target::option_written(pair);
             match pair.split_once('=') {
                 Some(("root", v)) => o.root = Some(v),
                 None if pair == "sci" => o.sci = true,
-                Some(("sci", v)) => bail!(
+                Some(("sci", v)) => bail_options!(
                     "sci={v}: sci takes no value (it reads the tables scientifically: a \
                      superscript digit after a number an exponent, K the kelvin)"
                 ),
                 Some(("format", v)) => o.format = Some(v),
                 Some(("graft", label)) => o.graft = Some((pair, label)),
+                Some(("crosslinks", labels)) => o.crosslinks = Some((pair, labels)),
                 Some(("delimiter", label)) => {
                     o.csv = std::mem::take(&mut o.csv)
                         .with_delimiter_label(label)
-                        .map_err(anyhow::Error::new)?;
+                        .map_err(|e| options_fault(e.to_string()))?;
                     o.csv_named = Some(pair);
                 }
                 Some(("decimal", label)) => {
                     o.csv = std::mem::take(&mut o.csv)
                         .with_decimal_label(label)
-                        .map_err(anyhow::Error::new)?;
+                        .map_err(|e| options_fault(e.to_string()))?;
                     o.csv_named = Some(pair);
                 }
                 Some(("null", label)) => {
                     o.csv = std::mem::take(&mut o.csv)
                         .with_null_label(label)
-                        .map_err(anyhow::Error::new)?;
+                        .map_err(|e| options_fault(e.to_string()))?;
                     o.csv_named = Some(pair);
+                }
+                // `headerrow=3`, and the key alone, which names no
+                // row: the engine's one reading of the value, as the
+                // native opener takes it
+                Some((key, row)) if key == HEADER_ROW => {
+                    let row = quarb::adapter::header_row(row).map_err(options_fault)?;
+                    o.header_row = Some(row);
+                    o.csv.header_row = Some(row);
+                }
+                None if pair == HEADER_ROW => {
+                    bail_options!("{}", quarb::adapter::header_row("").unwrap_err())
                 }
                 Some(("base", v)) => o.base = Some(v),
                 Some((
                     key @ ("conllu" | "sentences" | "desm" | "cast" | "places" | "modernize"
-                    | "notes" | "scheme" | "milestones"),
+                    | "notes" | "scheme" | "milestones" | "references"),
                     v,
                 )) => {
                     let r = &mut o.reading;
@@ -157,10 +227,11 @@ impl<'a> Options<'a> {
                         "modernize" => r.modernize = Some(v),
                         "notes" => r.notes = Some((pair, v)),
                         "scheme" => r.scheme = Some((pair, v)),
+                        "references" => r.references = Some((pair, v)),
                         _ => {
                             // (the native opener's
                             // `set_milestones_option`, word for word)
-                            anyhow::ensure!(
+                            ensure_options!(
                                 v == "inline",
                                 "milestones={v} — milestones= takes inline (each milestone \
                                  written into the prose as its value in square brackets; the \
@@ -169,21 +240,24 @@ impl<'a> Options<'a> {
                             r.milestones = Some((pair, v));
                         }
                     }
-                    if !matches!(key, "notes" | "scheme" | "milestones") {
+                    if !matches!(key, "notes" | "scheme" | "milestones" | "references") {
                         r.named.get_or_insert(pair);
                     }
                 }
                 // the native opener runs it under the shell gate
-                Some(("annotate", _)) => bail!(
+                Some(("annotate", _)) => bail_options!(
                     "{pair:?} runs a command over the text, and this host runs none: annotate \
                      the text beforehand and name the layer with conllu="
                 ),
                 // the text is a string already: the host decoded it
-                Some(("encoding", _)) => bail!(
+                Some(("encoding", _)) => bail_options!(
                     "{pair:?} has no place here: the host hands the source over as text, \
                      decoded already"
                 ),
-                _ => bail!("unknown option {pair:?} — a source here takes {OPTIONS}"),
+                _ => bail_options!(
+                    "unknown option '{named}' — a source here takes {}",
+                    options_listed()
+                ),
             }
         }
         Ok(o)
@@ -214,22 +288,44 @@ impl Doc {
     /// binary one `bytes`.
     pub fn read(src: &Source) -> Result<Doc> {
         let opts = Options::read(src.options)?;
+        // On an archive `format=NOTATION` declares every member, as
+        // the native opener's composing layer takes it for its
+        // default notation (the user's ruling of 2026-11-29): the
+        // source stays the archive it is. It was read as the
+        // notation itself, so a zip under `format=json` was "a text
+        // format: hand its text over". (The review of 2026-12-17,
+        // frontends W3.)
+        let members_as = opts
+            .format
+            .filter(|_| matches!(src.format, "zip" | "tar" | "archive"));
         let format = match opts.format {
-            Some(n) => with_notation(src.format, n),
-            None => src.format.to_string(),
+            Some(n) if members_as.is_none() => with_notation(src.format, n),
+            _ => src.format.to_string(),
         };
         let format = format.as_str();
         let is_csv = matches!(format, "csv" | "tsv");
         if let Some(named) = opts.csv_named
             && !is_csv
         {
-            bail!("{named:?} is a CSV option, and this source is read as {format}");
+            bail_options!("{named:?} is a CSV option, and this source is read as {format}");
+        }
+        // `headerrow=N` on a source that has no header's row, in the
+        // native opener's words: a delimited file and a workbook
+        // take it, below, where each is read
+        if opts.header_row.is_some() && !is_csv && !matches!(format, "xlsx" | "xls" | "ods") {
+            bail_options!(
+                "{HEADER_ROW}= names the row that holds the header of a tabular source (a \
+                 delimited file's line, a row of every sheet of a workbook); this source is \
+                 read as {format} and has none"
+            );
         }
         let is_site = matches!(format, "site-tar" | "web");
         if let Some(base) = opts.base
             && !is_site
         {
-            bail!("\"base={base}\" is a site's option, and this source is read as {format}");
+            bail_options!(
+                "\"base={base}\" is a site's option, and this source is read as {format}"
+            );
         }
         // `graft=json2` (ruling 2026-11-17) selects the reading of
         // the documents a mount grafts of its own: an archive's
@@ -239,7 +335,7 @@ impl Doc {
         if let Some((named, _)) = opts.graft
             && !matches!(format, "sqlite" | "db" | "zip" | "tar" | "archive")
         {
-            bail!(
+            bail_options!(
                 "{named:?} selects the reading of the documents a mount grafts (the members \
                  of an archive, the cells of a database), and this source is read as \
                  {format}: read it under the property reading by its format word, json2 \
@@ -248,14 +344,12 @@ impl Doc {
         }
         #[cfg(feature = "compose")]
         let data_graft = match opts.graft {
-            Some((_, label)) => {
-                quarb_compose::DataGraft::parse(label).map_err(anyhow::Error::msg)?
-            }
+            Some((_, label)) => quarb_compose::DataGraft::parse(label).map_err(options_fault)?,
             None => quarb_compose::DataGraft::default(),
         };
         #[cfg(not(feature = "compose"))]
         if let Some((named, _)) = opts.graft {
-            bail!("{named:?}: this build grafts no documents");
+            bail_options!("{named:?}: this build grafts no documents");
         }
         let reading = match format.split_once('-') {
             Some((r @ ("corpus" | "lit"), notation)) => Some((r, notation)),
@@ -265,7 +359,7 @@ impl Doc {
         if let Some(named) = opts.reading.named
             && reading.is_none()
         {
-            bail!(
+            bail_options!(
                 "{named:?} is an option of the corpus: and lit: readings, and this source is \
                  read as {format}"
             );
@@ -283,22 +377,58 @@ impl Doc {
                 // (`notes=` too: it is set before the text is tokenized;
                 // and `scheme=`, which the literary reader is handed)
                 _ if reading.is_some()
+                    && reading_over_archive(format).is_none()
                     && (opts.reading.named.is_some()
                         || opts.reading.notes.is_some()
-                        || opts.reading.scheme.is_some()) =>
+                        || opts.reading.scheme.is_some()
+                        || opts.reading.references.is_some()) =>
                 {
                     let (level, notation) = reading.unwrap_or_default();
                     Doc::Text(reading_with(level, notation, src, &opts.reading)?)
                 }
-                ("sqlite" | "db", Some(bytes), _) => Doc::sqlite_bytes(bytes)?,
+                ("sqlite" | "db", Some(bytes), _) => {
+                    #[cfg_attr(not(feature = "sqlite"), allow(unused_mut))]
+                    let mut doc = Doc::sqlite_bytes(bytes)?;
+                    #[cfg(feature = "sqlite")]
+                    if let (Some((named, labels)), Doc::Sqlite(a)) = (opts.crosslinks, &mut doc) {
+                        // (the native opener's `set_crosslinks_option`,
+                        // word for word)
+                        let labels: Vec<String> = labels
+                            .split(',')
+                            .map(|l| l.trim().to_string())
+                            .filter(|l| !l.is_empty())
+                            .collect();
+                        ensure_options!(
+                            !labels.is_empty(),
+                            "{named}: crosslinks= names the references to hold in memory by \
+                             their labels, as in ?crosslinks=order,customer"
+                        );
+                        a.hold_crosslinks(&labels).map_err(anyhow::Error::msg)?;
+                    }
+                    doc
+                }
                 // a workbook, every sheet a table: calamine tells xlsx,
                 // xls and ods by the bytes
                 #[cfg(feature = "xlsx")]
                 ("xlsx" | "xls" | "ods", Some(bytes), _) => {
-                    let a = Rc::new(
-                        quarb_xlsx::XlsxAdapter::from_bytes(bytes)
-                            .map_err(|e| anyhow::anyhow!("reading the workbook: {e}"))?,
-                    );
+                    // (its headers on the row the mount names, where
+                    // it names one, `headerrow=N`; and where the mount
+                    // names one sheet as its root too, the row is that
+                    // sheet's alone and no other sheet is looked at,
+                    // as the native opener reads it)
+                    // (and the mount holds that sheet alone whether or
+                    // not it names a row, so nothing is told of a
+                    // sheet that is not mounted)
+                    let read = match opts.root.and_then(quarb::target::first_step) {
+                        Some(sheet) => quarb_xlsx::XlsxAdapter::from_bytes_sheet_at(
+                            bytes,
+                            opts.header_row,
+                            &sheet,
+                        ),
+                        None => quarb_xlsx::XlsxAdapter::from_bytes_at(bytes, opts.header_row),
+                    };
+                    let a =
+                        Rc::new(read.map_err(|e| anyhow::anyhow!("reading the workbook: {e}"))?);
                     let r = a.clone();
                     Doc::Boxed(
                         Dyn(Box::new(quarb_mount::Shared(a))),
@@ -320,7 +450,9 @@ impl Doc {
                     let a = Rc::new(
                         quarb_compose::ComposeAdapter::new(archive)
                             .with_source_bytes(quarb_compose::archive_member_bytes)
+                            .with_source_unread(quarb_compose::archive_member_unread)
                             .with_data_graft(data_graft)
+                            .with_default_notation(members_as.map(str::to_string))
                             .with_string_reader(string_reader()),
                     );
                     let r = a.clone();
@@ -331,6 +463,50 @@ impl Doc {
                     )
                 }
                 ("zip" | "tar" | "archive", _, _) => {
+                    binary_source(format, "an archive", "archives")?
+                }
+                // A reading over an archive's members, `text:forms.zip`
+                // (the native opener's archive of documents; the user's
+                // ruling of 2026-12-21 on L26, "(a)": a reading's
+                // members are read as a directory's files are). The
+                // members stand as the archive lists them, and each
+                // one that the reading takes is read at its level from
+                // its bytes. (No host handed an archive over under a
+                // reading: the page fetched it as a text, and the
+                // text level read the archive's bytes as plain prose,
+                // nine paragraphs for a zip of forty-six Word files.)
+                #[cfg(feature = "archives")]
+                (f, Some(bytes), _) if reading_over_archive(f).is_some() => {
+                    let (level, _) = reading_over_archive(f).unwrap_or_default();
+                    if let Some(named) = opts.reading.named {
+                        bail_options!(
+                            "{named:?} is an option of a reading over one document, and this \
+                             host hands the members of an archive to the reading with none"
+                        );
+                    }
+                    let archive = quarb_archive::ArchiveAdapter::from_bytes(bytes)
+                        .map_err(|e| anyhow::anyhow!("reading the archive: {e}"))?;
+                    let reader = member_reader(level);
+                    let a = Rc::new(
+                        quarb_compose::ComposeAdapter::new(archive)
+                            .with_source_bytes(quarb_compose::archive_member_bytes)
+                            .with_source_unread(quarb_compose::archive_member_unread)
+                            .with_document_graft(quarb_compose::DocumentGraft::Text)
+                            // (an archive inside this one hands the same
+                            // reader to its own members)
+                            .with_member_documents(reader.clone())
+                            .with_document_nodes(reader)
+                            .with_data_graft(data_graft)
+                            .with_string_reader(string_reader()),
+                    );
+                    let r = a.clone();
+                    Doc::Boxed(
+                        Dyn(Box::new(quarb_mount::Shared(a))),
+                        Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
+                        "archive",
+                    )
+                }
+                (f, _, _) if reading_over_archive(f).is_some() => {
                     binary_source(format, "an archive", "archives")?
                 }
                 // a word processor's file at the text level, and its
@@ -365,14 +541,42 @@ impl Doc {
                 (_, None, None) => bail!("a source needs text or bytes"),
             })
         })?;
+        // (a database's option on a source that is none, in the
+        // native opener's words)
+        if let Some((named, _)) = opts.crosslinks
+            && !matches!(format, "sqlite" | "db")
+        {
+            bail_options!(
+                "{named}: crosslinks= holds the named references of a database in memory; \
+                 this source declares none"
+            );
+        }
         // (the options of the text readings, on a source that is none)
         if let Some((named, _)) = opts.reading.scheme.or(opts.reading.milestones)
             && !matches!(doc, Doc::Text(_))
         {
-            bail!(
+            bail_options!(
                 "{named:?} is an option of the text readings (text:, corpus:, lit:, koine:), \
                  and this source is read as {format}"
             );
+        }
+        // `references=` at the text and koine levels: the list
+        // lowered in the model just built, before its notes are
+        // mounted, in the native opener's order
+        if let Some((named, standard)) = opts.reading.references
+            && reading.is_none()
+        {
+            match &mut doc {
+                // (it refuses a standard that it does not read: a
+                // value that the option does not take)
+                Doc::Text(model) => {
+                    model.lower_references(standard).map_err(options_fault)?;
+                }
+                _ => bail_options!(
+                    "{named:?} is an option of the text readings (text:, corpus:, lit:, \
+                     koine:), and this source is read as {format}"
+                ),
+            }
         }
         // `notes=` at the text and koine levels, where nothing is
         // tokenized: the notes in the tree
@@ -381,7 +585,7 @@ impl Doc {
         {
             match &mut doc {
                 Doc::Text(model) => mount_notes_as(model, how, None)?,
-                _ => bail!(
+                _ => bail_options!(
                     "{named:?} is an option of the text readings (text:, corpus:, lit:, \
                      koine:), and this source is read as {format}"
                 ),
@@ -403,12 +607,12 @@ impl Doc {
         let (adapter, render) = composed(adapter, render, relational, data_graft);
         #[cfg(not(feature = "compose"))]
         let (adapter, render) = composed(adapter, render, relational);
-        let (adapter, render): (Box<dyn quarb::AstAdapter>, Render) = if opts.sci {
+        let (adapter, render): (Box<dyn quarb::ArborAdapter>, Render) = if opts.sci {
             (Box::new(quarb::Scientific { inner: adapter }), render)
         } else {
             (adapter, render)
         };
-        let (adapter, render): (Box<dyn quarb::AstAdapter>, Render) =
+        let (adapter, render): (Box<dyn quarb::ArborAdapter>, Render) =
             if opts.suffixes.is_none() && opts.slugs.is_none() && opts.units.is_empty() {
                 (adapter, render)
             } else {
@@ -432,14 +636,14 @@ impl Doc {
                     Box::new(move |n| w.locate(n, &*render)),
                 )
             };
-        let (adapter, render): (Box<dyn quarb::AstAdapter>, Render) = match opts.root {
+        let (adapter, render): (Box<dyn quarb::ArborAdapter>, Render) = match opts.root {
             None => (adapter, render),
             Some(root) => {
                 let rooted = quarb::rooted::Rooted::at(adapter, root)
                     .map_err(|e| anyhow::anyhow!("root={root}: {e}"))?;
                 // the locator renders relative to the root as the
                 // paths do
-                let root_loc = render(quarb::AstAdapter::root(&rooted));
+                let root_loc = render(quarb::ArborAdapter::root(&rooted));
                 (
                     Box::new(rooted),
                     Box::new(move |n| {
@@ -458,6 +662,75 @@ impl Doc {
 }
 
 type Render = Box<dyn Fn(NodeId) -> String>;
+
+/// A reading over an archive's members, by the format word a host
+/// hands over, `text-zip`, `corpus-tar`, `lit-archive`: the reading
+/// and the archive's word. `None` for any other format.
+fn reading_over_archive(format: &str) -> Option<(&'static str, &str)> {
+    let (reading, kind) = format.split_once('-')?;
+    let reading = ["text", "corpus", "lit"]
+        .into_iter()
+        .find(|r| *r == reading)?;
+    matches!(kind, "zip" | "tar" | "archive").then_some((reading, kind))
+}
+
+/// The reader of an archive's members under a reading, the twin of
+/// the native opener's: a member that the reading takes by its name
+/// is read at the reading's level from its bytes, and knows itself
+/// by its path under the archive's root. A member that the reading
+/// does not take, one this host has no reader for and one whose
+/// bytes do not read stay leaves.
+#[cfg(feature = "archives")]
+fn member_reader(
+    level: &'static str,
+) -> quarb_compose::DocumentNodes<quarb_archive::ArchiveAdapter> {
+    Rc::new(
+        move |archive: &quarb_archive::ArchiveAdapter, node: NodeId| {
+            let name = quarb::ArborAdapter::name(archive, node)?;
+            let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())?;
+            let ext = ext.as_str();
+            // (what the native reader takes of a directory's files,
+            // for the notations this host reads)
+            let edition = matches!(ext, "atd" | "atk" | "usfm" | "sfm" | "fb2");
+            let takes = match level {
+                "lit" => edition || ext == "xml",
+                _ => {
+                    edition
+                        || matches!(
+                            ext,
+                            "docx"
+                                | "odt"
+                                | "md"
+                                | "markdown"
+                                | "html"
+                                | "htm"
+                                | "txt"
+                                | "tex"
+                                | "xml"
+                                | "rtf"
+                        )
+                }
+            };
+            if !takes {
+                return None;
+            }
+            let bytes = archive.member_octets(node)?;
+            let mut model = match ext {
+                "docx" | "odt" => {
+                    let mut m = document_text(ext, Some(&bytes)).ok()?;
+                    if level == "corpus" {
+                        m.tokenize();
+                    }
+                    m
+                }
+                _ => text_reading(level, ext, std::str::from_utf8(&bytes).ok()?).ok()?,
+            };
+            model.set_document_path(&quarb::name_path(archive, node));
+            model.forget_source_offsets();
+            Some(model)
+        },
+    )
+}
 
 /// The refusal for a binary source this build has no reader for, or
 /// one handed over as text.
@@ -526,13 +799,13 @@ fn document_text(kind: &str, bytes: Option<&[u8]>) -> Result<TextModel> {
 /// the native opener mounts one.
 #[cfg(feature = "compose")]
 fn composed(
-    adapter: Box<dyn quarb::AstAdapter>,
+    adapter: Box<dyn quarb::ArborAdapter>,
     render: Render,
     relational: bool,
     data_graft: quarb_compose::DataGraft,
-) -> (Box<dyn quarb::AstAdapter>, Render) {
+) -> (Box<dyn quarb::ArborAdapter>, Render) {
     use quarb_compose::ComposeAdapter;
-    if quarb::AstAdapter::grafts_on_demand(&adapter) {
+    if quarb::ArborAdapter::grafts_on_demand(&adapter) {
         return (adapter, render);
     }
     let layer = ComposeAdapter::new(Dyn(adapter))
@@ -553,10 +826,10 @@ fn composed(
 
 #[cfg(not(feature = "compose"))]
 fn composed(
-    adapter: Box<dyn quarb::AstAdapter>,
+    adapter: Box<dyn quarb::ArborAdapter>,
     render: Render,
     _relational: bool,
-) -> (Box<dyn quarb::AstAdapter>, Render) {
+) -> (Box<dyn quarb::ArborAdapter>, Render) {
     (adapter, render)
 }
 
@@ -623,7 +896,7 @@ fn reading_with(level: &str, notation: &str, src: &Source, o: &Reading) -> Resul
         // A treebank is its own annotation and its own tokens: the
         // spelling table and the two tables still apply.
         ("corpus", "conllu" | "conllup") => {
-            anyhow::ensure!(
+            ensure_options!(
                 o.conllu.is_none(),
                 "corpus: a treebank is its own annotation — conllu= applies to prose"
             );
@@ -631,7 +904,7 @@ fn reading_with(level: &str, notation: &str, src: &Source, o: &Reading) -> Resul
                 .map_err(|e| anyhow::anyhow!("reading CoNLL-U: {e}"))?;
             if let Some(t) = o.modernize {
                 m.set_orthography(t)
-                    .map_err(|e| anyhow::anyhow!("corpus: {e}"))?;
+                    .map_err(|e| options_fault(format!("corpus: {e}")))?;
             }
             if let Some(rows) = table("cast", o.cast)? {
                 m.apply_cast(&rows);
@@ -646,21 +919,28 @@ fn reading_with(level: &str, notation: &str, src: &Source, o: &Reading) -> Resul
         (_, "docx" | "odt") => return Err(no_such_reading(level, notation)),
         _ => lit_level(notation, text()?, o.scheme.map(|(_, scheme)| scheme))?,
     };
+    // (the reference list first, then the notes, before the text is
+    // tokenized: the native opener's order)
+    if let Some((_, standard)) = o.references {
+        model
+            .lower_references(standard)
+            .map_err(|e| options_fault(format!("{level}: {e}")))?;
+    }
     if let Some((_, how)) = o.notes {
         mount_notes_as(&mut model, how, Some(level))?;
     }
     if let Some(t) = o.modernize {
         model
             .set_orthography(t)
-            .map_err(|e| anyhow::anyhow!("{level}: {e}"))?;
+            .map_err(|e| options_fault(format!("{level}: {e}")))?;
     }
     if let Some(name) = o.sentences {
-        anyhow::ensure!(
+        ensure_options!(
             o.conllu.is_none(),
             "{level}: sentences= is a given segmentation of its own; it takes neither \
              conllu= nor annotate="
         );
-        anyhow::ensure!(
+        ensure_options!(
             o.desm.is_empty(),
             "{level}: sentences= gives the sentences as they are; desm= does not apply"
         );
@@ -722,7 +1002,7 @@ fn cited<R>(_: (Option<&str>, bool), read: impl FnOnce() -> R) -> R {
 /// and hold no tokens (`omit`, its name through 0.74, is taken as it).
 fn mount_notes_as(model: &mut TextModel, how: &str, level: Option<&str>) -> Result<()> {
     let level = level.map(|l| format!("{l}: ")).unwrap_or_default();
-    anyhow::ensure!(
+    ensure_options!(
         matches!(how, "mounted" | "hidden" | "omit"),
         "{level}notes={how} — notes= takes mounted or hidden (a note stands outside the tree \
          by default)"

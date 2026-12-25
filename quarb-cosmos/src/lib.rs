@@ -23,7 +23,7 @@
 //! (base64, as the portal hands it out); `endpoint=URL` points
 //! at an emulator or mock.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::cell::RefCell;
 
 /// An error connecting to or reading Cosmos DB.
@@ -438,14 +438,23 @@ impl CosmosAdapter {
     }
 }
 
-/// The kind word of a JSON value held by a field node (spec: Traits).
-fn json_kind(v: &serde_json::Value) -> &'static str {
+/// The kind word of a JSON value held by a field node (spec: Traits):
+/// `list` for an array, and a scalar's type. An object has none: the
+/// container that holds its members under names is a node and nothing
+/// more, so it carries no trait, its kind reads `node` and `<!*>`
+/// selects it (the user's ruling of 2026-12-22, AT9: "In quarb, arrays
+/// are @-prefixed, scalars are properties, and objects are nodes",
+/// which lang reads as of the container and of no format). The word
+/// was `map` until 0.80.
+fn json_kind(v: &serde_json::Value) -> Option<&'static str> {
     match v {
-        serde_json::Value::Object(_) => "map",
-        serde_json::Value::Array(_) => "list",
-        v => scalar(v)
-            .map(|s| quarb::adapter::value_kind(&s))
-            .unwrap_or("null"),
+        serde_json::Value::Object(_) => None,
+        serde_json::Value::Array(_) => Some("list"),
+        v => Some(
+            scalar(v)
+                .map(|s| quarb::adapter::value_kind(&s))
+                .unwrap_or("null"),
+        ),
     }
 }
 
@@ -463,7 +472,7 @@ fn scalar(v: &serde_json::Value) -> Option<Value> {
     }
 }
 
-impl AstAdapter for CosmosAdapter {
+impl ArborAdapter for CosmosAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -478,6 +487,20 @@ impl AstAdapter for CosmosAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// The containers are a set under their names, a container's
+    /// documents a set under their `id`s, which are the data's own
+    /// keys, and a document's fields a set under their names (spec:
+    /// Digests, "The chain and the nesting"): the same data in the
+    /// store and in a JSON file nests alike.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root | Kind::Container { .. } | Kind::Doc { .. } => {
+                Some(quarb::adapter::ChildrenStand::Members)
+            }
+            _ => None,
+        }
     }
 
     /// The siblings of a node were read with it, so the names that
@@ -537,12 +560,15 @@ impl AstAdapter for CosmosAdapter {
         }
     }
 
+    /// `<container>`, `<document>`, `<list>`, or the scalar's kind.
+    /// An object among a document's fields carries no trait
+    /// ([`json_kind`]); a document keeps `<document>`.
     fn traits(&self, node: NodeId) -> Vec<String> {
         match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Root => vec!["database".into()],
             Kind::Container { .. } => vec!["container".into()],
             Kind::Doc { .. } => vec!["document".into()],
-            Kind::Field { value } => vec![json_kind(value).into()],
+            Kind::Field { value } => json_kind(value).map(String::from).into_iter().collect(),
         }
     }
 
@@ -575,6 +601,11 @@ impl AstAdapter for CosmosAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a keyed container carried until 0.80, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(|| quarb::adapter::keyed_trait_renamed("map"));
+        }
         // (the trait a list node carried until 0.79, for the
         // engine's note: KIND_RENAMED)
         if key == quarb::adapter::KINDS_RENAMED {

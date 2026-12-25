@@ -40,7 +40,7 @@ pub(crate) enum StepOrdinals<'a> {
 /// predicates and pattern guards along the way read `$*k` under it.
 pub(crate) fn navigate_paths(
     elems: &[PathElem],
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     start: NodeId,
     trace: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
@@ -193,11 +193,31 @@ pub(crate) fn navigate_paths(
                     if succs.is_empty() {
                         crate::graph::threads::ended(&ext.trail, step_first);
                     }
-                    next.extend(succs.into_iter().map(|(s, edge)| {
+                    // What the step's predicates bound at each node
+                    // it kept goes with the path from here, and a
+                    // step that bound nothing hands on what the path
+                    // had: taken out of the run's record, which holds
+                    // a step's captures by node only while the step
+                    // is taken.
+                    let bound: Vec<Option<std::sync::Arc<crate::pipeline::Captured>>> = succs
+                        .iter()
+                        .map(|(s, _)| {
+                            crate::pipeline::with_run(|r| r.walk_captures.get(s).cloned())
+                                .map(std::sync::Arc::new)
+                                .or_else(|| ext.captured.clone())
+                        })
+                        .collect();
+                    crate::pipeline::with_run(|r| {
+                        for (s, _) in &succs {
+                            r.walk_captures.remove(s);
+                        }
+                    });
+                    next.extend(succs.into_iter().zip(bound).map(|((s, edge), captured)| {
                         let arrived = edge.into_iter().collect();
                         (
                             Some(i),
                             GraphExt {
+                                captured,
                                 node: s,
                                 // every step counts one, a deep
                                 // step too (`$STEPS`)
@@ -217,8 +237,11 @@ pub(crate) fn navigate_paths(
                     }));
                 }
                 PathElem::Group(group) => {
-                    let anchor = GPath {
-                        ext: GraphExt::standing(node, ext.steps),
+                    let anchor = |unfolded: bool| GPath {
+                        ext: GraphExt {
+                            captured: ext.captured.clone(),
+                            ..GraphExt::standing(node, ext.steps)
+                        },
                         visited: std::sync::Arc::new(vec![node]),
                         register: register.clone(),
                         last_edge: None,
@@ -230,13 +253,18 @@ pub(crate) fn navigate_paths(
                         total: 0.0,
                         costs: Vec::new(),
                         outer: Vec::new(),
+                        unpromised: Unpromised::None,
+                        way: None,
+                        lapses: 0,
+                        united: false,
+                        unfolded,
                     };
                     // the steps inside read the ordinal of the thread
                     // that entered the group, the same through every
                     // repetition, and so does the group's own guard
                     // (ruling 2026-11-23)
                     let _entering = crate::pipeline::stepping_as(taking, among);
-                    let walks = expand_group(adapter, group, anchor, trace, outer, witness, None);
+                    let walks = take_group(adapter, group, anchor, trace, outer, witness);
                     if walks.is_empty() {
                         crate::graph::threads::ended(&ext.trail, step_first);
                     }
@@ -248,11 +276,18 @@ pub(crate) fn navigate_paths(
                         let trail = crate::graph::threads::landing(
                             &ext.trail, step_first, &step_text, &step_lead, p.ext.node,
                         );
+                        // (what the walk's last step bound at its
+                        // exit, or what the walk carried in)
+                        let captured =
+                            crate::pipeline::with_run(|r| r.walk_captures.remove(&p.ext.node))
+                                .map(std::sync::Arc::new)
+                                .or_else(|| p.ext.captured.clone());
                         (
                             None,
                             GraphExt {
                                 arrived,
                                 trail,
+                                captured,
                                 ..p.ext
                             },
                             p.register,
@@ -349,7 +384,7 @@ pub(crate) fn without_predicates(elems: &[PathElem]) -> Vec<PathElem> {
 /// and are discarded.
 pub(crate) fn navigate_from(
     elems: &[PathElem],
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     start: NodeId,
     trace: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
@@ -374,7 +409,7 @@ pub(crate) fn navigate_from(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn navigate_from_level(
     elems: &[PathElem],
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     start: NodeId,
     trace: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
@@ -407,7 +442,7 @@ pub(crate) fn navigate_from_level(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn navigate_from_taking<T>(
     elems: &[PathElem],
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     start: NodeId,
     trace: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
@@ -499,7 +534,7 @@ fn frontier_exceeded(
 /// when the bound is passed. Called once the paths outnumber the
 /// bound: below it nothing is counted.
 fn past_the_frontier<'a>(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     paths: impl Iterator<Item = &'a GPath>,
     f_max: usize,
 ) -> Option<usize> {
@@ -571,6 +606,69 @@ pub(crate) struct GPath {
     /// walked under that budget too, every leg weighed at each level
     /// (`$total2` reads the level around). Empty in a group alone.
     pub(crate) outer: Vec<(Vec<Option<f64>>, f64)>,
+    /// The acyclic promise is of a link walked one way (spec: Model
+    /// Files, Acyclic links): the nodes of the ground a return to
+    /// which closes over a step with no promise, the nodes of the
+    /// walks around this one among them. A return to any other node
+    /// of the ground closes over promised steps alone, all taken one
+    /// way.
+    pub(crate) unpromised: Unpromised,
+    /// The way of the promised steps taken since: forward (`true`),
+    /// backward, or none taken yet.
+    pub(crate) way: Option<bool>,
+    /// How many times the path has left the promise, by a step with
+    /// none or by a turn of the way: a walk folded under the promise
+    /// reads here whether a path left it inside that walk.
+    pub(crate) lapses: u32,
+    /// The ground is the union of several histories' (a walk folded
+    /// under the promise, [`merge_by_position`]): a node of it may be
+    /// one this history never stood on.
+    pub(crate) united: bool,
+    /// The walk is taken history by history: a fold was given up on
+    /// the way ([`take_group`]), and none is tried again.
+    pub(crate) unfolded: bool,
+}
+
+/// The nodes of a path's ground a return to which closes over a step
+/// with no promise ([`GPath::unpromised`]): a step over a link that
+/// carries none, a tree step, or a turn of the way. Kept so that a
+/// walk that meets no promise holds nothing for it, and one that
+/// never leaves the promise nothing either.
+#[derive(Clone)]
+pub(crate) enum Unpromised {
+    /// No node: every step so far was over a promised link, all one
+    /// way (and at a walk's start, no step yet).
+    None,
+    /// Every node but the one the path stands on: its last step had
+    /// no promise.
+    Before,
+    /// These, sorted as the ground is: the ground as it stood before
+    /// the node the path's promised steps since began at.
+    Nodes(std::sync::Arc<Vec<NodeId>>),
+}
+
+impl Unpromised {
+    /// What two histories over one ground, standing at one node,
+    /// know between them: a node either could return to under the
+    /// promise is one their one path can.
+    fn meet(&self, other: &Unpromised) -> Unpromised {
+        match (self, other) {
+            (Unpromised::None, _) | (_, Unpromised::None) => Unpromised::None,
+            // (`Nodes` never holds the node the path stands on)
+            (Unpromised::Before, kept) | (kept, Unpromised::Before) => kept.clone(),
+            (Unpromised::Nodes(a), Unpromised::Nodes(b)) => {
+                if std::sync::Arc::ptr_eq(a, b) || a == b {
+                    return self.clone();
+                }
+                Unpromised::Nodes(std::sync::Arc::new(
+                    a.iter()
+                        .filter(|n| b.binary_search(n).is_ok())
+                        .copied()
+                        .collect(),
+                ))
+            }
+        }
+    }
 }
 
 /// A budget quantifier resolved under the run's units: the floor
@@ -793,7 +891,7 @@ impl BudgetBounds {
     /// edge carries none of that dimension.
     pub(crate) fn weight(
         &self,
-        adapter: &impl AstAdapter,
+        adapter: &impl ArborAdapter,
         edge: &EdgeCtx,
         forward: bool,
     ) -> Result<Option<f64>, String> {
@@ -890,7 +988,7 @@ impl WalkBraces<'_> {
 /// weight is no weight, never a free step) or a ceiling passed; `Err`
 /// the refusal's sentence.
 fn weigh_leg(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     budgets: &[BudgetBounds],
     primary: Option<usize>,
     costs: &mut Vec<Option<f64>>,
@@ -1011,8 +1109,59 @@ impl GPath {
         self.visited.binary_search(&node).is_ok()
     }
 
+    /// Whether a return to `node` closes over a step with no promise
+    /// ([`GPath::unpromised`]).
+    fn unpromised(&self, node: NodeId) -> bool {
+        match &self.unpromised {
+            Unpromised::None => false,
+            Unpromised::Before => node != self.ext.node,
+            Unpromised::Nodes(nodes) => nodes.binary_search(&node).is_ok(),
+        }
+    }
+
+    /// The ground less the node the path stands on.
+    fn before_here(&self) -> std::sync::Arc<Vec<NodeId>> {
+        match self.visited.binary_search(&self.ext.node) {
+            Ok(at) => {
+                let mut before = Vec::with_capacity(self.visited.len() - 1);
+                before.extend_from_slice(&self.visited[..at]);
+                before.extend_from_slice(&self.visited[at + 1..]);
+                std::sync::Arc::new(before)
+            }
+            // (a set walk's path stands on no node of its ground)
+            Err(_) => self.visited.clone(),
+        }
+    }
+
     /// The path extended by one step to `node`, along `edge`.
-    fn with(&self, node: NodeId, edge: Option<EdgeCtx>) -> GPath {
+    /// `promised` is the way of a step over a link promised acyclic,
+    /// forward (`true`) or backward, and `None` for any other step
+    /// ([`step_promise`]).
+    fn with(&self, node: NodeId, edge: Option<EdgeCtx>, promised: Option<bool>) -> GPath {
+        let (unpromised, way, lapses) = match promised {
+            // on, the way the promised steps went
+            Some(to) if self.way.is_none_or(|way| way == to) => (
+                match &self.unpromised {
+                    // the first promised step after one with none:
+                    // what a return closes over that step to is the
+                    // ground before this node
+                    Unpromised::Before => Unpromised::Nodes(self.before_here()),
+                    kept => kept.clone(),
+                },
+                Some(to),
+                self.lapses,
+            ),
+            // a turn of the way: a return to a node the path stood on
+            // before the one it turns at closes over both ways
+            Some(to) => (
+                Unpromised::Nodes(self.before_here()),
+                Some(to),
+                self.lapses + 1,
+            ),
+            // a step with no promise: a return to any node the path
+            // has stood on closes over it
+            None => (Unpromised::Before, None, self.lapses + 1),
+        };
         let visited = match self.visited.binary_search(&node) {
             Err(i) if !self.set_walk => {
                 let mut ground = Vec::with_capacity(self.visited.len() + 1);
@@ -1036,6 +1185,7 @@ impl GPath {
                 head: false,
                 walk: None,
                 trail: None,
+                captured: self.ext.captured.clone(),
             },
             visited,
             register: self.register.clone(),
@@ -1048,6 +1198,11 @@ impl GPath {
             total: self.total,
             costs: self.costs.clone(),
             outer: self.outer.clone(),
+            unpromised,
+            way,
+            lapses,
+            united: self.united,
+            unfolded: self.unfolded,
         }
     }
 
@@ -1103,7 +1258,7 @@ impl GPath {
 /// and never asked the adapter, so `::manager_id-->[$- = "manager"]`
 /// matched an edge that `| $-` printed `manager_id`.
 pub(crate) fn resolution_label(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     source: NodeId,
     property: &str,
 ) -> String {
@@ -1117,7 +1272,7 @@ pub(crate) fn resolution_label(
 /// adapter (first matching edge; the parallel-edge caveat of
 /// `link_property` applies).
 pub(crate) fn arrived_edge(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     from: NodeId,
     step: &Step,
     succ: NodeId,
@@ -1420,7 +1575,7 @@ impl<'g> Braces<'g> {
 /// ([`Walk::by_round`], [`Walk::by_total`]) and the reach
 /// ([`Walk::reach`]); [`expand_group`] chooses the form and puts them
 /// together.
-struct Walk<'a, 's, A: AstAdapter> {
+struct Walk<'a, 's, A: ArborAdapter> {
     adapter: &'a A,
     group: &'a Group,
     trace: &'a Trace,
@@ -1438,16 +1593,22 @@ struct Walk<'a, 's, A: AstAdapter> {
     merge_ok: bool,
     /// The proximal reach under a budget: the lightest walks.
     lightest: bool,
-    /// The acyclic promise the group walks under, when every link of
-    /// every alternative carries one: a walk that returns to a node it
-    /// has visited is then a refusal naming the declaration, in the
-    /// set walk as in the exact one — no bound ends such a walk
-    /// silently (ruling 2026-11-06). The links-only merge by position
-    /// stays the exact walk's.
-    promise: std::cell::RefCell<Option<String>>,
-    /// The promise is still read from the edges crossed: the group
-    /// walks link steps alone and every label so far is promised.
+    /// The walk is still under the acyclic promise as a whole: the
+    /// group walks link steps alone, and every step taken in it so
+    /// far was over a promised link, all of them one way. Each path
+    /// tells of its own steps ([`GPath::lapses`], [`GPath::way`]);
+    /// the walk reads them round by round, and merges its histories
+    /// by position while this holds. (The refusal of a return is
+    /// each path's own, [`expand_elems`], in the set walk as in the
+    /// exact one: no bound ends such a walk silently, ruling
+    /// 2026-11-06.)
     alive: std::cell::Cell<bool>,
+    /// The way of the promised steps the walk has taken, once it has
+    /// taken one.
+    way: std::cell::Cell<Option<bool>>,
+    /// The anchor's [`GPath::lapses`]: a path that has more left the
+    /// promise inside this walk.
+    lapses: u32,
     /// The set walk's frontier: a position already reached — the
     /// anchor at round 0 — is not expanded again, so the frontier is
     /// a set of positions (times threads), never of histories, and the
@@ -1467,7 +1628,7 @@ struct Walk<'a, 's, A: AstAdapter> {
     stood: std::cell::RefCell<Vec<usize>>,
 }
 
-impl<A: AstAdapter> Walk<'_, '_, A> {
+impl<A: ArborAdapter> Walk<'_, '_, A> {
     /// The group's predicates filter matches BEFORE reach — the
     /// walk continues from the full frontier, but only survivors
     /// are candidates. `(...)+[P]?` is therefore "the proximal
@@ -1501,14 +1662,17 @@ impl<A: AstAdapter> Walk<'_, '_, A> {
         let base = shape.base;
         let (n_max, f_max) = (self.n_max, self.f_max);
         let (set_walk, merge_ok) = (self.set_walk, self.merge_ok);
-        let (promise, alive, stood) = (&self.promise, &self.alive, &self.stood);
+        let (alive, stood) = (&self.alive, &self.stood);
         let mut next = Vec::new();
         stood.borrow_mut().clear();
-        let current = promise.borrow().clone();
         // the walks of this repetition, numbered alternative by
         // alternative as each element takes them (`$thread`)
         let mut walks: Vec<Vec<usize>> = vec![Vec::new(); group.alts.len()];
         for (at, path) in frontier.iter().enumerate() {
+            // (a fold given up voids the round: no path goes on)
+            if FOLD_LOST.get() {
+                break;
+            }
             // the repetition about to be walked: every path it
             // reaches carries this round. A group nested in this
             // one walks rounds of its own on the way and leaves its
@@ -1527,7 +1691,6 @@ impl<A: AstAdapter> Walk<'_, '_, A> {
                         outer,
                         witness,
                         shape,
-                        current.as_deref(),
                         Some(&mut walks[a]),
                     )
                     .into_iter()
@@ -1552,29 +1715,39 @@ impl<A: AstAdapter> Walk<'_, '_, A> {
         // Under the acyclic promise no history can meet itself, so
         // the exact walk expands by node and round: the paths at one
         // position, one thread and one arriving edge merge, their
-        // grounds united (a return to any of them is a cycle).
+        // grounds united (a return to any of them is a cycle). The
+        // promise is of a link walked one way (spec: Acyclic links),
+        // so the walk merges while every step taken in it was over a
+        // promised link and all of them went one way: the first path
+        // that took a step with no promise or turned ends it, and the
+        // histories are kept apart from there on. (The promise was
+        // read off each path's arriving edge alone, by its label: a
+        // group that named a link with no promise merged once a round
+        // had crossed promised edges alone, and `(->p|->u){3}`
+        // refused a return over `u`; so did `(->p|<-p){2}`, the one
+        // link walked both ways. The cases of 2026-12-18; the review
+        // of 2026-12-17, fix F24.)
         if alive.get() {
-            let mut decl: Option<String> = None;
-            let held = next.iter().all(|p| match &p.last_edge {
-                Some(e) => match adapter.acyclic_link(&e.label) {
-                    Some(d) => {
-                        decl.get_or_insert(d);
-                        true
+            let mut way = self.way.get();
+            let held = next.iter().all(|p| {
+                p.lapses == self.lapses
+                    && match (p.way, way) {
+                        (Some(a), Some(b)) => a == b,
+                        (Some(a), None) => {
+                            way = Some(a);
+                            true
+                        }
+                        // (no step taken in the walk: nothing to read)
+                        (None, _) => true,
                     }
-                    None => false,
-                },
-                None => true,
             });
             if held {
-                if decl.is_some() {
-                    *promise.borrow_mut() = decl;
-                }
+                self.way.set(way);
             } else {
                 alive.set(false);
-                *promise.borrow_mut() = None;
             }
         }
-        let next = if merge_ok && alive.get() && promise.borrow().is_some() {
+        let next = if merge_ok && alive.get() && self.way.get().is_some() {
             merge_by_position(next)
         } else {
             next
@@ -1625,7 +1798,6 @@ impl<A: AstAdapter> Walk<'_, '_, A> {
         let shape = &self.shape;
         let base = shape.base;
         let (n_max, f_max) = (self.n_max, self.f_max);
-        let promise = &self.promise;
         let admits = |p: &GPath| self.admits(p);
         // the answer's total, once a survivor is met (the start
         // itself, where the walk admits no step and the guard it)
@@ -1678,7 +1850,6 @@ impl<A: AstAdapter> Walk<'_, '_, A> {
                 outer,
                 witness,
                 shape,
-                promise.borrow().as_deref(),
                 // (walks taken one at a time by cost have no order to
                 // number: a body that reads `$thread` is not searched)
                 None,
@@ -1759,7 +1930,6 @@ impl<A: AstAdapter> Walk<'_, '_, A> {
                         outer,
                         witness,
                         shape,
-                        promise.borrow().as_deref(),
                         None,
                     )
                     .into_iter()
@@ -1769,7 +1939,7 @@ impl<A: AstAdapter> Walk<'_, '_, A> {
                     }),
                 );
             }
-            if crate::value::ambient::refusal_pending() {
+            if walk_void() {
                 return Vec::new();
             }
             // At the quantifier bound a walk is not taken further.
@@ -1884,11 +2054,54 @@ impl<A: AstAdapter> Walk<'_, '_, A> {
         };
         let mut frontier = vec![anchor];
         let mut answered = false;
+        // What the guard said of each walk, by the key the plain walk
+        // has two paths one by. "One sequence of edges that divides
+        // between nested repetitions in more than one way is one walk
+        // and one thread, and its counters are those of the division
+        // with the fewest outer repetitions" (spec, Def. Walk). The
+        // rounds run from the fewest, so the first round that may
+        // answer a walk is that division's: the guard is asked of
+        // the walk there, with its own counters, and what it said
+        // stands for the walk in every later round, where a path
+        // under the same key is another division of it. Each
+        // division was asked, so a guard kept a walk by a round that
+        // is not the walk's: `/a((/*){1;2}){1;2}[$iter = 2]`
+        // answered the node two steps down, whose `$iter` is 1. (The
+        // review of 2026-12-17, graph B5.) The rounds a walk is a
+        // match of are as they were. Kept where a repetition can be
+        // of more than one length, a body that holds a group or has
+        // several alternatives: with one length a walk has one
+        // division.
+        //
+        // Under the distal reach the guard is asked of each division
+        // still: which round is a walk's there, every division's or
+        // the fewest, is not said (`((->x)*)+!` answers the end of a
+        // chain, by the division of the most repetitions), and a
+        // guard that judged by the fewest beside a reach that
+        // selects by the most would print a counter its own guard
+        // refused.
+        let divides = !group.predicates.is_empty()
+            && group.reach != Reach::Distal
+            && (group.alts.len() > 1
+                || group
+                    .alts
+                    .iter()
+                    .flatten()
+                    .any(|e| matches!(e, PathElem::Group(_))));
+        let mut said: HashMap<_, bool, PathHash> = HashMap::default();
+        let mut judged = |p: &GPath| -> bool {
+            if divides {
+                *said.entry(p.key()).or_insert_with(|| admits(p))
+            } else {
+                admits(p)
+            }
+        };
         for count in 1..=hi {
             let reached = advance(&frontier, count);
             // a refusal met on a step (a cycle under the promise, a
-            // negative weight) voids the walk, whatever it matched
-            if crate::value::ambient::refusal_pending() {
+            // negative weight) voids the walk, whatever it matched,
+            // and so does a fold given up
+            if walk_void() {
                 return None;
             }
             // A path whose repetition walked no step stands where it
@@ -1903,7 +2116,7 @@ impl<A: AstAdapter> Walk<'_, '_, A> {
                 for &at in stood.borrow().iter() {
                     let mut standing = frontier[at].clone();
                     at_round(&mut standing, base, count - 1);
-                    if admits(&standing) {
+                    if judged(&standing) {
                         matches.push((standing, count - 1));
                     }
                 }
@@ -1944,7 +2157,7 @@ impl<A: AstAdapter> Walk<'_, '_, A> {
                 matches.extend(
                     frontier
                         .iter()
-                        .filter(|p| admits(p))
+                        .filter(|p| judged(p))
                         .map(|p| (p.clone(), count)),
                 );
                 // Proximal keeps only the smallest matched count: the
@@ -2120,7 +2333,7 @@ impl Eq for Waiting {}
 /// the bound as below it (ruling 2026-11-28), and reaching it with
 /// edges left is the depth the author asked for, no refusal.
 pub(crate) fn expand_group(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     group: &Group,
     anchor: GPath,
     trace: &Trace,
@@ -2247,19 +2460,21 @@ pub(crate) fn expand_group(
     let set_walk = form == WalkForm::Set;
     let anchor_was_set = anchor.set_walk;
     let anchor_ground = anchor.visited.clone();
+    let anchor_united = anchor.united;
     // The acyclic promise (spec: Model Files, Acyclic links): every
-    // step of the group over a link promised acyclic. A set walk
-    // keeps no history, so the promise has nothing to spare it.
-    // Over link steps alone the promise is read from the edges the
-    // walk crosses, round by round: it holds while every crossed
-    // label is promised (an exact label resolves it before the
-    // first round, a wildcard after it) and lapses at the first
-    // unpromised edge, the histories kept apart from there on.
+    // step of the group over a link promised acyclic, all one way. A
+    // set walk keeps no history, so the promise has nothing to spare
+    // it. Over link steps alone the walk reads its paths round by
+    // round ([`Walk::alive`]): it is under the promise while every
+    // step taken was over a promised link and all went one way, and
+    // leaves it at the first path that tells otherwise.
     let links_only = !set_walk && group_walks_links(group);
-    // (the promise's cycle refusal fires on every form; its merge of
-    // the histories is the exact walk's alone, where [`walk_form`]
-    // found nothing that could tell them apart)
-    let merge_ok = matches!(form, WalkForm::Exact { merge: true });
+    // (the refusal of a return under the promise is each path's own,
+    // on every form; the merge of the histories is the exact walk's
+    // alone, where [`walk_form`] found nothing that could tell them
+    // apart, and no walk that is taken again after a fold was given
+    // up, [`take_group`])
+    let merge_ok = matches!(form, WalkForm::Exact { merge: true }) && !anchor.unfolded;
     // the set walk's frontier starts at the anchor, a position
     // reached at round 0 (`Walk::seen`)
     let mut seen: HashSet<(NodeId, Vec<(Option<String>, String)>)> = HashSet::new();
@@ -2282,8 +2497,9 @@ pub(crate) fn expand_group(
         set_walk,
         merge_ok,
         lightest,
-        promise: std::cell::RefCell::new(group_promise(adapter, group)),
         alive: std::cell::Cell::new(links_only),
+        way: std::cell::Cell::new(None),
+        lapses: anchor.lapses,
         seen: std::cell::RefCell::new(seen),
         stood: std::cell::RefCell::new(Vec::new()),
     };
@@ -2317,6 +2533,7 @@ pub(crate) fn expand_group(
         for p in &mut out {
             p.set_walk = true;
             p.visited = anchor_ground.clone();
+            p.united = anchor_united;
         }
     }
     out
@@ -2328,7 +2545,7 @@ pub(crate) fn expand_group(
 /// there.
 fn exit_walk(mut out: Vec<GPath>, shape: &WalkBraces) -> Vec<GPath> {
     for p in &mut out {
-        p.ext.walk = Some(shape.facts(p));
+        p.ext.walk = Some(Box::new(shape.facts(p)));
         // the walk is over: the path goes on under the groups
         // around it alone
         p.rounds.truncate(shape.base);
@@ -2684,7 +2901,7 @@ pub(crate) fn group_is_plain(group: &Group) -> bool {
 ///
 /// With whether the node has the property: one that is there and
 /// null reads as one that is absent.
-fn property_read(adapter: &impl AstAdapter, node: NodeId, name: &str) -> (Value, bool) {
+fn property_read(adapter: &impl ArborAdapter, node: NodeId, name: &str) -> (Value, bool) {
     if let Some(v) = adapter.property(node, name) {
         return (v, true);
     }
@@ -2700,7 +2917,7 @@ fn property_read(adapter: &impl AstAdapter, node: NodeId, name: &str) -> (Value,
 /// the path's arrived-by edge in scope as `$-`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn group_admits(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     group: &Group,
     path: &GPath,
     trace: &Trace,
@@ -2789,51 +3006,112 @@ fn group_walks_links(group: &Group) -> bool {
     })
 }
 
-/// The declaration promising every link the group walks acyclic
-/// (spec: Model Files, Acyclic links) before the first round: each
-/// step a crosslink step by an exact label the adapter promises. A
-/// wildcard step resolves it from the edges crossed instead.
-fn group_promise(adapter: &impl AstAdapter, group: &Group) -> Option<String> {
-    let mut decl: Option<String> = None;
-    for alt in &group.alts {
-        for elem in alt {
-            match elem {
-                PathElem::Hole(_) | PathElem::Param(_) => return None,
-                PathElem::Mark(_) | PathElem::Push { .. } => {}
-                PathElem::Group(g) => {
-                    let d = group_promise(adapter, g)?;
-                    decl.get_or_insert(d);
-                }
-                PathElem::Step(step) => {
-                    // a resolution step (`::manager_id-->`) walks the
-                    // reference under its label: the written one, else
-                    // the property's default label, else the property
-                    if let Axis::Resolve { property, label } = &step.axis {
-                        let d = label
-                            .as_deref()
-                            .and_then(|l| adapter.acyclic_link(l))
-                            .or_else(|| {
-                                let p = property.as_deref()?;
-                                adapter
-                                    .acyclic_link(crate::adapter::reference_label(p))
-                                    .or_else(|| adapter.acyclic_link(p))
-                            })?;
-                        decl.get_or_insert(d);
-                        continue;
-                    }
-                    if !matches!(step.axis, Axis::OutLink | Axis::InLink | Axis::BothLink) {
-                        return None;
-                    }
-                    let Matcher::Name(label) = &step.matcher else {
-                        return None;
-                    };
-                    let d = adapter.acyclic_link(label)?;
-                    decl.get_or_insert(d);
-                }
-            }
+/// The promise a step is taken under (spec: Model Files, Acyclic
+/// links): the declaration that promises its link acyclic, asked of
+/// the adapter at `from`, where the path stands, and the way the
+/// link is walked, forward (`true`) or backward. `None` for a link
+/// that carries no promise and for every step that is no link step:
+/// a tree step, and the navop wildcard, which may take one.
+fn step_promise(
+    adapter: &impl ArborAdapter,
+    from: NodeId,
+    step: &Step,
+    edge: Option<&EdgeCtx>,
+    to: NodeId,
+) -> Option<(String, bool)> {
+    match &step.axis {
+        Axis::OutLink | Axis::InLink | Axis::BothLink => {
+            let edge = edge?;
+            let decl = adapter.acyclic_link(from, &edge.label)?;
+            // (a link from a node to itself is walked forward)
+            Some((decl, edge.target == to))
         }
+        // a resolution step (`::manager_id-->`) walks the reference
+        // under its label: the written one, else the property's
+        // default label, else the property
+        Axis::Resolve { property, label } => {
+            let decl = label
+                .as_deref()
+                .and_then(|l| adapter.acyclic_link(from, l))
+                .or_else(|| {
+                    let p = property.as_deref()?;
+                    adapter
+                        .acyclic_link(from, crate::adapter::reference_label(p))
+                        .or_else(|| adapter.acyclic_link(from, p))
+                })?;
+            Some((decl, true))
+        }
+        _ => None,
     }
-    decl
+}
+
+thread_local! {
+    /// A path of a walk folded under the acyclic promise met a return
+    /// the fold cannot place: the walks in flight are void, and the
+    /// group that stands in no other is taken again history by
+    /// history ([`take_group`]).
+    static FOLD_LOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many folds have been given up, for the tests to read.
+    pub(crate) static FOLDS_GIVEN_UP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the walk in flight is void: a refusal was met on a step (a
+/// cycle under the promise, a negative weight), or a fold was given
+/// up ([`FOLD_LOST`]).
+fn walk_void() -> bool {
+    crate::value::ambient::refusal_pending() || FOLD_LOST.get()
+}
+
+/// The walks of a group that stands in no other, from the anchor
+/// `enter` makes (asked `true` for a walk that folds nothing).
+///
+/// The acyclic promise changes no answer (spec: Model Files, Acyclic
+/// links): it lets a walk read by node go by node and round, the
+/// histories at one position one path with their grounds united
+/// ([`merge_by_position`]). That is exact while no path returns. A
+/// return that closes over promised steps alone, all one way, is the
+/// data breaking the promise, refused for any of the histories. Any
+/// other return, over a link with no promise, a tree step or a turn
+/// of the way, breaks none: it blocks the histories that stood on the
+/// node and no other, and a united ground cannot tell which those
+/// are. The fold is given up there, and the group is walked again
+/// from its start with every history kept, as it is with no promise.
+/// (The merged paths went on with their united grounds after the walk
+/// had left the promise, and blocked histories that had not been at
+/// the node: the cases of 2026-12-18; the review of 2026-12-17, fix
+/// F24.)
+fn take_group(
+    adapter: &impl ArborAdapter,
+    group: &Group,
+    enter: impl Fn(bool) -> GPath,
+    trace: &Trace,
+    outer: Option<&Scope<'_, GraphExt>>,
+    witness: &[Option<NodeId>],
+) -> Vec<GPath> {
+    // (a walk inside a step's condition of a walk in flight is a walk
+    // of its own: what it finds is not the outer walk's, and what the
+    // outer one found is kept for it)
+    let before = FOLD_LOST.replace(false);
+    let walks = expand_group(adapter, group, enter(false), trace, outer, witness, None);
+    let lost = FOLD_LOST.replace(before);
+    if !lost || crate::value::ambient::refusal_pending() {
+        return walks;
+    }
+    #[cfg(test)]
+    FOLDS_GIVEN_UP.set(FOLDS_GIVEN_UP.get() + 1);
+    record_debug(WALK, "the fold", || {
+        "a walk folded under the acyclic promise met a return that closes over a step \
+         with no promise: the group is walked again, history by history"
+            .to_string()
+    });
+    let before = FOLD_LOST.replace(false);
+    let walks = expand_group(adapter, group, enter(true), trace, outer, witness, None);
+    FOLD_LOST.set(before);
+    walks
 }
 
 /// The nearest names first, and no more than a message holds: what
@@ -2876,7 +3154,35 @@ pub(crate) fn surface_names(have: &[String], asked: &str) -> String {
 /// ([`undeclared_miss`]). `there` says the node has the property
 /// though it read null (`{"title": null}`), or withholds it: no
 /// miss.
-pub(crate) fn unknown_property(adapter: &impl AstAdapter, node: NodeId, name: &str, there: bool) {
+/// A property as a message names it: by its name in quotes, and the
+/// one with the empty name as the default projection.
+pub(crate) fn property_said(name: &str) -> String {
+    match name {
+        "" => "default projection ('::')".to_string(),
+        name => format!("property '{name}'"),
+    }
+}
+
+/// What the source of `node` says of the property `name` that its
+/// kind had in an earlier release and has no more
+/// ([`crate::adapter::PROPERTIES_MOVED`]).
+fn property_moved(adapter: &impl ArborAdapter, node: NodeId, name: &str) -> Option<String> {
+    match adapter.metadata(node, crate::adapter::PROPERTIES_MOVED)? {
+        Value::Record(moved) => moved
+            .iter()
+            .find(|(was, _)| was.as_str() == name)
+            .map(|(_, sentence)| sentence.to_string()),
+        _ => None,
+    }
+}
+
+/// [`property_moved`] as the close of a line that lists the
+/// properties there.
+fn moved_close(adapter: &impl ArborAdapter, node: NodeId, name: &str) -> String {
+    property_moved(adapter, node, name).map_or(String::new(), |sentence| format!("; {sentence}"))
+}
+
+pub(crate) fn unknown_property(adapter: &impl ArborAdapter, node: NodeId, name: &str, there: bool) {
     if crate::value::ambient::in_presence() {
         let container = adapter.parent(node).unwrap_or(node);
         if crate::value::ambient::presence_asked(container.0, name) {
@@ -2892,9 +3198,11 @@ pub(crate) fn unknown_property(adapter: &impl AstAdapter, node: NodeId, name: &s
                     crate::diagnostic::UNKNOWN_PROPERTY,
                     surface.container.as_str(),
                     format!(
-                        "no property '{name}' on {}; its properties: {}",
+                        "no {} on {}; its properties: {}{}",
+                        property_said(name),
                         surface.container,
-                        surface_names(properties, name)
+                        surface_names(properties, name),
+                        moved_close(adapter, node, name)
                     ),
                 )
             })
@@ -2930,9 +3238,11 @@ pub(crate) fn unknown_property(adapter: &impl AstAdapter, node: NodeId, name: &s
         crate::diagnostic::UNKNOWN_PROPERTY,
         &surface.container,
         format!(
-            "no property '{name}' on {}; its properties: {}",
+            "no {} on {}; its properties: {}{}",
+            property_said(name),
             surface.container,
-            surface_names(properties, name)
+            surface_names(properties, name),
+            moved_close(adapter, node, name)
         ),
     );
 }
@@ -2945,7 +3255,7 @@ pub(crate) fn unknown_property(adapter: &impl AstAdapter, node: NodeId, name: &s
 /// node is looked at only while nothing read under the name has it.
 /// A read the query gives a default for is no evidence
 /// ([`with_default`](crate::value::ambient::with_default)).
-fn undeclared_miss(adapter: &impl AstAdapter, node: NodeId, name: &str, there: bool) {
+fn undeclared_miss(adapter: &impl ArborAdapter, node: NodeId, name: &str, there: bool) {
     if there
         || crate::value::ambient::under_default()
         || !crate::value::ambient::property_undecided(name)
@@ -2963,6 +3273,9 @@ fn undeclared_miss(adapter: &impl AstAdapter, node: NodeId, name: &str, there: b
     }
     if crate::value::ambient::property_missed(name, node.0) {
         crate::value::ambient::property_sample(name, adapter.property_names(node));
+        if let Some(sentence) = property_moved(adapter, node, name) {
+            crate::value::ambient::property_moved(name, sentence);
+        }
     }
 }
 
@@ -2980,7 +3293,7 @@ fn undeclared_miss(adapter: &impl AstAdapter, node: NodeId, name: &str, there: b
 /// silence, the label reaching the table and leaving none of its
 /// rows.
 pub(crate) fn unknown_label(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     label: &str,
     outgoing: bool,
@@ -3099,7 +3412,7 @@ fn label_miss(
 /// and one whose labels are open leaves nothing to say. Asked only
 /// where the step collected nothing.
 pub(crate) fn unknown_label_among(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     nodes: &[NodeId],
     label: &str,
     outgoing: bool,
@@ -3140,7 +3453,7 @@ pub(crate) fn unknown_label_among(
 
 /// A node named for a message by its path from the root
 /// (`/stations/1`), the names the adapter gives its ancestors.
-pub(crate) fn node_path(adapter: &impl AstAdapter, node: NodeId) -> String {
+pub(crate) fn node_path(adapter: &impl ArborAdapter, node: NodeId) -> String {
     let mut segments = Vec::new();
     let mut cur = Some(node);
     while let Some(n) = cur {
@@ -3187,11 +3500,17 @@ fn merge_by_position(paths: Vec<GPath>) -> Vec<GPath> {
                 for (a, b) in k.register.iter_mut().zip(&p.register) {
                     a.prov.origins.union(&b.prov.origins);
                 }
-                for &n in p.visited.iter() {
-                    if let Err(j) = k.visited.binary_search(&n) {
-                        std::sync::Arc::make_mut(&mut k.visited).insert(j, n);
+                // two grounds that differ: the union holds a node one
+                // of the histories never stood on
+                if k.visited != p.visited {
+                    for &n in p.visited.iter() {
+                        if let Err(j) = k.visited.binary_search(&n) {
+                            std::sync::Arc::make_mut(&mut k.visited).insert(j, n);
+                        }
                     }
+                    k.united = true;
                 }
+                k.united |= p.united;
             }
             None => {
                 index.insert(key, kept.len());
@@ -3209,14 +3528,13 @@ fn merge_by_position(paths: Vec<GPath>) -> Vec<GPath> {
 /// never revisits a node, however deeply the pattern nests). A set
 /// walk's path keeps no history: `expand_group` spends positions.
 pub(crate) fn expand_elems(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     elems: &[PathElem],
     mut paths: Vec<GPath>,
     trace: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
     witness: &[Option<NodeId>],
     shape: &WalkBraces,
-    promise: Option<&str>,
     // The walks that stood before each element in the calls before
     // this one of the same repetition and alternative, for `$thread`
     // inside the group (ruling 2026-11-23: "inside a quantified
@@ -3313,12 +3631,29 @@ pub(crate) fn expand_elems(
                         )
                     };
                     for (s, edge) in succs {
-                        // A simple path never revisits a node; under
-                        // the acyclic promise a revisit is the data
+                        // the promise the step is taken under: the
+                        // declaration of a link promised acyclic, and
+                        // the way it is walked
+                        let promised = step_promise(adapter, path.ext.node, step, edge.as_ref(), s);
+                        // A simple path never revisits a node. Under
+                        // the acyclic promise a return is the data
                         // breaking it, refused naming the declaration
-                        // (spec: Model Files, Acyclic links).
+                        // (spec: Model Files, Acyclic links), where it
+                        // closes over promised steps alone, all taken
+                        // one way: the closing step is promised and
+                        // goes the way the promised steps before it
+                        // went, and the node is one the path has stood
+                        // on since its last step with no promise and
+                        // its last turn. The promise is of a link
+                        // walked one way, so any other return breaks
+                        // none and is no walk, as with no promise. (A
+                        // link from a node to itself is a cycle of its
+                        // own, whatever came before.)
                         if path.blocks(s) {
-                            if let Some(decl) = promise {
+                            if let Some((decl, to)) = &promised
+                                && (s == path.ext.node || path.way.is_none_or(|way| way == *to))
+                                && !path.unpromised(s)
+                            {
                                 record_refusal_coded(
                                     crate::diagnostic::REFUSED,
                                     "the walk",
@@ -3336,9 +3671,17 @@ pub(crate) fn expand_elems(
                                 );
                                 return Vec::new();
                             }
+                            // a ground united under the fold cannot
+                            // tell which of its histories stood on
+                            // the node: the fold is given up
+                            // ([`take_group`])
+                            if path.united {
+                                FOLD_LOST.set(true);
+                                return Vec::new();
+                            }
                             continue;
                         }
-                        let mut p = path.with(s, edge);
+                        let mut p = path.with(s, edge, promised.map(|(_, to)| to));
                         // Under a budget an edge is crossed with its
                         // weight, or not at all: a missing weight is no
                         // weight, never a free step; past the ceiling the
@@ -3538,8 +3881,23 @@ pub(crate) fn dedup_paths(paths: Vec<GPath>) -> Vec<GPath> {
         let key = p.key();
         match index.get(&key) {
             Some(&i) => {
-                for (a, b) in kept[i].register.iter_mut().zip(&p.register) {
+                let k = &mut kept[i];
+                for (a, b) in k.register.iter_mut().zip(&p.register) {
                     a.prov.origins.union(&b.prov.origins);
+                }
+                // Two histories over one ground are one path, and
+                // what it knows of the acyclic promise is what either
+                // knew: the one that left the promise less often
+                // stands for both, and of two that left it alike, a
+                // node either could return to under the promise is
+                // one the path can.
+                k.united |= p.united;
+                if p.lapses < k.lapses {
+                    k.unpromised = p.unpromised;
+                    k.way = p.way;
+                    k.lapses = p.lapses;
+                } else if p.lapses == k.lapses {
+                    k.unpromised = k.unpromised.meet(&p.unpromised);
                 }
             }
             None => {
@@ -3552,7 +3910,7 @@ pub(crate) fn dedup_paths(paths: Vec<GPath>) -> Vec<GPath> {
 }
 
 /// Project one node to a scalar value.
-pub(crate) fn project(adapter: &impl AstAdapter, node: NodeId, proj: &Projection) -> Value {
+pub(crate) fn project(adapter: &impl ArborAdapter, node: NodeId, proj: &Projection) -> Value {
     match proj {
         Projection::Property(Some(name)) => {
             let (v, has) = property_read(adapter, node, name);
@@ -3576,7 +3934,7 @@ pub(crate) fn project(adapter: &impl AstAdapter, node: NodeId, proj: &Projection
             }
             v
         }
-        Projection::Property(None) => adapter.default_value(node).unwrap_or(Value::Null),
+        Projection::Property(None) => default_read(adapter, node),
         // An unknown core field is refused naming the core fields
         // (draft 164), as an unknown unit is; `:fields` lists them.
         Projection::CoreMeta(key) => core_meta(adapter, node, key).unwrap_or_else(|| {
@@ -3584,6 +3942,36 @@ pub(crate) fn project(adapter: &impl AstAdapter, node: NodeId, proj: &Projection
             Value::Null
         }),
         Projection::AdapterMeta(key) => adapter.metadata(node, key).unwrap_or(Value::Null),
+    }
+}
+
+/// The default projection of `node`, the bare `::`: the property
+/// with the empty name (spec: Digests, and the user's ruling of
+/// 2026-12-22, AT3). A node that has none reads null, and the read
+/// is told under UNKNOWN_PROPERTY on the terms of any other name: at
+/// once where the source declares its members' properties, and at
+/// the run's end where it declares nothing and no node read has one.
+/// It read null with no word.
+fn default_read(adapter: &impl ArborAdapter, node: NodeId) -> Value {
+    // (a member under the empty name is that property: the bare `::`
+    // of `{"": "anon"}` read null)
+    match crate::graph::navigate::default_property(adapter, node) {
+        Some(v) => {
+            crate::value::ambient::property_found("");
+            v
+        }
+        None => {
+            // A value that could not be read is told by its reader
+            // (READING, "its value is null"): the node has a default
+            // projection, and the read is no slip of the query's.
+            let unread = crate::value::ambient::source_told_at(crate::diagnostic::READING, || {
+                crate::name_path(adapter, node)
+            });
+            if !unread {
+                unknown_property(adapter, node, "", false);
+            }
+            Value::Null
+        }
     }
 }
 
@@ -3605,7 +3993,7 @@ fn no_core_field(key: &str) {
 /// what a name is told of does not depend on whether the value was
 /// wanted. What a read notes of a VALUE (a withheld property's
 /// omission) is not noted: the count does not depend on it.
-pub(crate) fn tell_of_name(adapter: &impl AstAdapter, node: NodeId, proj: &Projection) {
+pub(crate) fn tell_of_name(adapter: &impl ArborAdapter, node: NodeId, proj: &Projection) {
     match proj {
         Projection::Property(Some(name)) => {
             let (v, has) = property_read(adapter, node, name);
@@ -3618,11 +4006,19 @@ pub(crate) fn tell_of_name(adapter: &impl AstAdapter, node: NodeId, proj: &Proje
             }
         }
         Projection::CoreMeta(key) => {
-            if core_meta(adapter, node, key).is_none() {
+            // (a field the engine lists is there whatever it answers,
+            // and is not computed to learn so: a digest is a walk of
+            // its own, and a counted walk made one for every node)
+            let listed = crate::graph::navigate::CORE_FIELDS.contains(&key.as_str());
+            if !listed && core_meta(adapter, node, key).is_none() {
                 no_core_field(key);
             }
         }
-        Projection::Property(None) | Projection::AdapterMeta(_) => {}
+        // (the default projection is told of as a name is)
+        Projection::Property(None) => {
+            default_read(adapter, node);
+        }
+        Projection::AdapterMeta(_) => {}
     }
 }
 
@@ -3636,8 +4032,6 @@ fn plan_limit(step: &Step) -> Option<usize> {
     crate::pipeline::with_run(|s| if s.limit_armed { s.prefix_limit } else { None })
 }
 
-/// Apply one step to a single source node, appending results to `out`.
-#[allow(clippy::too_many_arguments)]
 /// The warning that a path's first step names no mounted source
 /// (UNKNOWN_SOURCE), once a name for the run.
 pub(crate) fn unknown_source(name: &str, sources: &[String]) {
@@ -3656,8 +4050,53 @@ pub(crate) fn unknown_source(name: &str, sources: &[String]) {
     );
 }
 
+/// A child step under a name that none of the children a source
+/// declares for the node carries (UNKNOWN_TABLE; the user's ruling of
+/// 2026-12-22, "L105: agreed, (a) - warning"): a table that a
+/// database has not, a sheet that a workbook has not. The step
+/// answers nothing, as it did in silence, and the run says so, once a
+/// node and name, with the names that are there, the nearest first
+/// where they are many. Asked of a node whose source declares its
+/// children whole ([`ArborAdapter::declared_children`]); a child that a
+/// document lacks is an ordinary answer, and a node that declares
+/// nothing is asked nothing more and is not recorded, such nodes
+/// being as many as the misses. (`/books/* @| count` over a database
+/// whose table is `book` answered 0 with no word.)
+pub(crate) fn unknown_child(adapter: &impl ArborAdapter, host: NodeId, name: &str) {
+    let Some(declared) = adapter.declared_children(host) else {
+        return;
+    };
+    // once a node and name (the key is no property's and no label's:
+    // a slash opens it)
+    let asked = format!("/{name}");
+    if crate::value::ambient::surface_asked(host.0, &asked, false) {
+        return;
+    }
+    crate::value::ambient::surface_ask(host.0, &asked, false);
+    // The step's own lookup is asked again, by the name alone: a
+    // plan's answer is empty too where its tests left nothing of a
+    // child that stands.
+    if !adapter.children_named(host, name).is_empty() {
+        return;
+    }
+    let step = crate::syntax::unparse::name_text(name);
+    let path = format!("{}/{step}", node_path(adapter, host).trim_end_matches('/'));
+    crate::value::ambient::record_warning_once(
+        crate::diagnostic::UNKNOWN_TABLE,
+        &path,
+        format!(
+            "'{path}' names no {}; the {} there: {}",
+            declared.one,
+            declared.many,
+            surface_names(&declared.names, name)
+        ),
+    );
+}
+
+/// Apply one step to a single source node, appending results to `out`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_step(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     step: &Step,
     trace: &Trace,
@@ -3751,6 +4190,16 @@ pub(crate) fn apply_step(
                 && adapter.children_named(host, name).is_empty()
             {
                 unknown_source(name, &sources);
+            }
+            // A child step under a name that none of the children the
+            // source declares for the node carries: a table a database
+            // has not, a sheet a workbook has not (UNKNOWN_TABLE; the
+            // user's ruling of 2026-12-22). The answer is the empty
+            // one it was. A wildcard, a pattern and a descendant step
+            // name nothing, and a name that stands is no miss, whatever
+            // the step's tests leave of it.
+            if !named_child && let Matcher::Name(name) = &step.matcher {
+                unknown_child(adapter, host, name);
             }
             // A step that names what holds the text under a notation
             // reaches a text the node holds as a property where no
@@ -4094,7 +4543,7 @@ pub(crate) fn apply_step(
 /// `//` — the descendants, by reach. `apply_step`'s arm.
 pub(crate) fn descendant_step(
     reach: &Reach,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     step: &Step,
     trace: &Trace,
@@ -4104,44 +4553,10 @@ pub(crate) fn descendant_step(
     register: &[Reg],
     out: &mut Vec<NodeId>,
 ) {
-    // An adapter that indexes names answers `//name` in one
-    // call (its answer is the walk's, by contract); the
-    // nameless tests still run here.
+    let below = Below::of(adapter, node, step);
+    let consumed_first = below.consumed_first;
     let mut found = Vec::new();
-    // An adapter that indexes a property answers
-    // `//name[::prop = "lit"]` in one call too (the corpus
-    // reading's positional index); the leading equality is
-    // then already applied and the rest of the step's
-    // predicates run as usual.
-    let mut consumed_first = false;
-    let indexed = match &step.matcher {
-        Matcher::Name(n) => {
-            let conjuncts = match step.predicates.first() {
-                Some(Predicate::Expr(e)) => indexable_equality(e)
-                    .map(|(prop, value)| vec![Conjunct::Equals(prop, value)])
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            };
-            let plan = StepPlan {
-                traits: Vec::new(),
-                cap: Default::default(),
-                axis: PlanAxis::Descendant,
-                name: Some(n),
-                conjuncts,
-                limit: plan_limit(step),
-                order: None,
-            };
-            adapter.select(node, &plan).map(|sel| {
-                consumed_first = sel.applied.first().copied().unwrap_or(false);
-                sel.nodes
-            })
-        }
-        _ => None,
-    };
-    match indexed {
-        Some(v) => found.extend(v.into_iter().filter(|&(n, _)| tests_ok(adapter, n, step))),
-        None => descendants(adapter, node, 1, step, &mut found),
-    }
+    below.each(adapter, node, step, |n, depth| found.push((n, depth)));
     let rest;
     let step = if consumed_first {
         rest = Step {
@@ -4183,7 +4598,7 @@ pub(crate) fn descendant_step(
 /// end). Each with its edge context, in the order children, parent,
 /// outgoing, incoming. Siblings are an order, not edges.
 pub(crate) fn incident_edges(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     step: &Step,
 ) -> Vec<(NodeId, EdgeCtx)> {
@@ -4273,7 +4688,7 @@ fn wild_edge_step() -> Step {
 /// direction, the far ends the step keeps. `apply_step`'s arm.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn any_edge_step(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     step: &Step,
     trace: &Trace,
@@ -4307,7 +4722,7 @@ pub(crate) fn any_edge_step(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn any_deep_step(
     reach: &Reach,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     step: &Step,
     trace: &Trace,
@@ -4362,7 +4777,7 @@ pub(crate) fn any_deep_step(
 /// `<->` — the links in both directions. `apply_step`'s arm.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn both_link_step(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     step: &Step,
     trace: &Trace,
@@ -4392,7 +4807,7 @@ pub(crate) fn both_link_step(
 /// (`arrived_edge` finds the first).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn link_edges(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     step: &Step,
     trace: &Trace,
@@ -4561,7 +4976,7 @@ pub(crate) fn link_edges(
 pub(crate) fn resolve_step(
     property: &Option<String>,
     hint: &Option<String>,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     step: &Step,
     trace: &Trace,
@@ -4705,7 +5120,7 @@ pub(crate) fn reverse_resolve_step(
     label: &Option<String>,
     scope: &Option<crate::syntax::ast::ScopePath>,
     property: &RefProp,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     step: &Step,
     trace: &Trace,
@@ -4943,7 +5358,7 @@ pub(crate) fn reverse_resolve_step(
                 format!(
                     "reverse resolution through any property ('::*'): nothing \
                          declared on the scoped nodes can refer to this node's \
-                         container, so an empty answer would not mean that nothing \
+                         container, so an empty result would not mean that nothing \
                          points here — name the property, '<--(…::y)'{remedy}"
                 )
             } else {
@@ -4998,7 +5413,7 @@ pub(crate) fn value_match_step(
     property: &String,
     scope: &Option<crate::syntax::ast::ScopePath>,
     target: &String,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     step: &Step,
     trace: &Trace,
@@ -5104,7 +5519,7 @@ pub(crate) fn value_match_step(
 /// property points at the current node).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reverse_found(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     found: Vec<(NodeId, String)>,
     step: &Step,
@@ -5138,10 +5553,56 @@ pub(crate) fn reverse_found(
     .collect()
 }
 
+/// The steps a condition's own operands begin with where they
+/// follow a crosslink from the node under test: `::fk-->` in
+/// `[::fk-->::name = "x"]`, `->label` in `[->label::n > 1]`. For
+/// [`prefetch_hint`], which the condition's step sends for every
+/// node it is about to judge. An operand deeper in the condition
+/// (inside arithmetic, a call, a subcontext) is not looked for: it
+/// is read a node at a time, as before.
+fn reference_starts<'a>(e: &'a PredExpr, out: &mut Vec<&'a Step>) {
+    let mut operand = |o: &'a Operand| match o {
+        Operand::Rel {
+            steps,
+            anchor: crate::syntax::ast::Anchor::Current,
+            ..
+        } => {
+            if let Some(PathElem::Step(start)) = steps.first()
+                && matches!(
+                    start.axis,
+                    Axis::OutLink
+                        | Axis::InLink
+                        | Axis::Resolve { label: None, .. }
+                        | Axis::ReverseResolve { scope: None, .. }
+                )
+                && !out.iter().any(|seen| std::ptr::eq(*seen, start))
+            {
+                out.push(start);
+            }
+        }
+        // a condition in parentheses judges the same node
+        Operand::Group(inner) => reference_starts(inner, out),
+        _ => {}
+    };
+    match e {
+        PredExpr::Or(a, b) | PredExpr::And(a, b) => {
+            reference_starts(a, out);
+            reference_starts(b, out);
+        }
+        PredExpr::Not(a) => reference_starts(a, out),
+        PredExpr::Compare(l, _, r, _) => {
+            operand(l);
+            operand(r);
+        }
+        PredExpr::Chain(operands, _, _) => operands.iter().for_each(operand),
+        PredExpr::Truthy(o) => operand(o),
+    }
+}
+
 /// Tell the adapter which crosslinks a step is about to follow from
 /// which nodes — a batching hint, no semantics.
 pub(crate) fn prefetch_hint(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     step: &Step,
     nodes: impl Iterator<Item = NodeId>,
 ) {
@@ -5194,7 +5655,7 @@ pub(crate) fn prefetch_hint(
 }
 
 /// Collect `node` and all of its descendants (the whole subtree).
-pub(crate) fn collect_subtree(adapter: &impl AstAdapter, node: NodeId, out: &mut Vec<NodeId>) {
+pub(crate) fn collect_subtree(adapter: &impl ArborAdapter, node: NodeId, out: &mut Vec<NodeId>) {
     // An explicit stack, so a tree as deep as the source allows
     // (XML nested hundreds of thousands of levels) walks within
     // the thread's stack. Children are pushed reversed to keep
@@ -5207,7 +5668,7 @@ pub(crate) fn collect_subtree(adapter: &impl AstAdapter, node: NodeId, out: &mut
 }
 
 /// What a deep step seeks, for the adapter's pruning hint
-/// ([`AstAdapter::may_hold_below`]): the literal name, and the trait
+/// ([`ArborAdapter::may_hold_below`]): the literal name, and the trait
 /// alternatives no clause negates or wildcards (a negated or wildcard
 /// alternative keeps the whole walk, as does a name algebra).
 pub(crate) struct Sought<'a> {
@@ -5246,7 +5707,7 @@ impl<'a> Sought<'a> {
     /// Whether the walk descends below `node`: always, unless the
     /// step gives a hint and the adapter says nothing sought stands
     /// beneath.
-    pub(crate) fn may_hold_below(&self, adapter: &impl AstAdapter, node: NodeId) -> bool {
+    pub(crate) fn may_hold_below(&self, adapter: &impl ArborAdapter, node: NodeId) -> bool {
         !self.hinted || adapter.may_hold_below(node, self.name, &self.traits)
     }
 }
@@ -5255,11 +5716,28 @@ impl<'a> Sought<'a> {
 /// traits — not predicates), in document order, tagged with
 /// their depth (direct children are depth 1).
 pub(crate) fn descendants(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     depth: usize,
     step: &Step,
     out: &mut Vec<(NodeId, usize)>,
+) {
+    walk_descendants(adapter, node, depth, step, |n, d| out.push((n, d)));
+}
+
+/// [`descendants`], each handed to `visit` as the walk meets it: the
+/// one walk of a subtree, for the step that collects its matches and
+/// for the one that counts them and keeps none
+/// (`correlate::streamed_nodes`). The descendants are those of the
+/// node itself, read by `children` alone, as the trait says of a
+/// link's host: "The descendant walk never consults this […] a cycle
+/// of links cannot trap it".
+pub(crate) fn walk_descendants(
+    adapter: &impl ArborAdapter,
+    node: NodeId,
+    depth: usize,
+    step: &Step,
+    mut visit: impl FnMut(NodeId, usize),
 ) {
     // An explicit stack (see `collect_subtree`): depth-first in
     // document order, no recursion per level.
@@ -5272,7 +5750,7 @@ pub(crate) fn descendants(
     let sought = Sought::of(step);
     while let Some((child, d)) = stack.pop() {
         if matches_step(adapter, child, step) {
-            out.push((child, d));
+            visit(child, d);
         }
         if !sought.may_hold_below(adapter, child) {
             continue;
@@ -5287,6 +5765,76 @@ pub(crate) fn descendants(
     }
 }
 
+/// The descendants of a node that a `//` step's name and traits keep,
+/// before its predicates: the adapter's answer where it indexes the
+/// name (its answer is the walk's, by contract; the nameless tests
+/// still run), with a leading equality where it indexes the property
+/// too (`//name[::prop = "lit"]`, the corpus reading's positional
+/// index), and else the walk of the subtree. The rule of the step,
+/// written once: [`descendant_step`] collects them, and the counted
+/// walk visits them (`correlate::streamed_nodes`, which kept a copy
+/// of it; the review of 2026-12-17, graph R1).
+pub(crate) struct Below {
+    indexed: Option<Vec<(NodeId, usize)>>,
+    /// Whether the index applied the step's first predicate: the
+    /// rest of the step's predicates run as usual.
+    pub(crate) consumed_first: bool,
+}
+
+impl Below {
+    pub(crate) fn of(adapter: &impl ArborAdapter, node: NodeId, step: &Step) -> Below {
+        let mut consumed_first = false;
+        let indexed = match &step.matcher {
+            Matcher::Name(n) => {
+                let conjuncts = match step.predicates.first() {
+                    Some(Predicate::Expr(e)) => indexable_equality(e)
+                        .map(|(prop, value)| vec![Conjunct::Equals(prop, value)])
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let plan = StepPlan {
+                    traits: Vec::new(),
+                    cap: Default::default(),
+                    axis: PlanAxis::Descendant,
+                    name: Some(n),
+                    conjuncts,
+                    limit: plan_limit(step),
+                    order: None,
+                };
+                adapter.select(node, &plan).map(|sel| {
+                    consumed_first = sel.applied.first().copied().unwrap_or(false);
+                    sel.nodes
+                })
+            }
+            _ => None,
+        };
+        Below {
+            indexed,
+            consumed_first,
+        }
+    }
+
+    /// Each of them in document order, with its depth.
+    pub(crate) fn each(
+        self,
+        adapter: &impl ArborAdapter,
+        node: NodeId,
+        step: &Step,
+        mut visit: impl FnMut(NodeId, usize),
+    ) {
+        match self.indexed {
+            Some(hits) => {
+                for (n, depth) in hits {
+                    if tests_ok(adapter, n, step) {
+                        visit(n, depth);
+                    }
+                }
+            }
+            None => walk_descendants(adapter, node, 1, step, visit),
+        }
+    }
+}
+
 /// A leading predicate lowered for pricing: `::prop OP literal` on
 /// the current node, any comparison, any literal. Text equalities
 /// are [`indexable_equality`]'s (an index answers them); the rest
@@ -5298,7 +5846,7 @@ pub(crate) fn indexable_comparison(
     if let Some((p, v)) = indexable_equality(e) {
         return Some((p, Cmp::Eq, v));
     }
-    let PredExpr::Compare(l, op, r) = e else {
+    let PredExpr::Compare(l, op, r, _) = e else {
         return None;
     };
     let Operand::Rel {
@@ -5352,7 +5900,7 @@ pub(crate) fn literal_traits(step: &Step) -> Vec<&str> {
 /// property index can answer (a named property of the node itself
 /// against a text literal); anything else keeps the walk.
 pub(crate) fn indexable_equality(e: &PredExpr) -> Option<(&str, &Value)> {
-    let PredExpr::Compare(l, CmpOp::Eq, r) = e else {
+    let PredExpr::Compare(l, CmpOp::Eq, r, _) = e else {
         return None;
     };
     let Operand::Rel {
@@ -5375,7 +5923,7 @@ pub(crate) fn indexable_equality(e: &PredExpr) -> Option<(&str, &Value)> {
 /// Whether `node` passes `step`'s tests: the name matcher, the trait
 /// filters. Predicates are *not* checked here —
 /// they apply to the step's collected result list (`apply_predicates`).
-pub(crate) fn matches_step(adapter: &impl AstAdapter, node: NodeId, step: &Step) -> bool {
+pub(crate) fn matches_step(adapter: &impl ArborAdapter, node: NodeId, step: &Step) -> bool {
     matches_name(adapter, node, &step.matcher)
         && algebra_ok(adapter, node, step)
         && tests_ok(adapter, node, step)
@@ -5387,7 +5935,7 @@ pub(crate) fn matches_step(adapter: &impl AstAdapter, node: NodeId, step: &Step)
 /// candidates, which is where the caller stands. A crosslink step
 /// reads its labels instead (`select_links`), and a step without
 /// an algebra passes.
-pub(crate) fn algebra_ok(adapter: &impl AstAdapter, node: NodeId, step: &Step) -> bool {
+pub(crate) fn algebra_ok(adapter: &impl ArborAdapter, node: NodeId, step: &Step) -> bool {
     step.axis.is_link()
         || step.labels.iter().all(|c| {
             c.alts
@@ -5399,7 +5947,7 @@ pub(crate) fn algebra_ok(adapter: &impl AstAdapter, node: NodeId, step: &Step) -
 /// The nameless part of `matches_step` (the trait filters), for
 /// crosslink axes where the matcher applies to the edge label
 /// instead of the node name.
-pub(crate) fn tests_ok(adapter: &impl AstAdapter, node: NodeId, step: &Step) -> bool {
+pub(crate) fn tests_ok(adapter: &impl ArborAdapter, node: NodeId, step: &Step) -> bool {
     traits_ok(adapter, node, step)
 }
 
@@ -5411,7 +5959,7 @@ pub(crate) fn tests_ok(adapter: &impl AstAdapter, node: NodeId, step: &Step) -> 
 /// when any alternative does and the group's own clauses hold. A
 /// model's declared trait is this test, so the engine never walks
 /// the arbor to answer `<declared>`.
-pub fn node_matches_elem(adapter: &impl AstAdapter, node: NodeId, elem: &PathElem) -> bool {
+pub fn node_matches_elem(adapter: &impl ArborAdapter, node: NodeId, elem: &PathElem) -> bool {
     // (no thread takes a step here: `$THREAD` reads none)
     let _no_thread = crate::pipeline::stepping_as(None, None);
     let trace = Correlation::default();
@@ -5503,7 +6051,7 @@ pub fn node_matches_elem(adapter: &impl AstAdapter, node: NodeId, elem: &PathEle
 /// 17][1]` is the first adult, `//user[1][::age > 17]` is the first
 /// user if an adult.
 pub(crate) fn apply_predicates<T: Clone>(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     mut items: Vec<T>,
     step: &Step,
     trace: &Trace,
@@ -5555,7 +6103,9 @@ pub(crate) fn apply_predicates<T: Clone>(
                 items = positional(items, pred);
                 i += 1;
             }
-            // (resolved at the invocation; never evaluated)
+            // (resolved at the invocation, and refused where the
+            // definition is read if a parameter is left in it: the
+            // arm is the match's own, and no query reaches it)
             Predicate::RangeForm(_, _) => {
                 items.clear();
                 i += 1;
@@ -5634,6 +6184,22 @@ pub(crate) fn apply_predicates<T: Clone>(
                     run.push(e);
                     i += 1;
                 }
+                // The references the conditions follow from each
+                // node they judge are told to the adapter for all
+                // the nodes together, as a step outside a condition
+                // tells its own: a store then reads them in one
+                // statement. Unhinted, `[::user_id-->::city = "x"]`
+                // asked a row at a time, 64 statements of one key
+                // and then the far table whole.
+                if items.len() > 1 {
+                    let mut starts = Vec::new();
+                    for e in &run {
+                        reference_starts(e, &mut starts);
+                    }
+                    for start in starts {
+                        prefetch_hint(adapter, start, items.iter().map(&node_of));
+                    }
+                }
                 // the number each node is asked under (`$ord`): its
                 // place in the list as the predicates before this run
                 // left it
@@ -5687,9 +6253,14 @@ pub(crate) fn apply_predicates<T: Clone>(
                         let node = node_of(item);
                         // the captures an earlier run of this step's
                         // predicates made (across a positional one)
+                        // (and, where this step has bound none yet,
+                        // what the path carries from a step before)
                         let mut captured: Option<std::sync::Arc<crate::pipeline::Captured>> =
                             crate::pipeline::with_run(|s| s.walk_captures.get(&node).cloned())
-                                .map(std::sync::Arc::new);
+                                .map(std::sync::Arc::new)
+                                .or_else(|| state.captured.clone());
+                        // whether a predicate of THIS run captured
+                        let mut fresh = false;
                         for e in &run {
                             let scope = match &captured {
                                 Some(held) => Scope {
@@ -5709,7 +6280,26 @@ pub(crate) fn apply_predicates<T: Clone>(
                                 scope,
                             ) {
                                 captured = Some(std::sync::Arc::new(c));
+                                fresh = true;
                             }
+                        }
+                        // What the run ended with is what the thread
+                        // made of the node takes: "the last successful
+                        // match under `&&`" (spec: the pattern
+                        // comparison), a contiguous run of brackets
+                        // being one conjunction. (The groups were
+                        // extracted a second time after the run, of
+                        // the FIRST bracket that captures and in a
+                        // scope with no ordinal: of `[::t == (/(F)aust/)]
+                        // [::t == (/F(a)ust/)]` the thread kept `F`,
+                        // where `&&` and two `@| […]` keep `a`, and a
+                        // match that reads `$ord` bound nothing. The
+                        // review of 2026-12-17, graph B10.)
+                        if fresh && let Some(held) = &captured {
+                            let held = (**held).clone();
+                            crate::pipeline::with_run(|s| {
+                                s.walk_captures.insert(node, held);
+                            });
                         }
                         return true;
                     }
@@ -5720,8 +6310,11 @@ pub(crate) fn apply_predicates<T: Clone>(
                 // A pattern comparison among the predicates binds its
                 // groups for the thread made of the node (the review's
                 // row 9293, 2026-11-06): the walk records them here,
-                // the thread takes them where it is made.
-                if witness.is_empty() {
+                // the thread takes them where it is made. (A run with
+                // no join in its trace has recorded its own above, as
+                // it ran; here the last predicate that captures, as
+                // there.)
+                if witness.is_empty() && !trace.contexts.is_empty() {
                     for item in &items {
                         let node = node_of(item);
                         let edge = edge_of(item);
@@ -5734,7 +6327,7 @@ pub(crate) fn apply_predicates<T: Clone>(
                             witness: None,
                             ..Scope::at(&state)
                         };
-                        if let Some(c) = run.iter().find_map(|e| {
+                        if let Some(c) = run.iter().rev().find_map(|e| {
                             crate::pipeline::extract_captures(
                                 e,
                                 adapter,
@@ -5768,7 +6361,7 @@ pub(crate) fn apply_predicates<T: Clone>(
 /// vacuous (a LEFT JOIN's ON clause never kills the driving row);
 /// predicates that don't reference it still filter as usual.
 pub(crate) fn exists_binding(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     exprs: &[&PredExpr],
     trace: &Trace,
@@ -5922,7 +6515,7 @@ pub(crate) fn select_links(
 }
 
 /// Whether `node` satisfies all of `step`'s `<...>` trait clauses.
-pub(crate) fn traits_ok(adapter: &impl AstAdapter, node: NodeId, step: &Step) -> bool {
+pub(crate) fn traits_ok(adapter: &impl ArborAdapter, node: NodeId, step: &Step) -> bool {
     let ok = trait_clauses_ok(adapter, node, &step.traits);
     if !ok {
         notation_asserted(adapter, node, step);
@@ -5939,7 +6532,7 @@ pub(crate) fn traits_ok(adapter: &impl AstAdapter, node: NodeId, step: &Step) ->
 /// and nothing is told of the leaves they leave out. (The step
 /// matched nothing in silence, and the query answered as if the
 /// data had none.)
-fn notation_asserted(adapter: &impl AstAdapter, node: NodeId, step: &Step) {
+fn notation_asserted(adapter: &impl ArborAdapter, node: NodeId, step: &Step) {
     let Some((_, notation)) = asserted_notation(step) else {
         return;
     };
@@ -5989,7 +6582,7 @@ fn not_in_notation(step: &Step, notation: &str, at: NodeId, text: &str) {
 /// Every `<...>` clause holds on `node` (a step's, or a quantified
 /// group's).
 pub(crate) fn trait_clauses_ok(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     clauses: &[crate::syntax::ast::TraitClause],
 ) -> bool {

@@ -383,12 +383,20 @@ impl<'a> Members<'a> {
 /// pandoc's, LibreOffice's. Grows only by citation.
 const QUOTE_IDS: &[&str] = &["Quote", "IntenseQuote", "BlockText", "Quotations"];
 
+/// The paragraph styles that declare a caption, by styleId: Word's
+/// own `Caption`, which its Insert Caption writes, and the two
+/// pandoc writes. They are the ones atrep's importer takes on the
+/// `koine:` route, so that one file has one caption on both routes.
+const CAPTION_IDS: &[&str] = &["Caption", "ImageCaption", "TableCaption"];
+
 #[derive(Default, Clone)]
 struct Style {
     outline: Option<u8>,
     based_on: Option<String>,
     /// Word's built-in quote vocabulary, by styleId.
     quote: bool,
+    /// A caption style, by styleId ([`CAPTION_IDS`]).
+    caption: bool,
     /// The list a paragraph of this style belongs to, where the
     /// style declares one (`w:pPr/w:numPr`: List Bullet, List
     /// Number): the numId, and the level when the style says it (a
@@ -408,10 +416,12 @@ fn parse_styles(xml: &str) -> Styles {
             Event::Start(e) if e.name().as_ref() == b"w:style" => {
                 let id = attr(e, b"w:styleId").unwrap_or_default();
                 let quote = QUOTE_IDS.contains(&id.as_str());
+                let caption = CAPTION_IDS.contains(&id.as_str());
                 current = Some((
                     id,
                     Style {
                         quote,
+                        caption,
                         ..Style::default()
                     },
                 ));
@@ -421,10 +431,12 @@ fn parse_styles(xml: &str) -> Styles {
             Event::Empty(e) if e.name().as_ref() == b"w:style" && current.is_none() => {
                 let id = attr(e, b"w:styleId").unwrap_or_default();
                 let quote = QUOTE_IDS.contains(&id.as_str());
+                let caption = CAPTION_IDS.contains(&id.as_str());
                 out.insert(
                     id,
                     Style {
                         quote,
+                        caption,
                         ..Style::default()
                     },
                 );
@@ -699,7 +711,30 @@ struct Para {
 /// One block of a text box (`w:txbxContent`).
 enum BoxItem {
     Para(Para),
-    Table(Option<Vec<String>>, Vec<Vec<Cell>>, Vec<CellNote>),
+    Table(ReadTable),
+}
+
+/// A table as read: the caption its properties declare
+/// (`w:tblCaption`), its header, its rows, and the note callouts met
+/// in its cells.
+type ReadTable = (
+    Option<String>,
+    Option<Vec<String>>,
+    Vec<Vec<Cell>>,
+    Vec<CellNote>,
+);
+
+/// Whether a paragraph is a caption that may name a table: of a
+/// caption style, itself or through `w:basedOn`, with words of its
+/// own, and neither a heading nor an item of a list.
+fn is_caption(para: &Para, styles: &Styles) -> bool {
+    let Some(id) = para.style.as_deref() else {
+        return false;
+    };
+    (CAPTION_IDS.contains(&id) || chain(styles, id, |s| s.caption.then_some(())).is_some())
+        && para.direct_outline.is_none()
+        && para.num.is_none()
+        && !para.text.trim().is_empty()
 }
 
 /// One piece of inline apparatus met in a paragraph's runs.
@@ -739,6 +774,8 @@ fn lower(
     // writes a heading's this way): it names the block that
     // follows, as one opened before a paragraph's runs does.
     let mut pending_label: Option<String> = None;
+    // Where a caption paragraph goes ([`Captions`]).
+    let mut captions = Captions::default();
     loop {
         let ev = reader
             .read_event_into(&mut buf)
@@ -756,17 +793,8 @@ fn lower(
                 } else {
                     pending_label = None;
                 }
-                let boxes = std::mem::take(&mut para.boxes);
-                emit_para(
+                captions.paragraph(
                     para,
-                    styles,
-                    numbering,
-                    &mut frames,
-                    &mut quote_open,
-                    &mut out,
-                );
-                emit_boxes(
-                    boxes,
                     styles,
                     numbering,
                     &mut frames,
@@ -777,14 +805,23 @@ fn lower(
             Event::Start(e) if e.name().as_ref() == b"w:tbl" => {
                 close_lists(&mut frames, 0, &mut out);
                 close_quote(&mut quote_open, &mut out);
-                let (headers, rows, notes) = read_table(&mut reader)?;
-                emit_table(headers, rows, notes, &mut out);
+                let table = read_table(&mut reader)?;
+                let boxes = captions.table(table, &mut out);
+                emit_boxes(
+                    boxes,
+                    styles,
+                    numbering,
+                    &mut frames,
+                    &mut quote_open,
+                    &mut out,
+                );
             }
             Event::Eof => break,
             _ => {}
         }
         buf.clear();
     }
+    captions.end(styles, numbering, &mut frames, &mut quote_open, &mut out);
     close_lists(&mut frames, 0, &mut out);
     close_quote(&mut quote_open, &mut out);
     Ok(out)
@@ -800,20 +837,52 @@ type CellNote = (String, NoteFamily, usize, usize, u32);
 /// filed on its cell at its place there, a header cell's on the
 /// table. (They were filed on whatever flow block stood before the
 /// table.)
-fn emit_table(
-    headers: Option<Vec<String>>,
-    rows: Vec<Vec<Cell>>,
-    notes: Vec<CellNote>,
-    out: &mut Vec<Block>,
-) {
+///
+/// Its lemma is the caption paragraph held for it ([`Captions`]), or
+/// the caption its properties declare where none was. What that
+/// paragraph held beside its words is the table's: a bookmark names
+/// the table, and a callout or a mark is filed on it with no place,
+/// as one met in a header cell is. The text boxes anchored in the
+/// caption paragraph are handed back, to follow the table.
+fn emit_table(table: ReadTable, caption: Option<Para>, out: &mut Vec<Block>) -> Vec<BoxItem> {
+    let (declared, headers, rows, notes) = table;
     if rows.is_empty() && headers.is_none() {
-        return;
+        // (a table of nothing names nothing: its caption stays what
+        // it was written as, a paragraph)
+        if let Some(mut para) = caption {
+            let boxes = std::mem::take(&mut para.boxes);
+            let text = quarb_text::normalize_ws(&para.text);
+            if !text.is_empty() {
+                out.push(Block::Paragraph { text });
+            }
+            emit_callouts(&para, out);
+            return boxes;
+        }
+        return Vec::new();
     }
+    let said = caption
+        .as_ref()
+        .map(|para| quarb_text::normalize_ws(&para.text));
+    let lemma = said.or(declared).filter(|l| !l.is_empty());
     out.push(Block::Table {
-        lemma: None,
+        lemma,
         headers,
         rows,
     });
+    let mut boxes = Vec::new();
+    if let Some(mut para) = caption {
+        boxes = std::mem::take(&mut para.boxes);
+        // (its words are the lemma: what was met in them has no
+        // place in a text of the table's own)
+        para.text.clear();
+        if let Some(onym) = para.label.take() {
+            out.push(Block::Label { onym });
+        }
+        if !para.apparatus.is_empty() {
+            out.push(Block::AtCell { row: 0, cell: 0 });
+            emit_callouts(&para, out);
+        }
+    }
     // (the table's own first: a cell's follow in reading order)
     let (of_the_table, of_the_cells): (Vec<CellNote>, Vec<CellNote>) =
         notes.into_iter().partition(|n| n.2 == 0);
@@ -826,6 +895,21 @@ fn emit_table(
             at: (row > 0).then_some(at),
         });
     }
+    boxes
+}
+
+/// A paragraph with the text boxes anchored in it, each after it.
+fn emit_whole(
+    mut para: Para,
+    styles: &Styles,
+    numbering: &Numbering,
+    frames: &mut Vec<Frame>,
+    quote_open: &mut bool,
+    out: &mut Vec<Block>,
+) {
+    let boxes = std::mem::take(&mut para.boxes);
+    emit_para(para, styles, numbering, frames, quote_open, out);
+    emit_boxes(boxes, styles, numbering, frames, quote_open, out);
 }
 
 /// The blocks of the text boxes anchored in a paragraph, after it:
@@ -839,20 +923,121 @@ fn emit_boxes(
     quote_open: &mut bool,
     out: &mut Vec<Block>,
 ) {
+    // (a caption paragraph among a box's blocks names a table of
+    // the box, as in the body)
+    let mut captions = Captions::default();
     for item in boxes {
         match item {
-            BoxItem::Para(mut para) => {
-                let inner = std::mem::take(&mut para.boxes);
-                emit_para(para, styles, numbering, frames, quote_open, out);
-                emit_boxes(inner, styles, numbering, frames, quote_open, out);
+            BoxItem::Para(para) => {
+                captions.paragraph(para, styles, numbering, frames, quote_open, out);
             }
-            BoxItem::Table(headers, rows, notes) => {
+            BoxItem::Table(table) => {
                 close_lists(frames, 0, out);
                 close_quote(quote_open, out);
-                emit_table(headers, rows, notes, out);
+                let inner = captions.table(table, out);
+                emit_boxes(inner, styles, numbering, frames, quote_open, out);
             }
         }
     }
+    captions.end(styles, numbering, frames, quote_open, out);
+}
+
+/// Where a caption paragraph goes, among the blocks of the body or
+/// of one text box. Ruled on 2026-12-21, lang's L54 and L87: a
+/// caption paragraph is the lemma of the table directly before it
+/// where that table has no caption paragraph yet, and of the table
+/// directly after it otherwise. One that no table takes stays a
+/// paragraph, so no words are lost. The caption a table's own
+/// properties declare is its lemma until a paragraph is. (The text
+/// reading gave every caption as a paragraph and passed over the
+/// property, so a table captioned in Word had no lemma.)
+#[derive(Default)]
+struct Captions {
+    /// A caption paragraph that no table before it took: held for a
+    /// table that follows it directly.
+    held: Option<Para>,
+    /// The table that is the last block made, by its place among
+    /// the blocks, while no caption paragraph is its lemma.
+    open: Option<usize>,
+}
+
+impl Captions {
+    /// A paragraph of the flow: a caption goes to its table or is
+    /// held, and anything else is emitted, with a caption held
+    /// before it as the paragraph it is written as.
+    fn paragraph(
+        &mut self,
+        para: Para,
+        styles: &Styles,
+        numbering: &Numbering,
+        frames: &mut Vec<Frame>,
+        quote_open: &mut bool,
+        out: &mut Vec<Block>,
+    ) {
+        let open = self.open.take();
+        if let Some(held) = self.held.take() {
+            emit_whole(held, styles, numbering, frames, quote_open, out);
+        }
+        if !is_caption(&para, styles) {
+            emit_whole(para, styles, numbering, frames, quote_open, out);
+            return;
+        }
+        match open {
+            Some(at) => {
+                let boxes = caption_below(para, at, out);
+                emit_boxes(boxes, styles, numbering, frames, quote_open, out);
+            }
+            None => self.held = Some(para),
+        }
+    }
+
+    /// A table: it takes the caption held before it, and stands open
+    /// to one below it where none was. The text boxes anchored in
+    /// the caption are handed back.
+    fn table(&mut self, table: ReadTable, out: &mut Vec<Block>) -> Vec<BoxItem> {
+        let at = out.len();
+        let held = self.held.take();
+        let captioned = held.is_some();
+        let boxes = emit_table(table, held, out);
+        self.open = (!captioned && matches!(out.get(at), Some(Block::Table { .. }))).then_some(at);
+        boxes
+    }
+
+    /// The end of the blocks: a caption still held is a paragraph.
+    fn end(
+        &mut self,
+        styles: &Styles,
+        numbering: &Numbering,
+        frames: &mut Vec<Frame>,
+        quote_open: &mut bool,
+        out: &mut Vec<Block>,
+    ) {
+        self.open = None;
+        if let Some(held) = self.held.take() {
+            emit_whole(held, styles, numbering, frames, quote_open, out);
+        }
+    }
+}
+
+/// A caption paragraph that stands directly below the table at `at`
+/// among the blocks, which has no caption paragraph: its words are
+/// the table's lemma, a bookmark on it names the table, and what was
+/// met in it is filed on the table with no place. The text boxes
+/// anchored in it are handed back.
+fn caption_below(mut para: Para, at: usize, out: &mut Vec<Block>) -> Vec<BoxItem> {
+    let boxes = std::mem::take(&mut para.boxes);
+    if let Some(Block::Table { lemma, .. }) = out.get_mut(at) {
+        *lemma = Some(quarb_text::normalize_ws(&para.text));
+    }
+    para.text.clear();
+    if let Some(onym) = para.label.take() {
+        out.insert(at + 1, Block::Label { onym });
+    }
+    if !para.apparatus.is_empty() {
+        out.push(Block::AtCell { row: 0, cell: 0 });
+        emit_callouts(&para, out);
+    }
+    boxes
 }
 
 fn emit_para(
@@ -1309,8 +1494,7 @@ fn read_box(
                 out.push(BoxItem::Para(read_para(reader, rels, in_bibliography)?));
             }
             Event::Start(e) if e.name().as_ref() == b"w:tbl" => {
-                let (headers, rows, notes) = read_table(reader)?;
-                out.push(BoxItem::Table(headers, rows, notes));
+                out.push(BoxItem::Table(read_table(reader)?));
             }
             Event::Start(_) => depth += 1,
             Event::End(_) => {
@@ -1326,26 +1510,87 @@ fn read_box(
     }
 }
 
+/// Whether a table's `w:tblLook` has the option Header Row: the
+/// attribute `w:firstRow` where the file writes the options one by
+/// one, else the bit 0x0020 of the older `w:val`, a number in
+/// hexadecimal.
+fn look_first_row(e: &quick_xml::events::BytesStart) -> bool {
+    match attr(e, b"w:firstRow") {
+        Some(v) => !matches!(v.as_str(), "false" | "0" | "off"),
+        None => attr(e, b"w:val")
+            .and_then(|v| u32::from_str_radix(v.trim(), 16).ok())
+            .is_some_and(|bits| bits & 0x0020 != 0),
+    }
+}
+
 /// `w:val` of an on/off property: on unless it says otherwise.
 fn on(e: &quick_xml::events::BytesStart) -> bool {
     !matches!(attr(e, b"w:val").as_deref(), Some("false" | "0" | "off"))
+}
+
+/// A cell's span as its properties declare it: `w:gridSpan`, the
+/// columns it covers; `w:vMerge`, a row span it begins (`restart`)
+/// or goes on with (bare, or `continue`); `w:hMerge`, the same of
+/// the older column merge.
+fn cell_span(
+    e: &quick_xml::events::BytesStart,
+    across: &mut u16,
+    down: &mut Option<bool>,
+    joined: &mut Option<bool>,
+) {
+    let val = attr(e, b"w:val");
+    match e.name().as_ref() {
+        b"w:gridSpan" => *across = val.and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+        b"w:vMerge" => *down = Some(val.as_deref() == Some("restart")),
+        b"w:hMerge" => *joined = Some(val.as_deref() == Some("restart")),
+        _ => {}
+    }
 }
 
 /// Read one `w:tbl` to its end tag. The declared `w:tblHeader` on
 /// leading rows yields the header vector; nested tables flatten
 /// into their cell's text. The third part is the note callouts met
 /// in the cells, in order.
+///
+/// A cell that spans says so as the reading's cells do
+/// (`Cell::colspan`, `Cell::rowspan`), and the table is laid out by
+/// them: "a cell spanning rows or columns repeated across its span"
+/// (Readings, Tables Denormalize into Lists). Word writes a column
+/// span on its cell (`w:gridSpan`) and a row span as a cell in
+/// every row it covers, the first marked `w:vMerge w:val="restart"`
+/// and each one below a bare `w:vMerge`: those below are no cells
+/// of their rows here, and the first is the taller by each. (The
+/// spans were not read: a cell under a row span was an empty cell
+/// of its row, and the cells after a column span stood a column to
+/// the left.) The older `w:hMerge` joins a cell to the one before
+/// it the same way.
 #[allow(clippy::type_complexity)]
-fn read_table(
-    reader: &mut Reader<&[u8]>,
-) -> Result<(Option<Vec<String>>, Vec<Vec<Cell>>, Vec<CellNote>), DocxError> {
+fn read_table(reader: &mut Reader<&[u8]>) -> Result<ReadTable, DocxError> {
     let mut buf = Vec::new();
     let mut depth = 1usize;
     let mut skip = 0usize;
+    // the caption the table's own properties declare
+    let mut declared: Option<String> = None;
+    // the table's option "Header Row" (`w:tblLook`, its `firstRow`):
+    // the header where no row carries the mark
+    let mut first_row_is_header = false;
     let mut rows: Vec<(bool, Vec<Cell>)> = Vec::new();
     let mut row: Option<(bool, Vec<Cell>)> = None;
     let mut cell: Option<String> = None;
     let mut in_text = false;
+    // The spans of the cell being read, and of the table so far:
+    // the columns the cell covers, whether it begins a row span
+    // (`Some(true)`) or goes on with the one above (`Some(false)`),
+    // the same for the older column merge, the grid column the next
+    // cell of the row stands in, and for each grid column the cell
+    // a row span began at, as (row, cell) among `rows`. A table
+    // inside a cell has spans of its own, which are not read.
+    let mut across = 0u16;
+    let mut down: Option<bool> = None;
+    let mut joined: Option<bool> = None;
+    let mut column = 0usize;
+    let mut begun: Vec<Option<(usize, usize)>> = Vec::new();
+    let mut nested = 0usize;
     // (a callout's row is counted among all the rows until the end,
     // where a header row leaves them; its place is in the cell's
     // text as read until the cell closes, where it is folded)
@@ -1385,16 +1630,33 @@ fn read_table(
                             *header = on(e);
                         }
                     }
-                    b"w:tr" => row = Some((false, Vec::new())),
+                    b"w:tblCaption" if nested == 0 => declared = attr(e, b"w:val"),
+                    b"w:tblLook" if nested == 0 => first_row_is_header = look_first_row(e),
+                    b"w:tr" => {
+                        row = Some((false, Vec::new()));
+                        if nested == 0 {
+                            column = 0;
+                        }
+                    }
                     b"w:tc" => {
                         cell = Some(String::new());
                         cell_notes_from = notes.len();
+                        if nested == 0 {
+                            (across, down, joined) = (0, None, None);
+                        }
+                    }
+                    b"w:tbl" => nested += 1,
+                    b"w:gridSpan" | b"w:vMerge" | b"w:hMerge" if nested == 0 => {
+                        cell_span(e, &mut across, &mut down, &mut joined);
                     }
                     b"w:t" => in_text = true,
                     _ => {}
                 }
             }
             Event::Empty(e) if skip == 0 => match e.name().as_ref() {
+                b"w:gridSpan" | b"w:vMerge" | b"w:hMerge" if nested == 0 => {
+                    cell_span(e, &mut across, &mut down, &mut joined);
+                }
                 // on unless it says otherwise: `w:val="false"`
                 // made the row a header all the same
                 b"w:tblHeader" => {
@@ -1402,6 +1664,8 @@ fn read_table(
                         *header = on(e);
                     }
                 }
+                b"w:tblCaption" if nested == 0 => declared = attr(e, b"w:val"),
+                b"w:tblLook" if nested == 0 => first_row_is_header = look_first_row(e),
                 b"w:tab" | b"w:br" | b"w:cr" => {
                     if let Some(c) = cell.as_mut() {
                         c.push(' ');
@@ -1446,17 +1710,62 @@ fn read_table(
                         b"mc:AlternateContent" => {
                             alternates.pop();
                         }
+                        b"w:tbl" => nested = nested.saturating_sub(1),
                         b"w:tc" => {
-                            if let (Some((_, cells)), Some(text)) = (row.as_mut(), cell.take()) {
+                            if let (Some((header, cells)), Some(text)) = (row.as_mut(), cell.take())
+                            {
                                 for n in notes.iter_mut().skip(cell_notes_from) {
                                     n.4 = quarb_text::normalized_offset(&text, n.4 as usize) as u32;
                                 }
                                 cell_notes_from = notes.len();
-                                cells.push(Cell {
-                                    text: quarb_text::normalize_ws(&text),
-                                    label: None,
-                                    ..Default::default()
+                                let (spans, goes_on, joins) = match nested {
+                                    0 => (across, down == Some(false), joined == Some(false)),
+                                    _ => (0, false, false),
+                                };
+                                let width = usize::from(spans.max(1));
+                                let at = column;
+                                if nested == 0 {
+                                    column += width;
+                                    if begun.len() < column {
+                                        begun.resize(column, None);
+                                    }
+                                }
+                                // The cell above that this one goes
+                                // on with: of the same width, and on
+                                // the same side of the header rows,
+                                // which leave the table at its end.
+                                let above = begun.get(at).copied().flatten().filter(|&(r, c)| {
+                                    goes_on
+                                        && rows.get(r).is_some_and(|(h, above)| {
+                                            h == header
+                                                && above.get(c).is_some_and(|cell| {
+                                                    usize::from(cell.colspan.max(1)) == width
+                                                })
+                                        })
                                 });
+                                if let Some((r, c)) = above {
+                                    let first = &mut rows[r].1[c];
+                                    first.rowspan = first.rowspan.max(1).saturating_add(1);
+                                } else if let (true, Some(before)) = (joins, cells.last_mut()) {
+                                    // (the older column merge: the
+                                    // cell before is the wider)
+                                    before.colspan = before.colspan.max(1).saturating_add(1);
+                                } else {
+                                    cells.push(Cell {
+                                        text: quarb_text::normalize_ws(&text),
+                                        label: None,
+                                        colspan: spans,
+                                        ..Default::default()
+                                    });
+                                    if nested == 0 {
+                                        for held in &mut begun[at..column] {
+                                            *held = None;
+                                        }
+                                        if down == Some(true) {
+                                            begun[at] = Some((rows.len(), cells.len() - 1));
+                                        }
+                                    }
+                                }
                             }
                         }
                         b"w:tr" => {
@@ -1475,21 +1784,49 @@ fn read_table(
                     }
                 }
                 if depth == 0 {
-                    let headers = if rows.first().is_some_and(|(h, _)| *h) {
-                        // (the header row leaves the rows: its
+                    // The header (ruled 2026-12-21, lang's L57, "(b)
+                    // agreed"): the rows that carry the mark
+                    // `w:tblHeader`, several where several lead the
+                    // table, and where no row carries it the first
+                    // row of a table whose `w:tblLook` has the option
+                    // Header Row. (The mark alone was read, and it
+                    // is set only where an author asked for rows to
+                    // repeat on every page: a table written in Word,
+                    // which has the option from the start, read
+                    // without a header.) The last of the header rows
+                    // names the columns.
+                    let marked = rows.iter().take_while(|(h, _)| *h).count();
+                    let head = match marked {
+                        0 if first_row_is_header && !rows.is_empty() => 1,
+                        n => n,
+                    };
+                    let headers = if head > 0 {
+                        // (the header rows leave the rows: their
                         // callouts are the table's, and every other
-                        // row is one earlier)
+                        // row is as many earlier)
                         for n in notes.iter_mut() {
-                            n.2 -= 1;
+                            n.2 = n.2.saturating_sub(head);
                         }
-                        Some(rows.remove(0).1.into_iter().map(|c| c.text).collect())
+                        // (a header cell that spans columns names
+                        // each of them)
+                        let last = rows.drain(..head).last().expect("one at least").1;
+                        let named = last.into_iter().flat_map(|c| {
+                            let across = usize::from(c.colspan.max(1));
+                            std::iter::repeat_n(c.text, across)
+                        });
+                        Some(named.collect())
                     } else {
                         None
                     };
-                    return Ok((headers, rows.into_iter().map(|(_, r)| r).collect(), notes));
+                    return Ok((
+                        declared,
+                        headers,
+                        rows.into_iter().map(|(_, r)| r).collect(),
+                        notes,
+                    ));
                 }
             }
-            Event::Eof => return Ok((None, Vec::new(), notes)),
+            Event::Eof => return Ok((declared, None, Vec::new(), notes)),
             _ => {}
         }
         buf.clear();

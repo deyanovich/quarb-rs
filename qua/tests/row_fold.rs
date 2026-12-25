@@ -29,6 +29,28 @@ fn fixture(tag: &str) -> PathBuf {
     dir
 }
 
+/// The command line of a run. A query that opens with an expression
+/// head reads no source, and the tool tells of one named beside it
+/// (SOURCE_UNREAD): such a query is run with none, the sources that
+/// follow it on the line left out.
+fn command_line<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let head = |a: &&str| {
+        let a = a.trim_start();
+        a.starts_with('=')
+            || ((a.starts_with("def ") || a.starts_with("macro ")) && quarb::opens_with_head(a))
+    };
+    // (an environment is no source: `sh=shell:`, `u=exec:DIR`)
+    let environment = |a: &str| a.contains("=shell:") || a.contains("=exec:");
+    match args.iter().rposition(head) {
+        Some(query) if args[query + 1..].iter().all(|a| !a.starts_with('-')) => {
+            let mut line = args[..=query].to_vec();
+            line.extend(args[query + 1..].iter().copied().filter(|a| environment(a)));
+            line
+        }
+        _ => args.to_vec(),
+    }
+}
+
 /// Standard output without its last line end, standard error
 /// trimmed, and whether the run succeeded.
 fn qua(dir: &Path, args: &[&str]) -> (String, String, bool) {
@@ -37,7 +59,7 @@ fn qua(dir: &Path, args: &[&str]) -> (String, String, bool) {
         .env("HOME", dir)
         .env_remove("QUARB_TRACK")
         .current_dir(dir)
-        .args(args)
+        .args(command_line(args))
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -193,7 +215,7 @@ fn the_fold_refuses_what_it_cannot_partition() {
         &d,
         &["/row/* @| # |{:Sex} %(Sex = count)", "rows.json"],
         "",
-        "error REFUSED (query): refused: the answer of '%(Sex = count)' has a column 'Sex', the name of a column of the fold's key: the key heads the answer, and the partition holds no such column",
+        "error REFUSED (query): refused: the result of '%(Sex = count)' has a column 'Sex', the name of a column of the fold's key: the key heads the result, and the partition holds no such column",
         false,
     );
     held(
@@ -474,7 +496,7 @@ fn rank_refuses_what_has_no_list() {
         &d,
         &["= 3 | rank(@(1); @(2); @(3))"],
         "",
-        "error SYNTAX (query): parse error: 'rank' takes 1 operand at most, 3 given; the signature: rank{value}(list?; -d|--desc --average) / rank{stream}(-d|--desc --average)",
+        "error SYNTAX (query): parse error: 'rank' takes 1 operand at most, 3 given; the signature: rank{value}(list?; -d|--desc --average) / rank{stream}(-d|--desc --average) (at character 28)",
         false,
     );
     let _ = std::fs::remove_dir_all(&d);
@@ -554,7 +576,7 @@ fn the_minus_item_leaves_a_column_or_a_field_out() {
         &d,
         &["= %(a = 1; b = 2) | %(:a; -:b)"],
         "",
-        "error SYNTAX (query): parse error: '-:b' leaves a field out of ':*', and this record has no ':*' (r:%(:*; -:b)); the reverse arrow as an item is written '<-b'",
+        "error SYNTAX (query): parse error: '-:b' leaves a field out of ':*', and this record has no ':*' (r:%(:*; -:b)); the reverse arrow as an item is written '<-b' (at character 30)",
         false,
     );
     let _ = std::fs::remove_dir_all(&d);

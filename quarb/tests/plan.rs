@@ -2,13 +2,13 @@
 //! read off the query before anything runs.
 
 use quarb::plan::{Plan, PlannedStep};
-use quarb::{AstAdapter, Confidence, Estimate, Latency, NodeId, PlanAxis, StepPlan, Value};
+use quarb::{ArborAdapter, Confidence, Estimate, Latency, NodeId, PlanAxis, StepPlan, Value};
 
 /// An adapter that never answers a node but knows its catalog: under
 /// the scope `["t"]` it applies every conjunct.
 struct Catalog;
 
-impl AstAdapter for Catalog {
+impl ArborAdapter for Catalog {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -305,7 +305,7 @@ fn quarb_json_like() -> quarb::Unopened {
 #[test]
 fn a_plain_run_never_plans() {
     struct Priced;
-    impl AstAdapter for Priced {
+    impl ArborAdapter for Priced {
         fn root(&self) -> NodeId {
             NodeId(0)
         }
@@ -336,7 +336,7 @@ fn a_plain_run_never_plans() {
 fn comparisons_and_traits_are_lowered_for_pricing() {
     use quarb::{Cmp, Conjunct};
     struct Listing;
-    impl AstAdapter for Listing {
+    impl ArborAdapter for Listing {
         fn root(&self) -> NodeId {
             NodeId(0)
         }

@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use crate::graph::adapter::{AstAdapter, Provenance, ProvenanceList, Selection, StepPlan};
+use crate::graph::adapter::{ArborAdapter, Provenance, ProvenanceList, Selection, StepPlan};
 use crate::graph::identity::locator_path;
 use crate::{NodeId, Value};
 
@@ -19,7 +19,7 @@ use crate::{NodeId, Value};
 /// the inner's own, so every reading forwards; the membership test
 /// (the parent chain reaches the root) gates whatever would reach
 /// out of the subtree.
-pub struct Rooted<A: AstAdapter> {
+pub struct Rooted<A: ArborAdapter> {
     pub inner: A,
     root: NodeId,
     /// The root's path within the source, as the inner's provenance
@@ -28,7 +28,7 @@ pub struct Rooted<A: AstAdapter> {
     inside: RefCell<HashMap<NodeId, bool>>,
 }
 
-impl<A: AstAdapter> Rooted<A> {
+impl<A: ArborAdapter> Rooted<A> {
     /// Re-root `inner` at the one node `path` names from its root
     /// (`/sites/quarb.org`, `/a/b`): each segment a child by name.
     /// A path no node matches, or several, refuses.
@@ -46,8 +46,21 @@ impl<A: AstAdapter> Rooted<A> {
             match kids.len() {
                 1 => cur = kids[0],
                 0 => {
+                    // (a step written in quotes, as a query's path
+                    // or `:path` writes a name with a space, is no
+                    // name of a root's: lang's note of 2026-12-23)
+                    let quoted = seg.len() > 1
+                        && ['\'', '"']
+                            .iter()
+                            .any(|&q| seg.starts_with(q) && seg.ends_with(q));
+                    let advice = if quoted {
+                        "; a root's names are written as they stand, with no quotes, as \
+                         ':name-path' prints them"
+                    } else {
+                        ""
+                    };
                     return Err(format!(
-                        "root: no node at {path:?} ('{seg}' names nothing under {})",
+                        "root: no node at {path:?} ('{seg}' names nothing under {}){advice}",
                         name_path(&inner, cur)
                     ));
                 }
@@ -137,7 +150,7 @@ impl<A: AstAdapter> Rooted<A> {
     }
 }
 
-fn name_path<A: AstAdapter>(a: &A, node: NodeId) -> String {
+fn name_path<A: ArborAdapter>(a: &A, node: NodeId) -> String {
     let mut parts = Vec::new();
     let mut cur = Some(node);
     while let Some(n) = cur {
@@ -151,8 +164,8 @@ fn name_path<A: AstAdapter>(a: &A, node: NodeId) -> String {
     format!("/{}", parts.join("/"))
 }
 
-impl<A: AstAdapter> AstAdapter for Rooted<A> {
-    crate::forward_ast_adapter!(inner; except root, parent, non_tree_nodes, tree_identities,
+impl<A: ArborAdapter> ArborAdapter for Rooted<A> {
+    crate::forward_arbor_adapter!(inner; except root, parent, non_tree_nodes, tree_identities,
         links, backlinks, link_rows, edge_rows, backlink_rows, resolve, resolve_fragment,
         document_by_ref, reverse_resolve, index_lookup, index_referrers, has_node,
         provenance, provenance_list, select);

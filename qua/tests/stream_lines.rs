@@ -77,3 +77,32 @@ fn the_streamed_lines_answer_as_the_whole_reading() {
     }
     assert_eq!(qua(&d, &["//line @| count", "lines:big.txt"]).0, "40000");
 }
+
+/// A large file whose bytes are no UTF-8 is refused as a small one
+/// is, naming the option, and reads with the encoding named. (The
+/// stream read it with replacement characters and said nothing.)
+#[test]
+fn a_large_file_that_is_no_utf8_is_refused_as_a_small_one() {
+    let d = fixture();
+    let mut big = std::fs::read(d.join("big.txt")).unwrap();
+    big.extend_from_slice(b"godde\xDFs\n");
+    std::fs::write(d.join("big-latin1.txt"), &big).unwrap();
+    std::fs::write(d.join("small-latin1.txt"), b"Sing,\ngodde\xDFs\n").unwrap();
+    for name in ["small-latin1.txt", "big-latin1.txt"] {
+        let (out, err, ok) = qua(&d, &["/line[-1]::", &format!("lines:{name}")]);
+        assert!(!ok && out.is_empty(), "{name}: {out}");
+        assert!(
+            err.starts_with(&format!(
+                "error SOURCE_NOT_OPENED (mount): mount 'lines:{name}': reading {name}: not \
+                 valid UTF-8 at byte "
+            )) && err.contains("say its encoding with ?encoding=LABEL"),
+            "{name}: {err}"
+        );
+        let (out, err, ok) = qua(
+            &d,
+            &["/line[-1]::", &format!("lines:{name}?encoding=latin1")],
+        );
+        assert!(ok, "{name}: {err}");
+        assert_eq!((out.as_str(), err.as_str()), ("goddeßs", ""), "{name}");
+    }
+}

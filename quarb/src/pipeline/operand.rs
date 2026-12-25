@@ -430,11 +430,27 @@ fn eval_operand_in<H: Host>(
             // itself, as the quarq of its form (design paper: a
             // reflected node reads as the quarq of its subtree) —
             // `$_ ++! %(…)`, `syntax:node($_; …)`, `… ?? $_`.
+            // (The topic carried across is the PREDICATE's: its scope
+            // has no thread, which a scope with no provenance marks,
+            // as [`Scope::context`] goes by. A thread that stands on a
+            // node with nothing projected has no topic, and "a command
+            // that reads the topic reads null there": it took the
+            // carried one too, so in `[(^/rows/*[1] | $_) = 2]` the
+            // inner thread read the topic of the thread outside the
+            // predicate, where the same tail outside a predicate
+            // reads null. The review of 2026-12-17, evaluation W6,
+            // read by lang on 2026-12-18.)
             vec![
                 scope
                     .topic
                     .cloned()
-                    .or_else(|| with_run(|s| s.enclosing_topic.last().cloned()))
+                    .or_else(|| {
+                        scope
+                            .prov
+                            .is_none()
+                            .then(|| with_run(|s| s.enclosing_topic.last().cloned()))
+                            .flatten()
+                    })
                     .or_else(|| host.node_form(ext).map(Value::quarq_form))
                     .unwrap_or(Value::Null),
             ]
@@ -494,11 +510,15 @@ fn eval_operand_in<H: Host>(
                 {
                     through(host, &v, &Projection::CoreMeta(name.clone()))
                 }
-                // (a regula holding a scalar: no field, and told)
-                other => {
-                    crate::value::ambient::field_of_no_record(name, &other);
-                    Value::Null
-                }
+                // Any other value as the field read after a pipe
+                // reads it (spec: Field reads by topic, "on a list it
+                // reads the field of each item as a list"): a list
+                // of records item by item, and a scalar has no
+                // field, which is told. (A list fell here to the
+                // scalar's arm and answered null with no word: `$.l:n`
+                // was null where `$.l | :n` is `@(1; 2)`. The review
+                // of 2026-12-17, evaluation W1.)
+                other => crate::pipeline::commands::record_field(other, name),
             }]
         }
         // A shaped key on a thread that stands on a node with nothing
@@ -1765,8 +1785,8 @@ fn eval_operand_in<H: Host>(
             vec![Value::list(values)]
         }
         // `a ?? b` — the null default: the left side once, the right
-        // only where the left is null (false, 0 and "" stay).
-        // `a ?? b` — the null default; over a structure it
+        // only where the left is null (false, 0 and "" stay). Over a
+        // structure it
         // broadcasts one level deep, as arithmetic does (draft 166):
         // the null cells of a table, items of a list, fields of a
         // record take the default, the structure itself never being
@@ -1878,6 +1898,14 @@ fn eval_operand_in<H: Host>(
             // the items of a list that hold, each judged as the topic,
             // as `| [cond]` judges them; a bare variable holding no
             // position is a condition judged once
+            // The ordinals a computed index spells, where its
+            // expression was read to learn that it spells some: kept
+            // for the brackets below, which read the expression once
+            // more and so did its work twice and counted what it
+            // raised twice (`v[$.a + "2"]` told TEXTS_ADDED "2
+            // times" of one addition; the review of 2026-12-17,
+            // evaluation W5).
+            let mut spelled = None;
             let condition: Option<Result<bool, &PredExpr>> = match rows {
                 IndexSpec::Cond(e) if cols.is_none() => Some(Err(e)),
                 // (a range is its ordinals, whatever its bounds hold)
@@ -1887,7 +1915,10 @@ fn eval_operand_in<H: Host>(
                 IndexSpec::Expr(e) if cols.is_none() => {
                     let read = operand_value(host, ext, e, trace, scope);
                     match crate::pipeline::positions_of(&read) {
-                        Some(_) => None,
+                        Some(pick) => {
+                            spelled = Some(pick);
+                            None
+                        }
                         // `v[&::n]` asks for an ordinal by its form: a
                         // value that is no number, a null among them,
                         // is refused, never judged for its truth
@@ -2032,8 +2063,11 @@ fn eval_operand_in<H: Host>(
             // a computed index (`[@(2; 4)]`, `[$.pos]`) is read now
             let written = rows;
             let resolve = |s: &IndexSpec| resolve_index_spec(host, ext, s, trace, scope);
-            let (rows, cols) = match (resolve(rows), cols.as_ref().map(|c| resolve(c)).transpose())
-            {
+            let rows = match spelled {
+                Some(pick) => spec_of_pick(Some(pick)),
+                None => resolve(rows),
+            };
+            let (rows, cols) = match (rows, cols.as_ref().map(|c| resolve(c)).transpose()) {
                 (Ok(r), Ok(c)) => (r, c),
                 (Err(why), _) | (_, Err(why)) => {
                     crate::pipeline::record_refusal(why);
@@ -2093,10 +2127,6 @@ fn eval_operand_in<H: Host>(
                 }
             }
         }
-        // `#(…)` — the table literal: the rows to the header's width
-        // (a short row filled with holes, a long one refused), a
-        // named item by its column, a header inferred from the first
-        // full record where none is written.
         // `a..b`, `a..b..step` — the range: every integer from a to
         // b, one value at a time. A step strides and its sign is the
         // direction: a step that points away from the second bound
@@ -2170,6 +2200,10 @@ fn eval_operand_in<H: Host>(
                 }
             }
         }
+        // `#(…)` — the table literal: the rows to the header's width
+        // (a short row filled with holes, a long one refused), a
+        // named item by its column, a header inferred from the first
+        // full record where none is written.
         Operand::Table {
             header,
             declared,
@@ -2499,7 +2533,58 @@ fn eval_operand_in<H: Host>(
             if framed {
                 with_run(|s| s.reads.push(Origins::default()));
             }
+            // (the commands the loop below runs: all of them, or
+            // those after a head the seed's arm has answered itself)
+            let mut tail: &[Command] = commands;
             let caps: Vec<Thread<H::Ext>> = match expr.as_ref() {
+                // In a body fed its context as a whole, "after the
+                // aggregation pipe a field's command is the command
+                // that pipe takes, and the field holds its answer"
+                // (spec: The Structured Command; a push's body, an
+                // item and a parenthesis are bodies of the same
+                // kind). The seed there is one thread, its topic the
+                // list of the members' topics, and a command written
+                // bare reads that list as the plain pipe reads a
+                // list: which is the pipe's own command for all but
+                // these. `jsonl` after that pipe writes a line a
+                // thread, and on the list it wrote the one line of
+                // the list (`%(j = jsonl)` held `"[5, 6]"`). A
+                // command that takes a size there was given the
+                // plain pipe's default, or another refusal's words:
+                // `%(g = ngrams)` and `%(g = skipgrams)` answered
+                // the pairs, where `@| ngrams` is refused for the
+                // size it leaves out. A command that pipe does not
+                // take (`upper`, `shift`) reads the list as before.
+                // (The review of 2026-12-17, commands-stdlib W4,
+                // read by lang on 2026-12-18.)
+                Operand::Seed
+                    if scope.whole
+                        && let Some(Command::Func(call)) = commands.first()
+                        && let Some(alone) = alone_in_a_whole_body(call) =>
+                {
+                    let answer = match alone {
+                        Ok(()) => {
+                            let topics: Vec<Value> = scope
+                                .members
+                                .iter()
+                                .map(|m| crate::pipeline::effective_topic(m, host))
+                                .collect();
+                            crate::stdlib::apply(call, topics, &|e| host.scale_of(e))
+                                .pop()
+                                .unwrap_or(Value::Null)
+                        }
+                        Err(why) => {
+                            crate::pipeline::record_refusal(why);
+                            Value::Null
+                        }
+                    };
+                    tail = &commands[1..];
+                    vec![capsa(
+                        host.restate(&scope, ext),
+                        Some(answer),
+                        scope.prov.cloned().unwrap_or_else(|| host.prov_at(ext)),
+                    )]
+                }
                 // A path head keeps its nodes: `(<-link | ::rank @| sum)`
                 // reads each reached node, not the node the operand sits
                 // on. Its values are what the path operand yields (the
@@ -2565,10 +2650,29 @@ fn eval_operand_in<H: Host>(
                     if scope.members.is_empty()
                         || (scope.whole && !reads_each_member(commands.first())) =>
                 {
-                    let topic = scope
-                        .topic
-                        .cloned()
-                        .or_else(|| with_run(|s| s.enclosing_topic.last().cloned()));
+                    // A reducer of values that heads such a body
+                    // reduces the members' topics, and a member that
+                    // stands on a node with nothing projected is read
+                    // as null there, as it is at the pipe: told the
+                    // same way (NOT_A_VALUE). `/books/* @| sum` was
+                    // told and `/books/* @| %(n = sum)` answered
+                    // `%(n = null)` with no word.
+                    if scope.whole {
+                        crate::pipeline::commands::tell_reduced_members(
+                            commands.first(),
+                            scope.members,
+                            host,
+                        );
+                    }
+                    // (the carried topic is a predicate's, whose scope
+                    // has no thread: see the topic's own arm)
+                    let topic = scope.topic.cloned().or_else(|| {
+                        scope
+                            .prov
+                            .is_none()
+                            .then(|| with_run(|s| s.enclosing_topic.last().cloned()))
+                            .flatten()
+                    });
                     vec![capsa(
                         host.restate(&scope, ext),
                         topic,
@@ -2668,13 +2772,20 @@ fn eval_operand_in<H: Host>(
             // the one command loop, standing in an expression's tail
             let mode = crate::pipeline::commands::start_mode(&caps);
             let caps = crate::pipeline::commands::run_commands(
-                commands,
+                tail,
                 mode,
                 caps,
                 host,
                 trace,
                 None,
-                crate::pipeline::commands::Stand::Tail { scope, ext },
+                crate::pipeline::commands::Stand::Tail {
+                    scope,
+                    ext,
+                    // (the seed read by the tail's own first command:
+                    // a whole body's first command is run above, and
+                    // the tail then opens with its second)
+                    seeded: matches!(**expr, Operand::Seed) && tail.len() == commands.len(),
+                },
             );
             // (a tail that ended before its first command leaves the
             // call form's word behind: taken back here)
@@ -2778,7 +2889,17 @@ fn eval_operand_in<H: Host>(
             remedy,
             inner,
         } => {
-            if crate::value::ambient::first_look(inner.as_ref() as *const Operand as usize) {
+            // (once for the spelling, found by its hash: the place
+            // was the operand's address, which a copy of the query
+            // does not keep and another operand may take)
+            let spelled = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                written.hash(&mut h);
+                // (past the numbers the comparisons' places take)
+                (h.finish() as usize) | (1 << (usize::BITS - 1))
+            };
+            if crate::value::ambient::first_look(spelled) {
                 crate::value::ambient::record_warning_once(
                     crate::diagnostic::INTERPOLATION_DEPRECATED,
                     written,
@@ -3110,7 +3231,11 @@ fn eval_operand_in<H: Host>(
                     crate::value::ambient::record_warning_once(
                         crate::diagnostic::UNKNOWN_UNIT,
                         &crate::syntax::unparse::operand(operand),
-                        unknown_unit_said(text, letters),
+                        unknown_unit_said(
+                            text,
+                            letters,
+                            crate::stdlib::arith::power_meant(text, &scale).as_deref(),
+                        ),
                     );
                 }
             }
@@ -3355,9 +3480,17 @@ fn eval_operand_in<H: Host>(
                                 });
                                 let keeps_left = has(l, k)
                                     && matches!(mode, crate::syntax::ast::ConcatMode::Keep);
+                                // (a field kept of a row read whole
+                                // is the node's property of that
+                                // name, [`Prov::field`]: the part
+                                // was the row's whole origin, and
+                                // the layer printed `/books/1` for
+                                // it where `| %` alone prints
+                                // `/books/1::title`. The review of
+                                // 2026-12-17, graph W7.)
                                 let part = match at {
                                     Some(i) if !keeps_left => trees[i].clone(),
-                                    _ => lt.part(k),
+                                    _ => lt.field(k),
                                 };
                                 (k.clone(), part)
                             })
@@ -3392,7 +3525,7 @@ fn eval_operand_in<H: Host>(
                                 let from_left = has(l, k)
                                     && (!has(r, k)
                                         || matches!(mode, crate::syntax::ast::ConcatMode::Keep));
-                                let part = if from_left { lt.part(k) } else { rt.part(k) };
+                                let part = if from_left { lt.field(k) } else { rt.field(k) };
                                 (k.clone(), part)
                             })
                             .collect();
@@ -3572,7 +3705,7 @@ fn eval_operand_in<H: Host>(
         // 35` → `@(false; true)`); several values on a side keep the
         // existential reading a predicate has.
         Operand::Group(e) => {
-            if let PredExpr::Compare(l, op, r) = e.as_ref()
+            if let PredExpr::Compare(l, op, r, site) = e.as_ref()
                 && !matches!(r, Operand::Pattern(_))
             {
                 // (in value position the truth value is computed
@@ -3588,7 +3721,7 @@ fn eval_operand_in<H: Host>(
                     && rhs.len() == 1
                     && (matches!(lhs[0], Value::List(_)) || matches!(rhs[0], Value::List(_)))
                 {
-                    let unlike = crate::stdlib::compare::Unlike::at(l);
+                    let unlike = crate::stdlib::compare::Unlike::at(*site);
                     let compared = crate::stdlib::compare::compare_value(
                         &lhs[0],
                         *op,
@@ -3611,7 +3744,16 @@ fn eval_operand_in<H: Host>(
                 // second time: twice the work, and whatever a side
                 // raised was counted twice.)
                 ordinal_below_one(l, &lhs, *op, r, &rhs);
-                return vec![Value::Bool(holds(l, &lhs, *op, r, &rhs, &|e| {
+                // (and the negation that binds to the left side alone
+                // is told here as the predicate tells it: "the run
+                // says so in a warning (NEGATED_OPERAND)", spec,
+                // which limits it to no bracket. The value position
+                // took the first of the predicate's two tellings and
+                // not this one, so `= 5 | (!$_ > 1)` answered false
+                // with no word where `= 5 @| [!$_ > 1]` is told. The
+                // review of 2026-12-17, evaluation W4.)
+                negated_operand(e);
+                return vec![Value::Bool(holds(l, &lhs, *op, r, &rhs, *site, &|e| {
                     host.scale_of(e)
                 }))];
             }
@@ -3798,9 +3940,6 @@ fn held_key(v: &Value) -> Option<String> {
     }
 }
 
-/// Every projector in `v`, at any depth of lists, records
-/// and tables, replaced by `read`'s reading of it; every other
-/// value kept (spec: The Projection Operator).
 /// The refusal of a cast option, `-c=:col<type>`, written in the
 /// spelling of the other kind of column (spec: The Table, "List
 /// columns": "Wherever a projector names the column the sigil goes
@@ -3867,6 +4006,9 @@ fn read_ladder(ladder: u8, typing: Option<&crate::Typing>) -> u8 {
     }
 }
 
+/// Every projector in `v`, at any depth of lists, records
+/// and tables, replaced by `read`'s reading of it; every other
+/// value kept (spec: The Projection Operator).
 pub(crate) fn walk_projections(v: Value, read: &dyn Fn(u8, &str) -> Value) -> Value {
     match v {
         // a projector that holds a level (`:bar:@(:A; :B)`, a
@@ -4268,9 +4410,6 @@ pub(crate) fn apply_held<H: Host>(
     }
 }
 
-/// A value index's spec with its expression read (`[@(2; 4)]`,
-/// `[$.pos]`): an integer the ordinal, a list of integers the
-/// ordinal list; any other spec as written.
 /// Whether an expression holds a dereferenced projection, `&::n`.
 pub(crate) fn holds_deref(op: &Operand) -> bool {
     struct Seen(bool);
@@ -4287,6 +4426,9 @@ pub(crate) fn holds_deref(op: &Operand) -> bool {
     seen.0
 }
 
+/// A value index's spec with its expression read (`[@(2; 4)]`,
+/// `[$.pos]`): an integer the ordinal, a list of integers the
+/// ordinal list; any other spec as written.
 pub(crate) fn resolve_index_spec<H: Host>(
     host: &H,
     ext: &H::Ext,
@@ -4297,28 +4439,37 @@ pub(crate) fn resolve_index_spec<H: Host>(
     match spec {
         IndexSpec::Expr(e) => {
             let read = |o: &Operand| operand_value(host, ext, o, trace, scope);
-            match crate::pipeline::computed_pick(e, &read)? {
-                Some(crate::syntax::ast::Predicate::Index(n)) => Ok(IndexSpec::At(n)),
-                // a range read by its bounds (`v[1..($.n)]`,
-                // `v[..($.n)]`): the range it would be written
-                Some(crate::syntax::ast::Predicate::Range(a, b, s)) => {
-                    Ok(IndexSpec::Range(a, b, s))
-                }
-                Some(crate::syntax::ast::Predicate::Positions(parts)) => Ok(IndexSpec::List(
-                    parts
-                        .iter()
-                        .map(|p| match p {
-                            crate::syntax::ast::Predicate::Index(n) => IndexSpec::At(*n),
-                            _ => IndexSpec::At(0),
-                        })
-                        .collect(),
-                )),
-                _ => {
-                    Err("an index read from an expression is a number or a list of numbers".into())
-                }
-            }
+            spec_of_pick(crate::pipeline::computed_pick(e, &read)?)
         }
         other => Ok(other.clone()),
+    }
+}
+
+/// The index a computed bracket's value spells
+/// ([`computed_pick`](crate::pipeline::computed_pick)): an ordinal,
+/// a range, or a list of ordinals.
+fn spec_of_pick(pick: Option<crate::syntax::ast::Predicate>) -> Result<IndexSpec, String> {
+    match pick {
+        Some(crate::syntax::ast::Predicate::Index(n)) => Ok(IndexSpec::At(n)),
+        // a range read by its bounds (`v[1..($.n)]`,
+        // `v[..($.n)]`): the range it would be written
+        Some(crate::syntax::ast::Predicate::Range(a, b, s)) => Ok(IndexSpec::Range(a, b, s)),
+        // (every part of the positions `computed_pick`
+        // answers is an ordinal: a part that were none
+        // answered the item at ordinal 0, which is no item,
+        // with no word. It takes the refusal below. The
+        // review of 2026-12-17, evaluation D2.)
+        Some(crate::syntax::ast::Predicate::Positions(parts)) => parts
+            .iter()
+            .map(|p| match p {
+                crate::syntax::ast::Predicate::Index(n) => Ok(IndexSpec::At(*n)),
+                _ => Err(
+                    "an index read from an expression is a number or a list of numbers".to_string(),
+                ),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(IndexSpec::List),
+        _ => Err("an index read from an expression is a number or a list of numbers".into()),
     }
 }
 
@@ -4953,11 +5104,6 @@ pub(crate) fn record_build<H: Host>(
     Ok((record, provs))
 }
 
-/// Walk a filter condition for pattern comparisons and return the
-/// groups of the *last* successful match (Perl's rule) — the
-/// numbered groups, and the named ones as `(name, text)` pairs — or
-/// `None` when none matched. Non-participating groups capture as
-/// empty text.
 /// The origins of a match's subject as its groups keep them
 /// ([`CapturedFrom`](crate::pipeline::CapturedFrom)): none in a run
 /// that tracks no origins, and none for a subject read from nowhere.
@@ -4965,6 +5111,34 @@ fn captured_from(read: &Origins) -> crate::pipeline::CapturedFrom {
     (crate::thread::prov::tracking() && !read.is_empty()).then(|| std::sync::Arc::new(read.clone()))
 }
 
+thread_local! {
+    /// The subject of the last pattern comparison that held, with
+    /// the comparison's place in the query: handed from the filter
+    /// that judged it to the read of its groups, which follows at
+    /// once on the same thread ([`extract_captures`]).
+    static MATCH_SUBJECT: std::cell::RefCell<Option<(usize, Vec<Value>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The place of an operand in the query, by its address: it names
+/// the operand between a filter's judging and the read of its
+/// groups, while nothing is copied.
+fn site_of(o: &Operand) -> usize {
+    o as *const Operand as usize
+}
+
+/// The subject a filter kept is no longer the one to read: the
+/// condition was judged another way than by its own thread's read
+/// (under each binding of a correlation).
+pub(crate) fn forget_match_subject() {
+    MATCH_SUBJECT.with(|m| *m.borrow_mut() = None);
+}
+
+/// Walk a filter condition for pattern comparisons and return the
+/// groups of the *last* successful match (Perl's rule) — the
+/// numbered groups, and the named ones as `(name, text)` pairs — or
+/// `None` when none matched. Non-participating groups capture as
+/// empty text.
 pub(crate) fn extract_captures<H: Host>(
     e: &PredExpr,
     host: &H,
@@ -4978,7 +5152,7 @@ pub(crate) fn extract_captures<H: Host>(
             extract_captures(b, host, ext, trace, scope).or(first)
         }
         PredExpr::Not(a) => extract_captures(a, host, ext, trace, scope),
-        PredExpr::Compare(l, CmpOp::Match, r) => {
+        PredExpr::Compare(l, CmpOp::Match, r, _) => {
             let pattern = operand_scalar(host, ext, r, trace, scope);
             let re = compiled_regex(&pattern.to_string())?;
             if re.captures_len() <= 1 {
@@ -4987,9 +5161,25 @@ pub(crate) fn extract_captures<H: Host>(
             // (what the subject was read from, kept in a run that
             // tracks its values' origins: the groups are pieces of
             // that text)
+            //
+            // The subject is the one the filter read when it judged
+            // this comparison, where it has just done so. It was
+            // read again here, so what the read raised was counted
+            // twice: `[($.a + "2") == (/(3)/)]` told of `+` between
+            // two texts "2 times" on one thread. (The review of
+            // 2026-12-17, evaluation W5.) A run that tracks origins
+            // reads it again, for what it was read from.
             let (subject, read) = match crate::thread::prov::tracking() {
                 true => capture(|| eval_operand(host, ext, l, trace, scope)),
-                false => (eval_operand(host, ext, l, trace, scope), Origins::default()),
+                false => {
+                    let kept = MATCH_SUBJECT
+                        .with(|m| m.borrow_mut().take_if(|(site, _)| *site == site_of(l)));
+                    let subject = match kept {
+                        Some((_, subject)) => subject,
+                        None => eval_operand(host, ext, l, trace, scope),
+                    };
+                    (subject, Origins::default())
+                }
             };
             subject.iter().find_map(|v| {
                 let text = v.to_string();
@@ -5052,7 +5242,7 @@ fn eval_pred_expr_in<H: Host>(
             eval_pred_expr(host, ext, a, trace, scope) && eval_pred_expr(host, ext, b, trace, scope)
         }
         PredExpr::Not(a) => !eval_pred_expr(host, ext, a, trace, scope),
-        PredExpr::Compare(l, op, r) => {
+        PredExpr::Compare(l, op, r, site) => {
             // Ruling #33: a pattern literal on `=` / `!=` glob-tests
             // the left values. The stars are syntax — no Value ever
             // carries them, so data can never glob. Null does not
@@ -5069,10 +5259,16 @@ fn eval_pred_expr_in<H: Host>(
             let rhs = eval_operand(host, ext, r, trace, scope);
             ordinal_below_one(l, &lhs, *op, r, &rhs);
             negated_operand(e);
-            holds(l, &lhs, *op, r, &rhs, &|e| host.scale_of(e))
+            let held = holds(l, &lhs, *op, r, &rhs, *site, &|e| host.scale_of(e));
+            // the subject of a match that held, kept for its groups
+            // ([`extract_captures`])
+            if held && *op == CmpOp::Match {
+                MATCH_SUBJECT.with(|m| *m.borrow_mut() = Some((site_of(l), lhs)));
+            }
+            held
         }
         // Every operand once, then the adjacent pairs.
-        PredExpr::Chain(operands, ops) => {
+        PredExpr::Chain(operands, ops, site) => {
             negated_operand(e);
             let values: Vec<Vec<Value>> = operands
                 .iter()
@@ -5085,6 +5281,7 @@ fn eval_pred_expr_in<H: Host>(
                     *op,
                     &operands[i + 1],
                     &values[i + 1],
+                    site.link(i),
                     &|e| host.scale_of(e),
                 )
             })
@@ -5162,15 +5359,17 @@ fn negated_operand(e: &PredExpr) {
             _ => false,
         }
     }
-    let first = match e {
-        PredExpr::Compare(l, _, _) => l,
-        PredExpr::Chain(operands, _) => match operands.first() {
-            Some(first) => first,
+    let (first, site) = match e {
+        PredExpr::Compare(l, _, _, site) => (l, *site),
+        PredExpr::Chain(operands, _, site) => match operands.first() {
+            Some(first) => (first, *site),
             None => return,
         },
         _ => return,
     };
-    if !opens(first) || !crate::value::ambient::first_look(first as *const Operand as usize) {
+    // (told once for the comparison's place, which a copy of it
+    // keeps: a comparison built with no place is looked at each time)
+    if !opens(first) || (site.key() != 0 && !crate::value::ambient::first_look(site.key())) {
         return;
     }
     // the same side without its negation
@@ -5222,14 +5421,22 @@ fn negated_operand(e: &PredExpr) {
         None => ("!".to_string(), whole.clone()),
     };
     let (positive, negative) = match e {
-        PredExpr::Compare(l, op, r) => (
-            PredExpr::Compare(bare(l), *op, r.clone()),
-            Some(PredExpr::Compare(bare(l), op.negative(), r.clone())),
+        PredExpr::Compare(l, op, r, _) => (
+            PredExpr::Compare(bare(l), *op, r.clone(), crate::syntax::ast::Site::default()),
+            Some(PredExpr::Compare(
+                bare(l),
+                op.negative(),
+                r.clone(),
+                crate::syntax::ast::Site::default(),
+            )),
         ),
-        PredExpr::Chain(operands, ops) => {
+        PredExpr::Chain(operands, ops, _) => {
             let mut operands = operands.clone();
             operands[0] = bare(&operands[0]);
-            (PredExpr::Chain(operands, ops.clone()), None)
+            (
+                PredExpr::Chain(operands, ops.clone(), crate::syntax::ast::Site::default()),
+                None,
+            )
         }
         _ => return,
     };
@@ -5452,10 +5659,10 @@ fn join_condition<'a, H: Host>(
         // that has none. (Both were unknown, and admitted nothing.)
         // Two values compared stay three-valued: a null key still
         // meets no null key.
-        PredExpr::Compare(l, _, r) if is_null_literal(l) || is_null_literal(r) => {
+        PredExpr::Compare(l, _, r, _) if is_null_literal(l) || is_null_literal(r) => {
             Some(eval_pred_expr(host, ext, e, trace, scope))
         }
-        PredExpr::Compare(l, op, r) if keyed(l) || keyed(r) => {
+        PredExpr::Compare(l, op, r, site) if keyed(l) || keyed(r) => {
             negated_operand(e);
             // No value on a side: unknown, whatever the operator. A
             // negative comparison, or an equality that is negated, is
@@ -5508,9 +5715,9 @@ fn join_condition<'a, H: Host>(
             if rhs.is_empty() {
                 return null_key();
             }
-            Some(holds(l, &lhs, *op, r, &rhs, &|e| host.scale_of(e)))
+            Some(holds(l, &lhs, *op, r, &rhs, *site, &|e| host.scale_of(e)))
         }
-        PredExpr::Chain(operands, ops) if operands.iter().any(keyed) => {
+        PredExpr::Chain(operands, ops, site) if operands.iter().any(keyed) => {
             negated_operand(e);
             let values: Vec<Vec<Value>> = operands.iter().map(known).collect();
             if values.iter().any(Vec::is_empty) {
@@ -5523,6 +5730,7 @@ fn join_condition<'a, H: Host>(
                     *op,
                     &operands[i + 1],
                     &values[i + 1],
+                    site.link(i),
                     &|e| host.scale_of(e),
                 )
             }))
@@ -5564,6 +5772,21 @@ pub(crate) fn record_array(
                     name
                 }
                 None => {
+                    // A value written without a name takes the next
+                    // header name that no item of the row has taken,
+                    // as the table literal lays its row (spec: the
+                    // record array "constructs the list of records
+                    // as the table literal constructs a table, rows
+                    // positional by the header or named and laid
+                    // under it by name"). (It took the next position
+                    // whatever stood there: `%(name = "X"; 30)` under
+                    // `@(name; age)` answered `%(name = 30; age =
+                    // null)`, the defect mended in the table literal
+                    // on 2026-11-22. The review of 2026-12-17,
+                    // evaluation W2.)
+                    while next < header.len() && fields.iter().any(|(k, _)| *k == header[next]) {
+                        next += 1;
+                    }
                     if next >= header.len() {
                         return Err(format!(
                             "row {n} has more positional values than the header has names ({}); name the rest",
@@ -5860,6 +6083,30 @@ pub(crate) fn operand_value<H: Host>(
     }
 }
 
+/// A command the aggregation pipe takes, written bare at the head of
+/// a body fed its context as a whole, where the gathered list read by
+/// the plain pipe's form is another answer than that pipe's own:
+/// `Ok` for `jsonl`, which writes a line a thread, and the refusal,
+/// in the words of the command after that pipe, for one whose shape
+/// there has an operand it may not leave out (`ngrams`, `skipgrams`,
+/// `combinations`). `None` for every other command, which reads the
+/// list: the pipe's own reducers, to the same answer, and a value
+/// command of the plain pipe, which that pipe does not take.
+fn alone_in_a_whole_body(call: &crate::syntax::ast::FnCall) -> Option<Result<(), String>> {
+    use crate::syntax::registry::{Check, spec};
+    if !call.args.is_empty() {
+        return None;
+    }
+    if call.name == "jsonl" {
+        return Some(Ok(()));
+    }
+    let s = spec(&call.name)?;
+    (s.agg.is_some() && s.check == Check::Command)
+        .then(|| crate::syntax::parser::resolved_shape(call, true).err())
+        .flatten()
+        .map(Err)
+}
+
 /// Whether a command heading a body reads each member of the thread
 /// it is given: a reducer under `--of=expr`, a keyed command
 /// (`sort_by(::n)`), an association (`corr(::x; ::y)`). In a body fed
@@ -5911,6 +6158,7 @@ fn holds(
     op: CmpOp,
     r: &Operand,
     rhs: &[Value],
+    site: crate::syntax::ast::Site,
     scale: crate::stdlib::arith::UnitScale,
 ) -> bool {
     let spread = |o: &Operand, vs: &[Value]| -> Vec<Value> {
@@ -5932,12 +6180,12 @@ fn holds(
         }
         // the negation of the containment as a whole (ruling
         // 2026-11-21), never "some value lies outside"
-        CmpOp::NotWithin => !holds(l, lhs, CmpOp::Within, r, rhs, scale),
-        CmpOp::NotEncloses => !holds(l, lhs, CmpOp::Encloses, r, rhs, scale),
-        CmpOp::NotMeets => !holds(l, lhs, CmpOp::Meets, r, rhs, scale),
+        CmpOp::NotWithin => !holds(l, lhs, CmpOp::Within, r, rhs, site, scale),
+        CmpOp::NotEncloses => !holds(l, lhs, CmpOp::Encloses, r, rhs, site, scale),
+        CmpOp::NotMeets => !holds(l, lhs, CmpOp::Meets, r, rhs, site, scale),
         // and of the substring test (ruling 2026-11-23): `a !*= b`
         // is `!(a *= b)`, never "some value does not contain"
-        CmpOp::NotContains => !holds(l, lhs, CmpOp::Contains, r, rhs, scale),
+        CmpOp::NotContains => !holds(l, lhs, CmpOp::Contains, r, rhs, site, scale),
         _ => {
             // a negated ordering (the user's ruling of 2026-11-29:
             // `a !op b` is `!(a op b)`) is the negation of the
@@ -5948,7 +6196,7 @@ fn holds(
             // a pair the rule of dimensions decides whatever the
             // magnitudes is noted, and the run told of the
             // comparison as it was written (`UNLIKE_DIMENSIONS`)
-            let unlike = crate::stdlib::compare::Unlike::at(l);
+            let unlike = crate::stdlib::compare::Unlike::at(site);
             let held = lhs.iter().any(|a| {
                 rhs.iter().any(|b| {
                     crate::stdlib::compare::compare_noting(a, asked, b, scale, Some(&unlike))
@@ -5988,7 +6236,12 @@ fn read_written(side: &Operand) -> Option<String> {
 /// One comparison as the canonical text prints it: the site of what
 /// is told of it.
 fn comparison_written(l: &Operand, op: CmpOp, r: &Operand) -> String {
-    crate::syntax::unparse::pred_expr(&PredExpr::Compare(l.clone(), op, r.clone()))
+    crate::syntax::unparse::pred_expr(&PredExpr::Compare(
+        l.clone(),
+        op,
+        r.clone(),
+        crate::syntax::ast::Site::default(),
+    ))
 }
 
 thread_local! {
@@ -6241,27 +6494,37 @@ pub(crate) fn through<H: Host>(host: &H, v: &Value, projection: &Projection) -> 
 }
 
 /// A core field of the node the thread stands on, `:path`, `:name`:
-/// the host's reading, and where the thread is the expression head's
-/// and has not navigated, null and told when the run ends
-/// (NOT_A_NODE; spec: Expression Head; the user's ruling of
-/// 2026-12-08, IM13: `= 1 | :path` answered the root's path). The
-/// question is asked only of a read that answered null.
+/// the host's reading, and where the thread stands on no node, null
+/// and told when the run ends: after an expression head (NOT_A_NODE;
+/// spec: Expression Head; the user's ruling of 2026-12-08, IM13:
+/// `= 1 | :path` answered the root's path) and after a reduction
+/// (the user's ruling of 2026-12-23, IM16: "agreed, warn"; it was
+/// null with no word until 0.80). The question is asked only of a
+/// read that answered null.
 fn core_field_here<H: Host>(host: &H, ext: &H::Ext, name: &str) -> Value {
     let field = Projection::CoreMeta(name.to_string());
     let v = host.project(ext, &field);
-    if matches!(v, Value::Null) && host.at_head(ext) {
-        crate::value::ambient::read_off_node(crate::syntax::unparse::projection(&field));
+    if matches!(v, Value::Null)
+        && let Some(after) = host.off_node(ext)
+    {
+        crate::value::ambient::read_off_node(crate::syntax::unparse::projection(&field), after);
     }
     v
 }
 
 /// What UNKNOWN_UNIT says of a literal: it is a text, its letters
-/// name no unit the run knows, and what read it answers null.
-pub(crate) fn unknown_unit_said(text: &str, letters: &str) -> String {
+/// name no unit the run knows, and what read it answers null. Where
+/// the letters end in the digits of a power, `km2`, the literal with
+/// its caret is named (`power`).
+pub(crate) fn unknown_unit_said(text: &str, letters: &str, power: Option<&str>) -> String {
+    let caret = match power {
+        Some(written) => format!(" (a power takes a caret, '{written}')"),
+        None => String::new(),
+    };
     format!(
-        "'{text}' is the text \"{text}\": '{letters}' is no unit this run knows, and what reads \
-         it answers null; write a unit the run knows, or declare this one in a model ('unit \
-         {letters} = …;')"
+        "'{text}' is the text \"{text}\": '{letters}' is no unit this run knows{caret}, and \
+         what reads it answers null; write a unit the run knows, or declare this one in a \
+         model ('unit {letters} = …;')"
     )
 }
 

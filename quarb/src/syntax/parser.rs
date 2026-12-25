@@ -355,36 +355,18 @@ fn reg_ref(rest: &str) -> Result<RegRef> {
         {
             return Ok(RegRef::Index(n));
         }
-    } else if let Some(private) = rest.strip_prefix(crate::syntax::ast::PRIVATE) {
-        // `$.&t` — the read of a private binder (ruling 2026-11-25),
-        // its sigil read into the name by the lexer
-        if private.chars().next().is_some_and(|c| c.is_alphabetic())
-            && private
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-        {
-            return Ok(RegRef::Named(rest.to_string()));
-        }
-    } else if rest
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_alphabetic() || c == '_')
-        && rest
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-    {
+    } else if lexer::is_regula_name(rest) {
+        // a name, `$.&t` the read of a private binder among them
+        // (ruling 2026-11-25: its sigil is read into the name by the
+        // lexer), and a fresh name as an expansion prints it,
+        // `$.t·1`, which was refused here while its push parsed
+        // (the review of 2026-12-17, syntax B9)
         return Ok(RegRef::Named(rest.to_string()));
     }
     // `$.y0..1803`: the name runs on through the dots, so a range
     // that starts at a regula takes the read in parentheses
     if let Some((name, to)) = rest.split_once("..")
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphabetic() || c == '_')
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        && lexer::is_regula_name(name)
     {
         return Err(QuarbError::parse(format!(
             "'$.{rest}' is no capsa read: a name runs on through its dots, so a range that \
@@ -695,10 +677,16 @@ fn lp_in_operand(o: &Operand) -> Option<String> {
         | Operand::ValueMeta { base, .. } => lp_in_operand(base),
         Operand::Projected { base, shape } => lp_in_operand(base).or_else(|| match shape {
             ProjShape::Value(v) | ProjShape::Key { key: v, .. } => lp_in_operand(v),
-            ProjShape::Columns { items, index, .. } => items
+            ProjShape::Columns {
+                items,
+                index,
+                casts,
+                autoindex: _,
+            } => items
                 .iter()
                 .find_map(|(_, item)| lp_in_operand(item))
-                .or_else(|| index.as_deref().and_then(lp_in_operand)),
+                .or_else(|| index.as_deref().and_then(lp_in_operand))
+                .or_else(|| casts.iter().find_map(lp_in_operand)),
         }),
         Operand::Typed { inner, .. }
         | Operand::InUnit { inner, .. }
@@ -783,8 +771,8 @@ fn lp_in_pred(e: &PredExpr) -> Option<String> {
     match e {
         PredExpr::Or(a, b) | PredExpr::And(a, b) => lp_in_pred(a).or_else(|| lp_in_pred(b)),
         PredExpr::Not(a) => lp_in_pred(a),
-        PredExpr::Compare(l, _, r) => lp_in_operand(l).or_else(|| lp_in_operand(r)),
-        PredExpr::Chain(os, _) => os.iter().find_map(lp_in_operand),
+        PredExpr::Compare(l, _, r, _) => lp_in_operand(l).or_else(|| lp_in_operand(r)),
+        PredExpr::Chain(os, _, _) => os.iter().find_map(lp_in_operand),
         PredExpr::Truthy(o) => lp_in_operand(o),
     }
 }
@@ -824,7 +812,13 @@ fn rename_anchor(a: &mut Anchor, f: &mut dyn FnMut(&str) -> String) {
                 *n = f(n);
             }
         }
-        _ => {}
+        Anchor::Current
+        | Anchor::Root
+        | Anchor::MarkIndex(_)
+        | Anchor::MarkTop
+        | Anchor::MarkBack(_)
+        | Anchor::MarksAll
+        | Anchor::EdgeEnd(_) => {}
     }
 }
 
@@ -923,9 +917,9 @@ fn rename_in_command(c: &mut Command, f: &mut dyn FnMut(&str) -> String) {
         | Command::Splice(r)
         | Command::SpliceAs { reg: r, .. }
         | Command::AggRecall(r) => rename_reg(r, f),
-        Command::Select(Predicate::Expr(e)) | Command::Filter(e) => rename_in_pred(e, f),
+        Command::Filter(e) => rename_in_pred(e, f),
         // `@| [$.k]`
-        Command::Select(Predicate::Computed(o)) => rename_in_operand(o, f),
+        Command::Select(p) => rename_in_predicate(p, f),
         Command::Nav(b) => rename_in_branch(b, f),
         Command::MapPipe(inner)
         | Command::Repeat { command: inner, .. }
@@ -937,10 +931,24 @@ fn rename_in_command(c: &mut Command, f: &mut dyn FnMut(&str) -> String) {
             rename_in_command(command, f);
         }
         Command::Hole { hole, .. } => rename_in_operand(&mut hole.expr, f),
-        Command::Select(_)
-        | Command::Param { .. }
-        | Command::Spread { .. }
-        | Command::FieldsPush => {}
+        Command::Param { .. } | Command::Spread { .. } | Command::FieldsPush => {}
+    }
+}
+
+/// A bracket's part in the renaming, wherever the bracket stands: on
+/// a step, on a group of alternatives, after a pipe. A condition and
+/// a computed position read regulae; an ordinal, a range and a list
+/// of them hold numbers alone, and a range form's parameter is the
+/// substitution's.
+fn rename_in_predicate(p: &mut Predicate, f: &mut dyn FnMut(&str) -> String) {
+    match p {
+        Predicate::Expr(e) => rename_in_pred(e, f),
+        // `/x[$.k]`: brackets that read a regula alone
+        Predicate::Computed(o) => rename_in_operand(o, f),
+        Predicate::Index(_)
+        | Predicate::Range(..)
+        | Predicate::Positions(_)
+        | Predicate::RangeForm(..) => {}
     }
 }
 
@@ -960,7 +968,11 @@ fn rename_in_args(args: &mut [Arg], f: &mut dyn FnMut(&str) -> String) {
                     *a = Arg::Lit(v);
                 }
             }
-            _ => {}
+            Arg::Key(_)
+            | Arg::Lit(_)
+            | Arg::Range(..)
+            | Arg::Named { .. }
+            | Arg::Opt { value: None, .. } => {}
         }
     }
 }
@@ -977,12 +989,7 @@ fn rename_in_elem(e: &mut PathElem, f: &mut dyn FnMut(&str) -> String) {
         }
         PathElem::Step(s) => {
             for p in &mut s.predicates {
-                match p {
-                    Predicate::Expr(e) => rename_in_pred(e, f),
-                    // `/x[$.k]`: brackets that read a regula alone
-                    Predicate::Computed(o) => rename_in_operand(o, f),
-                    _ => {}
-                }
+                rename_in_predicate(p, f);
             }
         }
         PathElem::Group(g) => {
@@ -992,9 +999,7 @@ fn rename_in_elem(e: &mut PathElem, f: &mut dyn FnMut(&str) -> String) {
                 }
             }
             for p in &mut g.predicates {
-                if let Predicate::Expr(e) = p {
-                    rename_in_pred(e, f);
-                }
+                rename_in_predicate(p, f);
             }
         }
         PathElem::Hole(h) => rename_in_operand(&mut h.expr, f),
@@ -1022,11 +1027,11 @@ fn rename_in_pred(e: &mut PredExpr, f: &mut dyn FnMut(&str) -> String) {
             rename_in_pred(b, f);
         }
         PredExpr::Not(a) => rename_in_pred(a, f),
-        PredExpr::Compare(l, _, r) => {
+        PredExpr::Compare(l, _, r, _) => {
             rename_in_operand(l, f);
             rename_in_operand(r, f);
         }
-        PredExpr::Chain(os, _) => {
+        PredExpr::Chain(os, _, _) => {
             for o in os {
                 rename_in_operand(o, f);
             }
@@ -1116,12 +1121,20 @@ fn rename_in_operand(o: &mut Operand, f: &mut dyn FnMut(&str) -> String) {
             rename_in_operand(base, f);
             match shape {
                 ProjShape::Value(v) | ProjShape::Key { key: v, .. } => rename_in_operand(v, f),
-                ProjShape::Columns { items, index, .. } => {
+                ProjShape::Columns {
+                    items,
+                    index,
+                    casts,
+                    autoindex: _,
+                } => {
                     for (_, item) in items {
                         rename_in_operand(item, f);
                     }
                     if let Some(i) = index {
                         rename_in_operand(i, f);
+                    }
+                    for c in casts {
+                        rename_in_operand(c, f);
                     }
                 }
             }
@@ -1180,7 +1193,60 @@ fn rename_in_operand(o: &mut Operand, f: &mut dyn FnMut(&str) -> String) {
                 }
             }
         }
-        _ => {}
+        // a table's cells and a record array's: a binder read in one
+        // is renamed with its push (`.&t(::n) | #(@(a; b); %($.&t;
+        // 1))` was "no push '.t' in the query; the regulae are
+        // .t·1": these two fell into the wildcard this match ended
+        // in; the review of 2026-12-17, syntax B8)
+        Operand::Table { rows, .. } => {
+            for row in rows {
+                match row {
+                    TableRow::List(items) => {
+                        for i in items {
+                            rename_in_operand(i, f);
+                        }
+                    }
+                    TableRow::Record(items) => {
+                        for (_, i) in items {
+                            rename_in_operand(i, f);
+                        }
+                    }
+                }
+            }
+        }
+        Operand::RecordArray { rows, .. } => {
+            for (_, i) in rows.iter_mut().flatten() {
+                rename_in_operand(i, f);
+            }
+        }
+        // The leaves: nothing in these names a regula. Every variant
+        // is named, as in the walks for a leftover parameter above:
+        // an operand added to the tree does not compile until the
+        // renamer has placed it.
+        Operand::Lit(_)
+        | Operand::Pattern(_)
+        | Operand::Topic
+        | Operand::Cursor
+        | Operand::MinusItem { .. }
+        | Operand::WindowedRead { .. }
+        | Operand::NamedCaptures
+        | Operand::ThreadOrdinal
+        | Operand::GroupOrdinal
+        | Operand::ThreadCount
+        | Operand::GroupCount
+        | Operand::LocalOrdinal
+        | Operand::WalkFact { .. }
+        | Operand::StepsTaken
+        | Operand::Param(_)
+        | Operand::Capture(_)
+        | Operand::Edge { .. }
+        | Operand::Topics
+        | Operand::Positions { .. }
+        | Operand::Matrix { .. }
+        | Operand::CtxTable
+        | Operand::Seed
+        | Operand::Now
+        | Operand::Edges { .. } => {}
     }
 }
 
@@ -1250,6 +1316,14 @@ struct Parser<'a> {
     /// of the same tokens after a rewind finds the same answer, and
     /// nothing written further inside the value is taken for it.
     head_at: Option<usize>,
+    /// Whether the structure being read stands right after the
+    /// aggregation pipe, a record or a list: a parenthesis that is
+    /// one of its fields or items is then a subcontext, read as the
+    /// aggregate push reads its body
+    /// ([`Self::agg_item_in_parens`]). Set aside while a field or an
+    /// item is read, so nothing written further inside one is read
+    /// so.
+    agg_items: bool,
     /// The token at which the expression of a STAGE starts, where the
     /// stage is a call that an operator follows (`| round(1) + 1`):
     /// the call there is held to the stage's own count
@@ -1263,6 +1337,24 @@ struct Parser<'a> {
     /// spelling from it. `None` where nothing of the kind stands
     /// before the pipe: the topic's own, `$_[…]`.
     before_pipe: Option<String>,
+    /// The pipe item about to be read stands where the static mode
+    /// is navigation by the parser's default and a value may stand:
+    /// the first command of a fragment's body or of a quarq's, and
+    /// the command after a push. A slash before white space divides
+    /// there, as it does in value mode (`| .x | / 2`, `def &h: | /
+    /// 2;`, `q(/ 2)`; spec: "a binary operator standing right after a
+    /// pipe takes the topic as its left operand", "the same holds …
+    /// in the body of a quarq"). The slash asked the mode alone, so
+    /// each of the three was refused as a step with no name, where
+    /// the word `div` answered (the review of 2026-12-17, syntax B4).
+    /// After a path with nothing projected, `/books | / 1`, the mode
+    /// is one the parser has seen, and the step's refusal stays. Set
+    /// for the one item, and taken by `pipe_item` as it opens.
+    slash_divides: bool,
+    /// The pipeline about to be read is a fragment's body, whose
+    /// mode is unknown where it is defined: taken by `pipeline_items`
+    /// as it starts, for its first command.
+    body_mode_assumed: bool,
     /// The projection a query's one branch ends in (`::tags`), while
     /// its pipeline is read: what the first pipe item follows.
     head_base: Option<String>,
@@ -1318,6 +1410,16 @@ struct Parser<'a> {
     /// the head's arm ends and taken by `parse_query` in its next
     /// statement, into the query's own mark (`Query::head`).
     head_opened: bool,
+    /// The query being read opens with an expression head: what its
+    /// pipeline's refusals say is the head's (a step after its value
+    /// is told that such a query navigates nowhere, where a query at
+    /// the root is told to push the value first). Set for the rest
+    /// of `parse_query` and put back at its end.
+    in_head_query: bool,
+    /// The first data-aware macro the query's own text expanded
+    /// (`&name!`), by its name: refused where the query opens with an
+    /// expression head, which reads no source ([`Parser::parse`]).
+    data_macro: std::cell::RefCell<Option<String>>,
     /// How many command parentheses (operand lists) enclose the current
     /// position. A command's parentheses hold its operands and options, and a
     /// bare word there is the short spelling of a quoted string
@@ -1480,6 +1582,17 @@ pub(crate) fn split_option_scope(name: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// The refusal of a `;` or a `,` between two options of `command`,
+/// which names the fix: one sentence for every command, the session's
+/// settings among them.
+fn options_take_no_separator(command: &str) -> String {
+    format!(
+        "the options of '{command}' are separated by a space, as in the \
+         shell, and take no ';' between them: \
+         '{command}(-opt --opt=value)'"
+    )
+}
+
 /// Run one level of the parser's recursion with room for it: when
 /// the remaining stack is below the red zone, the level runs on a
 /// fresh heap segment. A debug build spends tens of kilobytes of
@@ -1624,10 +1737,11 @@ pub(crate) fn body_ends_in_navigation(body: &Query) -> bool {
 /// The thread command a push body ends on, where the threads it
 /// keeps stand on nodes and hold no value: the body's last command
 /// is an aggregate that reorders or selects its threads, one with a
-/// key (`sort_by`, `unique_by`, `min_by`, `max_by`, `top`, `bottom`)
-/// or one keyed by the topic (`sort`, `unique`, `reverse`, `first`,
-/// `last`), folded or not, and nothing before it gave the threads a
-/// value (the user's ruling of 2026-12-08, IM14; spec: Subcontext
+/// key (`sort_by`, `unique_by`, `min_by`, `max_by`, `top`, `bottom`),
+/// one keyed by the topic (`sort`, `unique`, `reverse`, `first`,
+/// `last`) or a draw (`sample`, `shuffle`), folded or not, and
+/// nothing before it gave the threads a value (the user's rulings of
+/// 2026-12-08, IM14, and of 2026-12-19, AS172; spec: Subcontext
 /// Bodies, "a thread command at the body's end keeps nodes as a path
 /// does"). Such a body filed the number of the nodes left,
 /// 1 for `.last(/deploys/row @| max_by(::ts))`, where a body that
@@ -1648,7 +1762,26 @@ pub(crate) fn body_ends_on_a_selection(body: &Query) -> Option<String> {
     let Command::Agg(call) = inner else {
         return None;
     };
-    if call.name == "collapse" || crate::pipeline::command_projects(inner) {
+    if call.name == "collapse" {
+        return None;
+    }
+    // A draw (`sample`, `shuffle`) keeps the threads it picks as they
+    // stand, nodes among them, where the static typing takes it for a
+    // command that answers values: it is asked of the body before
+    // the draw (the user's ruling of 2026-12-19, AS172: "(a) as
+    // recommended", the two refused as the other thread commands
+    // that keep nodes are, with the same text). Such a body filed a
+    // null for each node the draw kept, with no word.
+    if matches!(
+        crate::syntax::registry::canonical(&call.name),
+        "sample" | "shuffle"
+    ) {
+        let mut before = body.clone();
+        before.pipeline.pop();
+        return (!crate::pipeline::pipeline_projected(&before))
+            .then(|| crate::syntax::unparse::command(last));
+    }
+    if crate::pipeline::command_projects(inner) {
         return None;
     }
     (!crate::pipeline::pipeline_projected(body)).then(|| crate::syntax::unparse::command(last))
@@ -1746,6 +1879,19 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// One level down, read by `inner` under the bound of every
+    /// nesting: the level is entered, and left whatever `inner`
+    /// answered.
+    fn nested<T>(&mut self, inner: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let entered = self.descend();
+        let got = match entered {
+            Ok(()) => inner(self),
+            Err(e) => Err(e),
+        };
+        self.nest_depth -= 1;
+        got
+    }
+
     /// A parser at the top of a query: fresh scopes, depth zero.
     fn new(toks: &'a [Token], defs: Defs, expander: &'a dyn Expander) -> Parser<'a> {
         Parser {
@@ -1759,8 +1905,11 @@ impl<'a> Parser<'a> {
             predicate_depth: 0,
             deref_stands: false,
             head_at: None,
+            agg_items: false,
             stage_at: None,
             before_pipe: None,
+            slash_divides: false,
+            body_mode_assumed: false,
             head_base: None,
             short_side: Vec::new(),
             short_refused: None,
@@ -1774,6 +1923,8 @@ impl<'a> Parser<'a> {
             arm_depth: 0,
             subquery_depth: 0,
             head_opened: false,
+            data_macro: std::cell::RefCell::new(None),
+            in_head_query: false,
             arg_depth: 0,
             in_option_value: false,
             option_value_from: 0,
@@ -1846,7 +1997,21 @@ impl Parser<'_> {
                 self.parse_macro()?;
             }
         }
+        // (the data-aware macros of the definitions above are theirs)
+        *self.data_macro.get_mut() = None;
         let query = self.parse_chain()?;
+        // A data-aware macro in a query that opens with an expression
+        // head (spec: data-aware macros, "an expansion in it has no
+        // dataset to mount: a data-aware macro invoked in such a
+        // query is refused"; the user's ruling of 2026-12-22, such a
+        // query "sees no source"). The expansion read the dataset
+        // that the run was handed, and the head read a source
+        // through it.
+        if query.head
+            && let Some(name) = self.data_macro.get_mut().as_ref()
+        {
+            return Err(head_refuses_data_macro(name));
+        }
         // `| copy` / `@| copy` stands last (spec: The clipboard): it
         // takes the output exactly as it would have printed, one
         // thing whatever the pipe, so nothing may follow it; a part
@@ -1880,6 +2045,16 @@ impl Parser<'_> {
             if matches!(tok, Token::Field)
                 && let Some(Token::Name { text, .. }) = self.toks.get(self.pos + 1)
             {
+                // Glued to the table's sigil, `@| #:title[1..3]`: a
+                // column of the table is meant, which is read after a
+                // pipe. (It was told of a core field and its step:
+                // lang's recipe review of 2026-11-28, R6.)
+                if self.pos > 0 && matches!(self.toks.get(self.pos - 1), Some(Token::Hash)) {
+                    return Err(QuarbError::parse(format!(
+                        "':{text}' is glued to the table's sigil: a column of the table is \
+                         read after a pipe, '# | :{text}'"
+                    )));
+                }
                 return Err(QuarbError::parse(format!(
                     "':{text}' stands apart from its path: a core field glues to the step \
                      ('/x:{text}'; ':fields' lists them), a property is '::{text}'"
@@ -2040,6 +2215,7 @@ impl Parser<'_> {
         // taken here, before the pipeline's items are read (a body
         // among them is a query of its own and takes none).
         let opens_with_head = std::mem::take(&mut self.head_opened);
+        let outer_head = std::mem::replace(&mut self.in_head_query, opens_with_head);
         chains.resize(branches.len(), Vec::new());
         // `||` or its word (`.or.`, the family's spellings): the
         // rounding follows the glyph, not the position.
@@ -2141,6 +2317,7 @@ impl Parser<'_> {
         let read = self.pipeline_items(&mut pipeline, mode);
         self.head_base = outer;
         read?;
+        self.in_head_query = outer_head;
         Ok(Query {
             correlations,
             outer: false,
@@ -2228,13 +2405,21 @@ impl Parser<'_> {
                         None
                     };
                     args.push(Arg::Opt { name, value });
-                    match self.peek() {
-                        Some(Token::Comma | Token::Semi) => self.pos += 1,
-                        Some(Token::RParen) => {}
-                        _ => {
-                            return Err(QuarbError::parse(
-                                "'session(…)' separates its settings with ';'",
-                            ));
+                    // The settings stand as every command's options
+                    // do, with a space between them (spec: Session
+                    // settings, "Several settings stand in one
+                    // command as options do, with a space between
+                    // them"; the user's ruling of 2026-12-23 on
+                    // L125: "(a)"). A `;` or a `,` between two of
+                    // them is refused in the sentence every command
+                    // gives for it. (It was the other way about: the
+                    // settings were separated by `;`, and a space
+                    // was refused, "'session(…)' separates its
+                    // settings with ';'".)
+                    if matches!(self.peek(), Some(Token::Comma | Token::Semi)) {
+                        self.pos += 1;
+                        if self.option_ahead() {
+                            return Err(QuarbError::parse(options_take_no_separator("session")));
                         }
                     }
                 }
@@ -2262,8 +2447,8 @@ impl Parser<'_> {
                 self.pos += 1;
                 // the expression may be left out (draft 171): the
                 // command after `=` is the first of the pipeline, the
-                // root thread opened with no topic — `= .f(0) | …` is
-                // `^ | .f(0) | …`. A pipe in its place stays a fragment.
+                // head's thread opened with no topic. A pipe in its
+                // place stays a fragment.
                 if matches!(self.peek(), Some(Token::Pipe)) {
                     return Err(QuarbError::parse(
                         "the head's expression may be left out, not replaced by a \
@@ -2273,16 +2458,16 @@ impl Parser<'_> {
                 if self.command_head_ahead() {
                     let command = self.pipe_item(PipeMode::Nav)?;
                     let command = self.quantified_push(command)?;
-                    // A word that opens with a dot is read here, and
-                    // one of them is an expression, the negation by
-                    // its word (`= .not. true`): the head then has
-                    // its expression and is marked as every head is
-                    // (`Query::head`). A head whose expression is
-                    // left out, `= .f(0) | …`, opens the root's
-                    // thread as before.
-                    if matches!(command, Command::Expr(_)) {
-                        self.head_opened = true;
-                    }
+                    // The head is marked as every head is
+                    // (`Query::head`), its expression written or
+                    // left out: its thread stands on no node until
+                    // the query navigates, and `= .f(0) | ::title`
+                    // is null and told (the user's ruling of
+                    // 2026-12-18, AS169, the specification's reading
+                    // since draft 288). Until 0.80 the head with no
+                    // expression was `^ | .f(0) | …` and read the
+                    // root.
+                    self.head_opened = true;
                     branches.push(Branch {
                         steps: Vec::new(),
                         projection: None,
@@ -2348,7 +2533,7 @@ impl Parser<'_> {
             {
                 return Err(QuarbError::parse(format!(
                     "'{read}': the expression head stands on no node and holds no topic \
-                     yet: nothing to project from — write the path ('= /html::lang'), read \
+                     yet: nothing to project from — open the query with its path ('/html::lang'), read \
                      after a pipe ('= %(a = 1; b = 2) | :a'), or keep a projector in a quarq \
                      ('q(::lang)')"
                 )));
@@ -2360,7 +2545,7 @@ impl Parser<'_> {
             if bare_read_at_head(&expr) && refuse_bare {
                 return Err(QuarbError::parse(
                     "the expression head stands on no node and holds no topic yet: nothing \
-                     to project from — write the path ('= /html::lang'), or give the projector \
+                     to project from — open the query with its path ('/html::lang'), or give the projector \
                      to a command that takes one ('map(::lang)')",
                 ));
             }
@@ -2591,6 +2776,9 @@ impl Parser<'_> {
     /// command is navigation or an error, and each command's mode-out
     /// feeds the next.
     fn pipeline_items(&mut self, pipeline: &mut Vec<Command>, mut mode: PipeMode) -> Result<()> {
+        let body_mode_assumed = std::mem::take(&mut self.body_mode_assumed);
+        // (the commands this call reads, and the mode they open in)
+        let (first, entry) = (pipeline.len(), mode);
         loop {
             match self.peek() {
                 Some(Token::Pipe) => {
@@ -2632,7 +2820,15 @@ impl Parser<'_> {
                         Some(last) => bracket_base(last),
                         None => self.head_base.clone(),
                     };
+                    // Where the mode is navigation by default, a value
+                    // may stand (`slash_divides`): asked where a
+                    // slash before white space is next, and nowhere
+                    // else.
+                    self.slash_divides = matches!(mode, PipeMode::Nav)
+                        && matches!(self.peek(), Some(Token::SlashSpace { .. }))
+                        && value_may_stand(&pipeline[first..], entry, body_mode_assumed);
                     let command = self.pipe_item(mode);
+                    self.slash_divides = false;
                     self.before_pipe = None;
                     // (`.n@{.::k}(body)`: the selector's property
                     // pushes stand before the push that goes by them)
@@ -2709,6 +2905,23 @@ impl Parser<'_> {
                         pipeline.push(push);
                     }
                     let before = pipeline.len();
+                    // `@|{.g} &$.q`: a held quarq recalled after the
+                    // selector is the command, read as the recall in
+                    // parentheses, `@|{.g} (&$.q)` (the user's ruling
+                    // of 2026-12-18, AS162: "let it through as the
+                    // parenthesized form"). A fragment, an expansion
+                    // and a parameter stay refused.
+                    // (The recall alone, with its applier: an
+                    // operator after it takes the parentheses
+                    // written, `@|{.g} (&$.q) + 1`, as after the
+                    // plain pipe, where `| &$.q + 1` is refused.)
+                    if fold.is_some() && self.held_recall_ahead() {
+                        let command = Command::AggExpr(self.fragment_operand()?);
+                        mode = command_mode_out(&command, mode);
+                        pipeline.push(command);
+                        wrap_fold(pipeline, before, fold);
+                        continue;
+                    }
                     if fold.is_some()
                         && (matches!(self.peek(), Some(Token::Amp | Token::Expansion(_)))
                             || self.lone_param_ahead().is_some())
@@ -2816,20 +3029,45 @@ impl Parser<'_> {
                     // Literals and constructors): `@| @(0; $_)` builds
                     // one list as `@| %(…)` builds one record, `@| 0`
                     // is one value; `#(--width=n)` stays the reshape.
-                    if self.expr_head_ahead() {
+                    // A command written alone in a parenthesis is the
+                    // command, read by the bare form's own routine
+                    // ([`Self::lone_agg_command`]).
+                    let lone = self.lone_agg_command();
+                    // Any other parenthesis is a subcontext, read as
+                    // the aggregate push reads its body
+                    // ([`Self::agg_body_in_parens`]).
+                    if lone.is_none()
+                        && let Some(body) = self.agg_body_in_parens()
+                    {
+                        let command = Command::AggExpr(body);
+                        mode = command_mode_out(&command, mode);
+                        pipeline.push(command);
+                        wrap_fold(pipeline, before, fold);
+                        continue;
+                    }
+                    if lone.is_none() && self.expr_head_ahead() {
                         // (a list there stands in head position, as
                         // the record after `@|` does; the full
                         // expression, as after the plain pipe: `@|
                         // ($_ | percentile(50)) ?? 0`, the canonical
                         // text of `@| percentile(50) ?? 0`, was
                         // refused at its `??`)
-                        let command = Command::AggExpr(self.in_head(true, Self::expr_head)?);
+                        // (a parenthesis that is an item of a list
+                        // there is read as the aggregate push reads
+                        // its body)
+                        let list = matches!(self.peek(), Some(Token::At));
+                        let outer = std::mem::replace(&mut self.agg_items, list);
+                        let read = self.in_head(true, Self::expr_head);
+                        self.agg_items = outer;
+                        let command = Command::AggExpr(read?);
                         mode = command_mode_out(&command, mode);
                         pipeline.push(command);
                         wrap_fold(pipeline, before, fold);
                         continue;
                     }
-                    let command = match self.agg_sigil_command()? {
+                    let command = match lone
+                        .map_or_else(|| self.agg_sigil_command(), |command| Ok(Some(command)))?
+                    {
                         Some(command) => command,
                         None => {
                             if let Some(refusal) = self.projector_after_agg_pipe() {
@@ -2960,7 +3198,7 @@ impl Parser<'_> {
             false => "may answer several threads",
         };
         let select = format!("select the threads with '@| {written} @| {bracket}'");
-        let inside = format!("read inside each answer with '@| {written} | $_{bracket}'");
+        let inside = format!("read inside each result with '@| {written} | $_{bracket}'");
         // The spelling most likely meant stands first: among the
         // threads, but for a command whose input is a table, which
         // answers one table in one thread, where a selection of
@@ -3297,6 +3535,8 @@ impl Parser<'_> {
     /// commands are navigation in navigation mode and an error in
     /// value mode (a live topic would be dropped — push it first).
     fn pipe_item(&mut self, mode: PipeMode) -> Result<Command> {
+        // (for this item alone: a pipeline read inside it sets its own)
+        let slash_divides = std::mem::take(&mut self.slash_divides);
         // A command that opens with a reference arrow — `::p-->`,
         // `::p=>(…)`, the bare `-->`, `<--(…)` — is a step like
         // `->x`: the command ends on the reached nodes (or on the
@@ -3333,7 +3573,9 @@ impl Parser<'_> {
                 quoted: false,
                 ..
             }) => arith_word(text),
-            Some(Token::SlashSpace { .. }) if matches!(mode, PipeMode::Value) => Some(ArithOp::Div),
+            Some(Token::SlashSpace { .. }) if matches!(mode, PipeMode::Value) || slash_divides => {
+                Some(ArithOp::Div)
+            }
             _ => None,
         };
         if let Some(op) = opener
@@ -3408,6 +3650,20 @@ impl Parser<'_> {
                     // start is a step, and a step would drop the
                     // live topic.
                     if !matches!(self.peek(), Some(Token::LParen)) {
+                        // After an expression head the advice
+                        // below is wrong: its push is followed by
+                        // a step that the run refuses, such a
+                        // query reading no source (the user's
+                        // ruling of 2026-12-22). The parse says the
+                        // run's own sentence.
+                        if self.in_head_query {
+                            return Err(QuarbError::parse(
+                                "a query that opens with an expression head, '= ...', reads \
+                                 no source and navigates nowhere: no step follows its value. \
+                                 A query that navigates opens at the root, '^ | ...', or \
+                                 with its path",
+                            ));
+                        }
                         return Err(QuarbError::parse(
                             "cannot navigate in value mode — the topic is live \
                              and a step would drop it; push it first with '| .' \
@@ -4134,8 +4390,15 @@ impl Parser<'_> {
     }
 
     /// Whether the next token continues a value expression after a
-    /// complete operand — an arithmetic operator or a conditional
-    /// `?`. Decides branch-vs-expression for a path-shaped command.
+    /// complete operand: an arithmetic operator, the projection
+    /// operator, a glued register accessor. Decides
+    /// branch-vs-expression for a path-shaped command, whose operand
+    /// reading the spec keeps for arithmetic ("as does a path followed
+    /// by an arithmetic operator"). The conditional's `?` is asked
+    /// where it is read, after a command at a head
+    /// ([`Self::head_expr_continues`]): it stood here too, where the
+    /// callers read an arithmetic expression that takes no `?`, and
+    /// let no query through (the review of 2026-12-17, syntax D1).
     fn expr_continues(&self) -> bool {
         match self.peek() {
             // `| //x:%(…)` — the projection operator on the path
@@ -4144,15 +4407,9 @@ impl Parser<'_> {
                 text,
                 quoted: false,
                 ..
-            }) => {
-                matches!(
-                    text.as_str(),
-                    "+" | "-" | "*" | "div" | "idiv" | "mod" | "++" | "+@+"
-                )
-            }
+            }) => goes_on_as_arithmetic(text),
             // (the division's other spelling)
             Some(Token::SlashSpace { before: true }) => true,
-            Some(Token::Question { .. }) => true,
             // `| <-link:.v` — a path with a register accessor glued
             // to it is the node read, an expression.
             Some(Token::Capsa(_)) => true,
@@ -4320,7 +4577,9 @@ impl Parser<'_> {
             // A fragment body's splice-time mode is unknowable at
             // definition time; parse permissively (navigation mode)
             // — the splice site's own commands still typecheck.
+            self.body_mode_assumed = true;
             self.pipeline_items(&mut commands, PipeMode::Nav)?;
+            self.body_mode_assumed = false;
             if commands.is_empty() {
                 return Err(QuarbError::parse(format!(
                     "fragment '&{name}' has an empty body"
@@ -4418,9 +4677,7 @@ impl Parser<'_> {
                 text: word,
                 quoted: false,
                 ..
-            }) if matches!(word.as_str(), "div" | "idiv" | "mod" | "+" | "-" | "*") => {
-                Some(word.as_str())
-            }
+            }) if arith_word(word).is_some() => Some(word.as_str()),
             Some(Token::SlashSpace { before: true }) => Some("/"),
             _ => None,
         };
@@ -4828,6 +5085,22 @@ impl Parser<'_> {
             .collect();
         if let Some(rest) = &def.rest {
             bindings.push((rest.clone(), MacroBinding::Rest(args[n..].to_vec())));
+        }
+        if def.data_aware {
+            // In a chain that opens with an expression head the macro
+            // is refused by name before it expands: such a query
+            // reads no source, so there is no dataset to expand over.
+            // (The refusal stood after the parse, and where no source
+            // was named the expansion ran first, over nothing, and
+            // answered "macro '&m' expanded to nothing. Correct the
+            // definition", a remedy for a definition that was right:
+            // lang's finding of 2026-12-22.)
+            if self.in_head_query {
+                return Err(head_refuses_data_macro(name));
+            }
+            self.data_macro
+                .borrow_mut()
+                .get_or_insert_with(|| name.to_string());
         }
         self.expander.expand(name, &body, &bindings, def.data_aware)
     }
@@ -5405,6 +5678,12 @@ impl Parser<'_> {
         self.check_bang(&name, &def, bang)?;
         let q = match def.body {
             DefBody::Query(mut q) => {
+                // the body's private binders: fresh at this splice,
+                // before the arguments stand in it (see the pipeline
+                // fragment's splice)
+                if def.private {
+                    self.freshen_private(&mut |f| rename_in_query(&mut q, f));
+                }
                 let map = self.bind(&name, &def.params, args)?;
                 subst_query(
                     &mut q,
@@ -5416,10 +5695,6 @@ impl Parser<'_> {
                 resolve_range_forms_query(&mut q, &name, &map)?;
                 refuse_leftover(&name, leftover_param(&q))?;
                 revalidate_records_query(&q)?;
-                // the body's private binders: fresh at this splice
-                if def.private {
-                    self.freshen_private(&mut |f| rename_in_query(&mut q, f));
-                }
                 q
             }
             DefBody::Pipeline(_) => {
@@ -5501,20 +5776,30 @@ impl Parser<'_> {
                         "fragment '&{name}' begins with '{first}' but was invoked with '{pipe}'"
                     )));
                 }
+                let mut commands = commands;
+                // The body's private binders: fresh at this splice,
+                // and named before the arguments stand in it. A name
+                // an argument brings is the caller's and waits for
+                // the caller's own splice (spec: "no argument invites
+                // it … so a template's temporary is safe from a
+                // caller whose own regula has its name and who passes
+                // it"). Named after the substitution, the caller's
+                // `$.&t` took the body's number with the body's
+                // `.&t`, and `def &g: | .&t(1) | &f($.&t)` read the
+                // callee's regula (the review of 2026-12-17, syntax
+                // B1).
+                if def.private {
+                    self.freshen_private(&mut |f| rename_in_commands(&mut commands, f));
+                }
                 let map = self.bind(&name, &def.params, args)?;
                 let subst = Subst {
                     outer: &map,
                     hole: &map,
                 };
-                let mut commands = commands;
                 subst_commands(&mut commands, &subst);
                 resolve_range_forms_commands(&mut commands, &name, &map)?;
                 refuse_leftover(&name, leftover_in_commands(&commands))?;
                 revalidate_records_commands(&commands)?;
-                // the body's private binders: fresh at this splice
-                if def.private {
-                    self.freshen_private(&mut |f| rename_in_commands(&mut commands, f));
-                }
                 pipeline.extend(commands);
                 Ok(())
             }
@@ -5797,6 +6082,12 @@ impl Parser<'_> {
                 )));
             }
             DefBody::Query(mut q) => {
+                // the body's private binders: fresh at this splice,
+                // before the arguments stand in it (see the pipeline
+                // fragment's splice)
+                if def.private {
+                    self.freshen_private(&mut |f| rename_in_query(&mut q, f));
+                }
                 let map = self.bind(&name, &def.params, args)?;
                 subst_query(
                     &mut q,
@@ -5808,10 +6099,6 @@ impl Parser<'_> {
                 resolve_range_forms_query(&mut q, &name, &map)?;
                 refuse_leftover(&name, leftover_param(&q))?;
                 revalidate_records_query(&q)?;
-                // the body's private binders: fresh at this splice
-                if def.private {
-                    self.freshen_private(&mut |f| rename_in_query(&mut q, f));
-                }
                 q
             }
             DefBody::Macro(_) => {
@@ -6302,6 +6589,17 @@ impl Parser<'_> {
                 self.pos += 1;
                 break;
             }
+            if self.agg_items
+                && let Some(body) = self.agg_item_in_parens()
+            {
+                bare = false;
+                items.push(body);
+                if matches!(self.peek(), Some(Token::Comma | Token::Semi)) {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            let agg = std::mem::replace(&mut self.agg_items, false);
             // A constructor takes no option yet (spec: Literals and
             // constructors): a dash-led last field is refused by
             // name; a step as an item is `@((--x))` or `@(--x;)`.
@@ -6355,6 +6653,7 @@ impl Parser<'_> {
                     self.in_head(head, Self::additive)?
                 }
             };
+            self.agg_items = agg;
             items.push(item);
             match self.peek() {
                 Some(Token::Comma | Token::Semi) => self.pos += 1,
@@ -6505,7 +6804,7 @@ impl Parser<'_> {
                 (Some(Token::At), Some(Token::LParen)) => {
                     if !first && held.is_none() && !matches!(rows.last(), Some(TableRow::List(_))) {
                         return Err(QuarbError::parse(
-                            "a list after a record row: a table's rows are all records (a frame, its header the list standing first) or all lists (a matrix, #(@(1; 2); @(3; 4)))",
+                            "a list after a record row: a table's rows are all records (under a header, the list standing first) or all lists (a headerless table, #(@(1; 2); @(3; 4)))",
                         ));
                     }
                     self.pos += 2;
@@ -6557,7 +6856,7 @@ impl Parser<'_> {
                 (Some(Token::Percent), Some(Token::LParen)) => {
                     if matches!(rows.last(), Some(TableRow::List(_))) {
                         return Err(QuarbError::parse(
-                            "a record after a matrix row: a table's rows are all lists (a matrix) or all records (a frame, its header the list standing first)",
+                            "a record after a list row: a table's rows are all lists (a headerless table) or all records (under a header, the list standing first)",
                         ));
                     }
                     if let Some(h) = held.take() {
@@ -6971,9 +7270,12 @@ impl Parser<'_> {
         let mut i = self.pos;
         while let Some(t) = self.toks.get(i) {
             match t {
-                Token::LParen | Token::LBracket | Token::MarkOpen | Token::IdAnchorOpen => {
-                    depth += 1
-                }
+                // (the id anchor `((!` closes with two
+                // parentheses: counted as one level, as it was in
+                // three scans, its second closer ended the level
+                // around it. The review of 2026-12-17, syntax B5.)
+                Token::LParen | Token::LBracket | Token::MarkOpen => depth += 1,
+                Token::IdAnchorOpen => depth += 2,
                 Token::RParen | Token::RBracket => {
                     if depth == 0 {
                         return false;
@@ -8385,6 +8687,19 @@ impl Parser<'_> {
                 "brackets on a value close after one index or condition: ']'",
             ));
         }
+        // A content that reads nothing of the items is read once
+        // where the value is indexed, and picks by ordinal where
+        // its value is a number or a list of numbers, in whatever
+        // form it is written (the user's ruling of 2026-12-21,
+        // IM50): a null default, a conditional. It is a condition
+        // judged once where its value is neither, as a lone regula
+        // is. Such a content was a condition on every item, and a
+        // 2 kept all of them.
+        if let PredExpr::Truthy(op) = &expr
+            && position_expr(op)
+        {
+            return Ok(IndexSpec::Expr(Box::new(op.clone())));
+        }
         Ok(IndexSpec::Cond(Box::new(expr)))
     }
 
@@ -9098,11 +9413,7 @@ impl Parser<'_> {
                     let option_next = self.option_ahead();
                     self.pos -= 1;
                     if option_next {
-                        return Err(QuarbError::parse(format!(
-                            "the options of '{command}' are separated by a space, as in the \
-                             shell, and take no ';' between them: \
-                             '{command}(-opt --opt=value)'"
-                        )));
+                        return Err(QuarbError::parse(options_take_no_separator(command)));
                     }
                     return Err(QuarbError::parse(format!(
                         "the options of '{command}' stand last: write the operands before the \
@@ -9606,7 +9917,15 @@ impl Parser<'_> {
         let mut depth = 0usize;
         for t in &self.toks[self.pos.min(self.toks.len())..] {
             match t {
-                Token::LParen | Token::LBracket => depth += 1,
+                // (a mark anchor, `$$.m` or `((m))`, opens one
+                // level, which a plain parenthesis closes: it had no
+                // arm here, so its closer ended the search and a
+                // field that reads a mark before its pipe was
+                // refused, `%(k = $$.m::n | round; b = 1)`: "expected
+                // ')' to close the record". The id anchor `((!`
+                // closes with two. The review of 2026-12-17, syntax
+                // B5.)
+                Token::LParen | Token::LBracket | Token::MarkOpen => depth += 1,
                 Token::IdAnchorOpen => depth += 2,
                 Token::RParen | Token::RBracket => {
                     if depth == 0 {
@@ -9680,6 +9999,12 @@ impl Parser<'_> {
     /// structure stands in head position (see `head_at`): the value
     /// then starts in head position too.
     fn field_value(&mut self, head: bool) -> Result<Arg> {
+        if self.agg_items
+            && let Some(body) = self.agg_item_in_parens()
+        {
+            return Ok(Arg::Expr(body));
+        }
+        let agg = std::mem::replace(&mut self.agg_items, false);
         let outer = self.head_at;
         if head {
             self.head_at = Some(self.pos);
@@ -9719,6 +10044,7 @@ impl Parser<'_> {
             _ => self.field_arg(),
         };
         self.head_at = outer;
+        self.agg_items = agg;
         value
     }
 
@@ -9938,7 +10264,11 @@ impl Parser<'_> {
                     self.pos += 1;
                     Projection::Property(Some(self.name_hole(&t)?))
                 } else {
-                    Projection::Property(self.opt_projection_name())
+                    // The default projection is the property with
+                    // the empty name (the user's ruling of
+                    // 2026-12-22, AT3): `::""` is the bare `::`. It
+                    // was a property of its own that no node had.
+                    Projection::Property(self.opt_projection_name().filter(|n| !n.is_empty()))
                 }
             }
             Some(Token::ColonColonColon) => {
@@ -10705,6 +11035,7 @@ impl Parser<'_> {
                 },
                 CmpOp::Eq,
                 name,
+                crate::syntax::ast::Site::fresh(1),
             )));
         }
         while matches!(self.peek(), Some(Token::LBracket)) {
@@ -10839,7 +11170,7 @@ impl Parser<'_> {
             "a name algebra holds designators — names, globs and regex literals — \
              joined by '&&', '||' and a leading '!': /(*.rs && !test_*)"
         };
-        let Some(expr) = self.label_or() else {
+        let Some(expr) = self.label_or()? else {
             return Err(QuarbError::parse(what));
         };
         if !matches!(self.peek(), Some(Token::RParen)) {
@@ -10880,39 +11211,59 @@ impl Parser<'_> {
             .collect()
     }
 
-    fn label_or(&mut self) -> Option<TExpr> {
-        let mut left = self.label_and()?;
+    // The name algebra's descent is the trait filter's
+    // ([`Parser::trait_or`]): each `!`, `.not.` and `(` is one level
+    // of nesting under the bound of every nesting, and a chain is
+    // one node. (It asked no bound: `/(! ! … a)` of 60,000 `!`, or
+    // 30,000 `(`, ended the process on a stack overflow, as the
+    // trait filter's did. Found beside syntax B6, in the fix
+    // round.) `Ok(None)` is what is no name algebra, which the
+    // caller says in its own words.
+    fn label_or(&mut self) -> Result<Option<TExpr>> {
+        let Some(first) = self.label_and()? else {
+            return Ok(None);
+        };
+        let mut operands = vec![first];
         while matches!(self.peek(), Some(Token::PipePipe | Token::Pipe))
             || self.eat_word_if_followed(OR_WORDS)
         {
             if matches!(self.peek(), Some(Token::PipePipe | Token::Pipe)) {
                 self.pos += 1;
             }
-            let right = self.label_and()?;
-            left = TExpr::Or(Box::new(left), Box::new(right));
+            let Some(right) = self.label_and()? else {
+                return Ok(None);
+            };
+            operands.push(right);
         }
-        Some(left)
+        Ok(Some(TExpr::chain(operands, TExpr::Or)))
     }
 
-    fn label_and(&mut self) -> Option<TExpr> {
-        let mut left = self.label_not()?;
+    fn label_and(&mut self) -> Result<Option<TExpr>> {
+        let Some(first) = self.label_not()? else {
+            return Ok(None);
+        };
+        let mut operands = vec![first];
         while matches!(self.peek(), Some(Token::AmpAmp)) || self.eat_word_if_followed(AND_WORDS) {
             if matches!(self.peek(), Some(Token::AmpAmp)) {
                 self.pos += 1;
             }
-            let right = self.label_not()?;
-            left = TExpr::And(Box::new(left), Box::new(right));
+            let Some(right) = self.label_not()? else {
+                return Ok(None);
+            };
+            operands.push(right);
         }
-        Some(left)
+        Ok(Some(TExpr::chain(operands, TExpr::And)))
     }
 
-    fn label_not(&mut self) -> Option<TExpr> {
+    fn label_not(&mut self) -> Result<Option<TExpr>> {
         if matches!(self.peek(), Some(Token::Bang)) {
             self.pos += 1;
-            return Some(TExpr::Not(Box::new(self.label_not()?)));
+            let inner = self.nested(Self::label_not)?;
+            return Ok(inner.map(|e| TExpr::Not(Box::new(e))));
         }
         if self.eat_word_if_followed(NOT_WORDS) {
-            return Some(TExpr::Not(Box::new(self.label_not()?)));
+            let inner = self.nested(Self::label_not)?;
+            return Ok(inner.map(|e| TExpr::Not(Box::new(e))));
         }
         match self.peek() {
             Some(Token::Name { text, quoted, .. }) => {
@@ -10922,23 +11273,25 @@ impl Parser<'_> {
                     text.clone()
                 };
                 self.pos += 1;
-                Some(TExpr::Has(name))
+                Ok(Some(TExpr::Has(name)))
             }
             Some(Token::Regex(pat)) => {
                 let pat = format!("{REGEX_MARK}{pat}");
                 self.pos += 1;
-                Some(TExpr::Has(pat))
+                Ok(Some(TExpr::Has(pat)))
             }
             Some(Token::LParen) => {
                 self.pos += 1;
-                let inner = self.label_or()?;
+                let Some(inner) = self.nested(Self::label_or)? else {
+                    return Ok(None);
+                };
                 if !matches!(self.peek(), Some(Token::RParen)) {
-                    return None;
+                    return Ok(None);
                 }
                 self.pos += 1;
-                Some(inner)
+                Ok(Some(inner))
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -10970,12 +11323,18 @@ impl Parser<'_> {
             }
         };
         match self.peek() {
-            Some(Token::ReverseResolve) => Err(QuarbError::parse(format!(
-                "a property before '<--' has no meaning: the property is the \
-                 referring nodes' own and goes in the argument — write \
-                 '<--(::{property})', or '<--(/scope/*::{property})' to bound \
-                 the search"
-            ))),
+            // (the name as a query writes it, in quotes where it needs
+            // them: the form advised for `::"full name"<--` did not
+            // parse, lang's run of 2026-12-22)
+            Some(Token::ReverseResolve) => {
+                let property = crate::syntax::unparse::written_name(&property);
+                Err(QuarbError::parse(format!(
+                    "a property before '<--' has no meaning: the property is the \
+                     referring nodes' own and is written in the parentheses — write \
+                     '<--(::{property})', or '<--(/scope/*::{property})' to bound \
+                     the search"
+                )))
+            }
             Some(Token::ValueMatch) => {
                 self.pos += 1;
                 let (scope, target) = self.match_argument()?;
@@ -11247,9 +11606,9 @@ impl Parser<'_> {
             let mut depth = 0i32;
             for t in &self.toks[start..self.pos] {
                 match t {
-                    Token::LParen | Token::LBracket | Token::MarkOpen | Token::IdAnchorOpen => {
-                        depth += 1
-                    }
+                    Token::LParen | Token::LBracket | Token::MarkOpen => depth += 1,
+                    // (the id anchor closes with two)
+                    Token::IdAnchorOpen => depth += 2,
                     Token::RParen | Token::RBracket => depth -= 1,
                     _ => {}
                 }
@@ -11276,7 +11635,7 @@ impl Parser<'_> {
         };
         let parsed = self.pred_primary_from(member)?;
         let named = match &parsed {
-            PredExpr::Compare(_, _, r) if !written.is_empty() => {
+            PredExpr::Compare(_, _, r, _) if !written.is_empty() => {
                 format!(":: {written} {}", crate::syntax::unparse::operand(r))
             }
             other => crate::syntax::unparse::pred_expr(other),
@@ -11643,8 +12002,7 @@ impl Parser<'_> {
             || matches!(self.peek(), Some(Token::SlashSpace { before: true }))
             || matches!(
                 self.peek(),
-                Some(Token::Name { text, quoted: false, .. })
-                    if matches!(text.as_str(), "+" | "-" | "-." | "*" | "div" | "idiv" | "mod")
+                Some(Token::Name { text, quoted: false, .. }) if arith_word(text).is_some()
             );
         // (an ordering that lacks a space is told there, too)
         let ordering = matches!(self.peek(), Some(Token::Gt { .. } | Token::Lt { .. }));
@@ -11690,6 +12048,66 @@ impl Parser<'_> {
         self.pred_primary_from(left)
     }
 
+    /// A trait's filter written where a condition stands, `[<object>]`,
+    /// `[!<object>]`, `[::n > 3 && <object>]`: the cursor on the `>`
+    /// that closes it, an unquoted name and the `<` before it, a
+    /// bracket or a logical operator before those (a `!` between),
+    /// and the condition's end or a logical operator after. The
+    /// refusal names the trait and where it is written: on its step,
+    /// the negation inside the trait's own brackets.
+    fn trait_as_a_condition(&self) -> Option<QuarbError> {
+        if !matches!(self.peek(), Some(Token::Gt { .. })) {
+            return None;
+        }
+        if !matches!(
+            self.toks.get(self.pos + 1),
+            None | Some(Token::RBracket | Token::RParen | Token::AmpAmp | Token::PipePipe)
+        ) {
+            return None;
+        }
+        let Some(Token::Name {
+            text: name,
+            quoted: false,
+            ..
+        }) = self.toks.get(self.pos.checked_sub(1)?)
+        else {
+            return None;
+        };
+        if !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            return None;
+        }
+        let mut at = self.pos.checked_sub(2)?;
+        let mut negated = false;
+        if matches!(self.toks.get(at), Some(Token::Bang)) {
+            negated = true;
+            at = at.checked_sub(1)?;
+        }
+        if !matches!(self.toks.get(at), Some(Token::Lt { .. })) {
+            return None;
+        }
+        at = at.checked_sub(1)?;
+        if matches!(self.toks.get(at), Some(Token::Bang)) {
+            negated = true;
+            at = at.checked_sub(1)?;
+        }
+        if !matches!(
+            self.toks.get(at),
+            Some(Token::LBracket | Token::AmpAmp | Token::PipePipe)
+        ) {
+            return None;
+        }
+        let (mark, of) = if negated {
+            ("!", "the nodes without the trait")
+        } else {
+            ("", "the nodes with the trait")
+        };
+        Some(QuarbError::parse(format!(
+            "a trait is tested on its step and is no condition in brackets: \
+             '/*<{mark}{name}>' is {of} '{name}' (the trait's brackets follow the step's \
+             name, before any condition)"
+        )))
+    }
+
     /// A comparison (or chain) whose left side is already parsed —
     /// the topic, after a pipe that opens with the operator.
     fn pred_primary_from(&mut self, left: Operand) -> Result<PredExpr> {
@@ -11701,6 +12119,15 @@ impl Parser<'_> {
                 self.toks.get(self.pos - 1),
                 Some(Token::Pipe | Token::LParen | Token::LBracket)
             );
+        // `[<object>]`, `[!<object>]`: a trait written as a
+        // condition, told as that. It was read as the sibling step
+        // `<object` and a `>` glued to the bracket, and refused in
+        // the words of a comparison nobody wrote: "'>' glued to what
+        // follows is the sibling step; the comparison is spaced:
+        // '::x > 3'". (The review of 2026-12-17, syntax B15.)
+        if let Some(refusal) = self.trait_as_a_condition() {
+            return Err(refusal);
+        }
         // `::x!> 3`, `::x !>3` — a negated ordering that lacks a
         // space on one side: nothing else is written so after an
         // operand
@@ -11761,6 +12188,24 @@ impl Parser<'_> {
                         "'!= (/…/)' is retired: the pattern comparison is '!== (/…/)'",
                     ));
                 }
+                // `~(…)` was the regular expression literal until
+                // draft 166. At the right of a comparison it still
+                // parsed, as another query: `[::title == ~(Ham.*)]`
+                // read as `[::title == (~Ham.*)]`, the wildcard step
+                // over a name, and answered nothing with no word. It
+                // is refused there with the pointer, as the other
+                // retired spellings are (the user's ruling of
+                // 2026-12-22, IM110: "agreed, (a)").
+                (_, Some(Token::Tilde))
+                    if matches!(self.toks.get(self.pos + 1), Some(Token::LParen)) =>
+                {
+                    return Err(QuarbError::parse(
+                        "'~(…)' is the regular expression literal of old, which is retired: a \
+                         pattern is written with its own parentheses after '==' or '!==', \
+                         '== (/…/)'; a path that opens with the wildcard step stands in \
+                         parentheses there",
+                    ));
+                }
                 _ => {}
             }
             if matches!(op, CmpOp::Eq | CmpOp::Ne | CmpOp::Match | CmpOp::NotMatch)
@@ -11780,7 +12225,12 @@ impl Parser<'_> {
                     CmpOp::NotMatch => CmpOp::Ne,
                     op => op,
                 };
-                return Ok(PredExpr::Compare(left, op, right));
+                return Ok(PredExpr::Compare(
+                    left,
+                    op,
+                    right,
+                    crate::syntax::ast::Site::fresh(1),
+                ));
             }
             let right = self.additive()?;
             // A further operator continues a chain (spec: Chains in
@@ -11795,9 +12245,15 @@ impl Parser<'_> {
             if ops.len() == 1 {
                 let right = operands.pop().unwrap();
                 let left = operands.pop().unwrap();
-                return Ok(PredExpr::Compare(left, op, right));
+                return Ok(PredExpr::Compare(
+                    left,
+                    op,
+                    right,
+                    crate::syntax::ast::Site::fresh(1),
+                ));
             }
-            Ok(PredExpr::Chain(operands, ops))
+            let site = crate::syntax::ast::Site::fresh(ops.len());
+            Ok(PredExpr::Chain(operands, ops, site))
         } else {
             Ok(PredExpr::Truthy(left))
         }
@@ -11881,7 +12337,7 @@ impl Parser<'_> {
                     text,
                     quoted: false,
                     ..
-                }) => *glued || matches!(text.as_str(), "+" | "-" | "*" | "div" | "mod"),
+                }) => *glued || goes_on_as_arithmetic(text),
                 Some(Token::Name {
                     glued,
                     quoted: true,
@@ -12692,6 +13148,22 @@ impl Parser<'_> {
                 let text = text.clone();
                 self.pos += 1;
                 Some(Operand::Lit(Value::Str(text)))
+            } else if name == "--locale"
+                && let Some(Token::Name { text, .. }) = self.peek()
+                && !matches!(
+                    self.toks.get(self.pos + 1),
+                    Some(Token::LParen | Token::Pipe)
+                )
+            {
+                // A locale's tag reads bare, as it does in a
+                // command's option (`clean(--locale=hr)`): the line
+                // that tells of a table's texts advises
+                // `#(--locale=…)`, and the bare tag was refused
+                // there, "'hr' is not a command" (lang's use case of
+                // 2026-12-22).
+                let text = text.clone();
+                self.pos += 1;
+                Some(Operand::Lit(Value::Str(text)))
             } else if matches!(self.peek(), Some(Token::At))
                 && matches!(self.toks.get(self.pos + 1), Some(Token::LParen))
             {
@@ -12712,6 +13184,30 @@ impl Parser<'_> {
                 let row = self.record_row();
                 (self.in_option_value, self.option_value_from) = outer;
                 Some(Operand::Row(row?))
+            } else if matches!(name, "--index" | "-i")
+                && let Some(Token::Name {
+                    text,
+                    quoted: false,
+                    ..
+                }) = self.peek()
+                && text
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic() || c == '_')
+                && !matches!(text.as_str(), "null" | "true" | "false")
+                && matches!(
+                    self.toks.get(self.pos + 1),
+                    Some(Token::Semi | Token::Comma | Token::RParen)
+                )
+            {
+                // One column's name reads bare, as the header's names
+                // do: `#(--index=k)`. It was refused, "'k' is not a
+                // command; a bare word in a body names one", where
+                // `#(--index="k")` and `#(--index=@(k))` were taken
+                // (lang's use case of 2026-12-22).
+                let text = text.clone();
+                self.pos += 1;
+                Some(Operand::Lit(Value::Str(text)))
             } else if matches!(self.peek(), Some(Token::LParen)) && matches!(name, "--index" | "-i")
             {
                 // `-i=(:first; :second)` — the composite index, the
@@ -13053,8 +13549,19 @@ impl Parser<'_> {
                         return Err(QuarbError::parse(format!("'<{first}>': {why}")));
                     }
                     if matches!(self.peek(), Some(Token::Gt { .. })) {
+                        // (a word that has its underscore already is
+                        // told how a unit opens after it: the advice
+                        // to write the underscore gave '<__1/s>' for
+                        // '<_1/s>', a spelling that reads nowhere)
+                        let unit = if first.starts_with('_') {
+                            "after its underscore a unit opens with a name, '<_km/h>', or \
+                             with '1/' where it only divides, '<_1/s>'"
+                                .to_string()
+                        } else {
+                            format!("a unit is written with its underscore, '<_{first}>'")
+                        };
                         return Err(QuarbError::parse(format!(
-                            "'<{first}>' on a projector declares its type, and '{first}' is none; the types are {}; a unit is written with its underscore, '<_{first}>'; '<*>' declares nothing",
+                            "'<{first}>' on a projector declares its type, and '{first}' is none; the types are {}; {unit}; '<*>' declares nothing",
                             ColumnType::words().join(", ")
                         )));
                     }
@@ -13594,7 +14101,8 @@ impl Parser<'_> {
             self.pos += 1;
             let PredExpr::Truthy(scrutinee) = cond else {
                 return Err(QuarbError::parse(
-                    "the switch compares a VALUE: '(x ?= k ? r : else)'                      — a boolean condition belongs to the plain conditional",
+                    "the switch compares a VALUE: '(x ?= k ? r : else)' — a boolean condition \
+                     belongs to the plain conditional",
                 ));
             };
             // `true`/`false` as the scrutinee is a condition, and the
@@ -13782,6 +14290,9 @@ impl Parser<'_> {
                 pred @ Predicate::Expr(_) => Ok(Command::Select(pred)),
             };
         }
+        if let Some(command) = self.lone_agg_command() {
+            return Ok(command);
+        }
         match self.agg_sigil_command()? {
             Some(Command::AggPush { .. }) => {
                 return Err(QuarbError::parse(
@@ -13796,6 +14307,201 @@ impl Parser<'_> {
             return Err(refusal);
         }
         self.agg_call_command()
+    }
+
+    /// One command of the aggregation pipe written alone in a
+    /// parenthesis, `@| (count)`, `@| (sort_by(::pages))`: the command
+    /// itself, read by the bare form's own routine, so that the two
+    /// cannot differ (the user's ruling of 2026-12-23, L128: "there
+    /// should not be any difference between @| count and @| (count),
+    /// ever", and of the same evening: "I meant for a single simple
+    /// command like that, but with a whole pipeline - the subcontext
+    /// exists for a reason"). `None`, with nothing read, for any
+    /// other parenthesis, which stays the subcontext it is: one that
+    /// begins with an operand, a command that goes on inside it
+    /// (`(last | upper)`), an operator after the command inside
+    /// (`(count > 2)`) or after the parenthesis (`(count) ?? 0`), and
+    /// the call form, whose first operand is its input (`(sum(@_))`).
+    ///
+    /// Until 0.80 the parenthesis was an expression over the list of
+    /// the topics: `@| (last)` answered the last value on the first
+    /// node of the context, where `@| last` keeps the last thread,
+    /// and `@| (sort_by(::pages))` was refused, "sort_by needs
+    /// value-expression keys". The tree holds the command and no
+    /// parenthesis, so the query prints without it.
+    fn lone_agg_command(&mut self) -> Option<Command> {
+        if !matches!(self.peek(), Some(Token::LParen))
+            || !matches!(
+                self.toks.get(self.pos + 1),
+                Some(Token::Name { quoted: false, .. })
+            )
+        {
+            return None;
+        }
+        let open = self.checkpoint();
+        self.bump();
+        // (a call whose operands overflow the command's parameters is
+        // the call form, its first operand the input, `(sum(@_))`: an
+        // expression, as the aggregate push's body reads it)
+        let inner = self.checkpoint();
+        let call_form = match self.func_call() {
+            Ok(call) => {
+                let written = call
+                    .args
+                    .iter()
+                    .filter(|a| !matches!(a, Arg::Opt { .. }))
+                    .count();
+                crate::syntax::man::operand_bound(&call.name).is_some_and(|bound| written > bound)
+            }
+            Err(_) => true,
+        };
+        self.rewind(&inner);
+        if call_form {
+            self.rewind(&open);
+            return None;
+        }
+        let command = match self.agg_call_command() {
+            Ok(command)
+                if !matches!(command, Command::AggExpr(_))
+                    && matches!(self.peek(), Some(Token::RParen)) =>
+            {
+                command
+            }
+            _ => {
+                self.rewind(&open);
+                return None;
+            }
+        };
+        self.bump();
+        if self.head_expr_continues() {
+            self.rewind(&open);
+            return None;
+        }
+        Some(command)
+    }
+
+    /// A parenthesis after the aggregation pipe, `@| (min_by(::pages)
+    /// | ::title)`: a subcontext fed the context as a whole, or the
+    /// partition, as the body of the aggregate push is, `.s@(…)`, and
+    /// read by that body's own routine ([`Self::agg_push_body`]), so
+    /// that the two receive the same and answer the same (the user's
+    /// ruling of 2026-12-23, L128: "The parens is a subcontext, which
+    /// receives the same input and returns the same output"). `None`,
+    /// with nothing read, where that routine does not read the
+    /// parenthesis to its end, or an operator goes on after it: the
+    /// expression's own reading then, as before.
+    ///
+    /// Until 0.80 the parenthesis was read as an expression's
+    /// operand, where a command at its head is the list command of
+    /// its name: `@|{.::genre} (min_by(::pages) | ::title)` was
+    /// refused, "min_by needs value-expression keys", where
+    /// `.s@{.::genre}(min_by(::pages) | ::title)` files each genre's
+    /// shortest title.
+    fn agg_body_in_parens(&mut self) -> Option<Operand> {
+        if !matches!(self.peek(), Some(Token::LParen)) {
+            return None;
+        }
+        let open = self.checkpoint();
+        self.bump();
+        if !self.pipe_command_heads_body() {
+            self.rewind(&open);
+            return None;
+        }
+        let body = match self.agg_push_body() {
+            Ok(body) if matches!(self.peek(), Some(Token::RParen)) => body,
+            _ => {
+                self.rewind(&open);
+                return None;
+            }
+        };
+        self.bump();
+        if self.head_expr_continues() {
+            self.rewind(&open);
+            return None;
+        }
+        Some(body)
+    }
+
+    /// Whether a command of the pipe heads the body the parser stands
+    /// in, a call that has room for every operand written, `min_by(
+    /// ::pages) | ...`, `join("+")`: where the push's body reads the
+    /// command over the stream and an expression reads the list
+    /// command of its name, so where the two readings part. A body
+    /// that begins with an operand, and a call whose operands
+    /// overflow the command's parameters (the call form, `mean(:d) |
+    /// round(1)`, its first operand the input), are read alike by
+    /// both, and keep the expression's tree, which prints as it did.
+    fn pipe_command_heads_body(&mut self) -> bool {
+        let Some(Token::Name {
+            text,
+            quoted: false,
+            ..
+        }) = self.peek()
+        else {
+            return false;
+        };
+        if !matches!(self.toks.get(self.pos + 1), Some(Token::LParen))
+            || text == "q"
+            || !(crate::syntax::registry::spec(text).is_some()
+                || crate::syntax::registry::split_env(text).is_some())
+        {
+            return false;
+        }
+        let at = self.checkpoint();
+        let room = match self.func_call() {
+            Ok(call) => {
+                let written = call
+                    .args
+                    .iter()
+                    .filter(|a| !matches!(a, Arg::Opt { .. }))
+                    .count();
+                !crate::syntax::man::operand_bound(&call.name).is_some_and(|bound| written > bound)
+            }
+            Err(_) => false,
+        };
+        self.rewind(&at);
+        room
+    }
+
+    /// A parenthesis that is a field of the record or an item of the
+    /// list after the aggregation pipe, `@| %(s = (sort_by(::pages) |
+    /// first))`, `@| @((…))`: the subcontext of
+    /// [`Self::agg_body_in_parens`], read by the push's body's
+    /// routine, where it is the whole field or item. `None`, with
+    /// nothing read, where that routine does not read it to its end
+    /// or the value goes on after it. Until 0.80 it was refused as
+    /// the parenthesis after the pipe was, "sort_by needs
+    /// value-expression keys".
+    fn agg_item_in_parens(&mut self) -> Option<Operand> {
+        if !matches!(self.peek(), Some(Token::LParen)) {
+            return None;
+        }
+        let open = self.checkpoint();
+        let agg = std::mem::replace(&mut self.agg_items, false);
+        self.bump();
+        if !self.pipe_command_heads_body() {
+            self.agg_items = agg;
+            self.rewind(&open);
+            return None;
+        }
+        let body = self.agg_push_body();
+        self.agg_items = agg;
+        match body {
+            Ok(body)
+                if matches!(self.peek(), Some(Token::RParen))
+                    && matches!(
+                        self.toks.get(self.pos + 1),
+                        Some(Token::Comma | Token::Semi | Token::RParen)
+                    ) =>
+            {
+                self.bump();
+                Some(body)
+            }
+            _ => {
+                self.rewind(&open);
+                None
+            }
+        }
     }
 
     /// The command a call is after `@|`. An operator after it makes
@@ -13825,7 +14531,13 @@ impl Parser<'_> {
             || self.cmp_ahead()
             || matches!(
                 self.peek(),
-                Some(Token::Coalesce | Token::AmpAmp | Token::PipePipe | Token::QuestionEq)
+                Some(
+                    Token::Coalesce
+                        | Token::AmpAmp
+                        | Token::PipePipe
+                        | Token::QuestionEq
+                        | Token::Question { .. }
+                )
             )
             || self.peek_word(AND_WORDS)
             || self.peek_word(OR_WORDS)
@@ -13921,8 +14633,13 @@ impl Parser<'_> {
                     false
                 };
                 if matches!(self.peek(), Some(Token::LParen)) {
-                    // (the record stands in head position)
-                    let call = self.record_args_in(!enriched)?;
+                    // (the record stands in head position; a
+                    // parenthesis that is one of its fields is read
+                    // as the aggregate push reads its body)
+                    let outer = std::mem::replace(&mut self.agg_items, true);
+                    let call = self.record_args_in(!enriched);
+                    self.agg_items = outer;
+                    let call = call?;
                     // `@| %(v = $_) ++ %(w = 1)` — the constructor
                     // heads an expression over the context.
                     if !enriched && self.expr_continues() {
@@ -14171,7 +14888,13 @@ impl Parser<'_> {
         let (first, second) = (opening.next(), opening.next());
         let regula = first == Some('.')
             && match second {
-                Some(c) if c.is_alphabetic() || matches!(c, '_' | '"' | '\'') => true,
+                // a name, a private one among them: `${.&t}` spliced
+                // the text of the dot, the private mark and `t`,
+                // where the deprecation of `${$.&t}` and the printer
+                // of a quarq both write that spelling (the review of
+                // 2026-12-17, syntax B2)
+                _ if lexer::opens_regula_name(second, opening.next()) => true,
+                Some('"' | '\'') => true,
                 // by ordinal: the digits alone
                 Some(c) if c.is_ascii_digit() => head[1..].chars().all(|c| c.is_ascii_digit()),
                 // the dot alone: the top regula (the user's ruling
@@ -14377,9 +15100,9 @@ impl Parser<'_> {
         let mut depth = 0i32;
         for t in &self.toks[self.option_value_from.min(self.pos)..self.pos] {
             match t {
-                Token::LParen | Token::LBracket | Token::MarkOpen | Token::IdAnchorOpen => {
-                    depth += 1
-                }
+                Token::LParen | Token::LBracket | Token::MarkOpen => depth += 1,
+                // (the id anchor closes with two)
+                Token::IdAnchorOpen => depth += 2,
                 Token::RParen | Token::RBracket => depth -= 1,
                 _ => {}
             }
@@ -14752,6 +15475,9 @@ impl Parser<'_> {
                         // quantifier as one after a pipe does:
                         // `q(.t(1){3} | $.t)` was "expected ')' to
                         // close the quarq")
+                        // (the body's mode is unknown here: a value
+                        // may stand, and `q(/ 2)` divides it)
+                        self.slash_divides = true;
                         let item = self.pipe_item(PipeMode::Nav)?;
                         commands.extend(self.selector_pushes_first()?);
                         commands.push(self.quantified_push(item)?);
@@ -15116,9 +15842,20 @@ impl Parser<'_> {
                             Some(Token::LParen)
                         )
                     );
+                // (a command's name may hold a hyphen, `row-to-header`,
+                // which no plain word does: the registry is asked for
+                // such a name. The word test alone was asked, so the
+                // two commands so named answered their own name as a
+                // text at the head of a field, an item or a body,
+                // where "the head of each field and of each item is
+                // head position, as if the command there stood right
+                // after the pipe the constructor follows" (spec: The
+                // Structured Command). The review of 2026-12-17,
+                // commands-stdlib B7.)
                 if !*quoted
                     && (self.arg_depth == 0 || prefixed_call)
-                    && is_word(text)
+                    && (is_word(text)
+                        || (text.contains('-') && crate::syntax::registry::spec(text).is_some()))
                     && matches!(value, Value::Str(_))
                 {
                     let in_head = self.head_here();
@@ -15937,8 +16674,14 @@ impl Parser<'_> {
             )));
         }
         self.pos += 1;
-        if matches!(self.peek(), Some(Token::Amp | Token::Expansion(_)))
-            || self.lone_param_ahead().is_some()
+        // `|{:k} &$,q`: a held quarq recalled after the selector is
+        // the command, read as the recall in parentheses (the user's
+        // ruling of 2026-12-18, AS162). A fragment, an expansion and
+        // a parameter stay refused.
+        let held = self.held_recall_ahead();
+        if !held
+            && (matches!(self.peek(), Some(Token::Amp | Token::Expansion(_)))
+                || self.lone_param_ahead().is_some())
         {
             return Err(QuarbError::parse(
                 "the fold's selector takes a command written out (|{:k} count); a fragment, \
@@ -15958,7 +16701,13 @@ impl Parser<'_> {
             )));
         }
         self.before_pipe = None;
-        let command = self.pipe_item(PipeMode::Value)?;
+        let command = if held {
+            // (the recall alone: an operator after it takes the
+            // parentheses written, `|{:k} (&$,q) + 1`)
+            Command::Expr(self.fragment_operand()?)
+        } else {
+            self.pipe_item(PipeMode::Value)?
+        };
         if matches!(
             command,
             Command::Push(_)
@@ -15971,7 +16720,7 @@ impl Parser<'_> {
                 | Command::SessionPush(_)
         ) {
             return Err(QuarbError::parse(format!(
-                "the fold over the rows binds its command's answers into one table, and a \
+                "the fold over the rows binds its command's results into one table, and a \
                  push answers nothing: push the table after the fold, 't |{{{}}} count | .n'",
                 text.trim()
             )));
@@ -16159,6 +16908,14 @@ impl Parser<'_> {
             ));
         };
         Ok(reg)
+    }
+
+    /// Whether a held quarq's recall stands next, `&$.q`, `&$,q`:
+    /// the ampersand that a `$` follows, where a fragment's is
+    /// followed by its name.
+    fn held_recall_ahead(&self) -> bool {
+        matches!(self.peek(), Some(Token::Amp))
+            && matches!(self.toks.get(self.pos + 1), Some(Token::Dollar))
     }
 
     fn splice_register(&mut self) -> Result<RegRef> {
@@ -16894,7 +17651,7 @@ impl Parser<'_> {
         }
         let start = self.checkpoint();
         self.pos += 1; // consume '<'
-        let Some(expr) = self.trait_or() else {
+        let Some(expr) = self.trait_or()? else {
             self.rewind(&start);
             return Ok(None);
         };
@@ -16906,41 +17663,67 @@ impl Parser<'_> {
         trait_cnf(expr).map(Some)
     }
 
-    // The trait algebra takes the boolean words too (`<admin and
-    // not banned>`, and their spellings in the family's languages):
+    // The trait algebra takes the boolean words too (`<admin .and.
+    // .not. banned>`, and their spellings in the family's languages):
     // a word in operator position is the operator; a lone word is
     // still a trait name.
-    fn trait_or(&mut self) -> Option<TExpr> {
-        let mut left = self.trait_and()?;
+    //
+    // The descent is bounded as every other is: each `!`, `.not.` and
+    // `(` is one level of nesting ([`Parser::nested`], the bound of
+    // `MAX_NEST`). The tree is walked by recursion when it is
+    // normalized and when it is dropped, and it is as deep as the
+    // filter is NESTED and no deeper: a chain of `||` or of `&&` is
+    // one node that holds its operands ([`TExpr`]), whatever its
+    // length, so a chain needs no bound of its own. (The bound was
+    // not asked here: 60,000 `!` in a trait filter, or 30,000 `(`,
+    // ended the process on a stack overflow. And a chain was a tree
+    // as deep as it was long: some thousands of names joined by
+    // `||` ended it the same way.)
+    // `Ok(None)` is what is no trait filter, for the caller to read
+    // another way; a filter past the bound is the parse error.
+    fn trait_or(&mut self) -> Result<Option<TExpr>> {
+        let Some(first) = self.trait_and()? else {
+            return Ok(None);
+        };
+        let mut operands = vec![first];
         while matches!(self.peek(), Some(Token::PipePipe)) || self.eat_word_if_followed(OR_WORDS) {
             if matches!(self.peek(), Some(Token::PipePipe)) {
                 self.pos += 1;
             }
-            let right = self.trait_and()?;
-            left = TExpr::Or(Box::new(left), Box::new(right));
+            let Some(right) = self.trait_and()? else {
+                return Ok(None);
+            };
+            operands.push(right);
         }
-        Some(left)
+        Ok(Some(TExpr::chain(operands, TExpr::Or)))
     }
 
-    fn trait_and(&mut self) -> Option<TExpr> {
-        let mut left = self.trait_not()?;
+    fn trait_and(&mut self) -> Result<Option<TExpr>> {
+        let Some(first) = self.trait_not()? else {
+            return Ok(None);
+        };
+        let mut operands = vec![first];
         while matches!(self.peek(), Some(Token::AmpAmp)) || self.eat_word_if_followed(AND_WORDS) {
             if matches!(self.peek(), Some(Token::AmpAmp)) {
                 self.pos += 1;
             }
-            let right = self.trait_not()?;
-            left = TExpr::And(Box::new(left), Box::new(right));
+            let Some(right) = self.trait_not()? else {
+                return Ok(None);
+            };
+            operands.push(right);
         }
-        Some(left)
+        Ok(Some(TExpr::chain(operands, TExpr::And)))
     }
 
-    fn trait_not(&mut self) -> Option<TExpr> {
+    fn trait_not(&mut self) -> Result<Option<TExpr>> {
         if matches!(self.peek(), Some(Token::Bang)) {
             self.pos += 1;
-            return Some(TExpr::Not(Box::new(self.trait_not()?)));
+            let inner = self.nested(Self::trait_not)?;
+            return Ok(inner.map(|e| TExpr::Not(Box::new(e))));
         }
         if self.eat_word_if_followed(NOT_WORDS) {
-            return Some(TExpr::Not(Box::new(self.trait_not()?)));
+            let inner = self.nested(Self::trait_not)?;
+            return Ok(inner.map(|e| TExpr::Not(Box::new(e))));
         }
         match self.peek() {
             Some(Token::Name { text, .. }) => {
@@ -16972,18 +17755,20 @@ impl Parser<'_> {
                         _ => break,
                     }
                 }
-                Some(TExpr::Has(name))
+                Ok(Some(TExpr::Has(name)))
             }
             Some(Token::LParen) => {
                 self.pos += 1;
-                let inner = self.trait_or()?;
+                let Some(inner) = self.nested(Self::trait_or)? else {
+                    return Ok(None);
+                };
                 if !matches!(self.peek(), Some(Token::RParen)) {
-                    return None;
+                    return Ok(None);
                 }
                 self.pos += 1;
-                Some(inner)
+                Ok(Some(inner))
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -17279,10 +18064,52 @@ fn range_head(text: &str) -> Option<(i64, Vec<String>)> {
     Some((from, parts))
 }
 
+/// Whether a value may stand after `commands`, read from the mode
+/// `entry`, where the static mode says navigation: a push returns
+/// the mode to navigation and leaves the topic, so a value that
+/// stood before a run of pushes stands after it (`/*::n | .x | / 2`),
+/// a filter or a pick between them or not. `assumed`: the commands
+/// are a body's whose mode is unknown, where a value may stand from
+/// the start. A node with nothing projected has none, whatever is
+/// pushed on it (`/books/1 | .n(::x) | / 2`), and a step leaves none.
+fn value_may_stand(commands: &[Command], entry: PipeMode, assumed: bool) -> bool {
+    let (mut mode, mut stands) = (entry, assumed);
+    for command in commands {
+        stands = match command {
+            Command::Push(_)
+            | Command::ExprPush { .. }
+            | Command::RecordPush { .. }
+            | Command::FieldsPush => stands || matches!(mode, PipeMode::Value),
+            // (the mode is kept, and what stands with it)
+            Command::Filter(_)
+            | Command::Select(_)
+            | Command::AggPush { .. }
+            | Command::SessionPush(_)
+            | Command::Param { .. }
+            | Command::Hole { .. } => stands,
+            _ => false,
+        };
+        mode = command_mode_out(command, mode);
+    }
+    stands
+}
+
 /// The arithmetic operator a bare word spells, for the operator in
 /// after a pipe.
 fn arith_word(text: &str) -> Option<ArithOp> {
     ArithOp::from_symbol(text)
+}
+
+/// Whether a bare word after a complete operand goes on as an
+/// expression of the additive level: an arithmetic operator, by the
+/// one table of them, or a concatenation. (Four places each kept a
+/// list by hand, and each lacked some: the monus `-.` and the matrix
+/// product `x` were trailing input after a path, `idiv` closed no
+/// predicate after a text under `==`, and a concatenation there was
+/// a parse error where `=` read it. The review of 2026-12-17, syntax
+/// W2.)
+fn goes_on_as_arithmetic(text: &str) -> bool {
+    arith_word(text).is_some() || matches!(text, "++" | "+@+")
 }
 
 /// The marks a name algebra's designators carry through the CNF
@@ -17293,12 +18120,24 @@ const REGEX_MARK: char = '\u{1}';
 const QUOTED_MARK: char = '\u{2}';
 
 /// A trait boolean expression, as parsed; normalized to CNF
-/// before it leaves the parser.
+/// before it leaves the parser. A chain of one connective is one
+/// node that holds its operands in their order, so the tree's depth
+/// is the filter's nesting and never a chain's length.
 enum TExpr {
     Has(String),
     Not(Box<TExpr>),
-    And(Box<TExpr>, Box<TExpr>),
-    Or(Box<TExpr>, Box<TExpr>),
+    And(Vec<TExpr>),
+    Or(Vec<TExpr>),
+}
+
+impl TExpr {
+    /// The operands of one chain as its node: one operand is itself.
+    fn chain(mut operands: Vec<TExpr>, of: fn(Vec<TExpr>) -> TExpr) -> TExpr {
+        if operands.len() == 1 {
+            return operands.remove(0);
+        }
+        of(operands)
+    }
 }
 
 /// The clause count past which CNF conversion refuses: distributing
@@ -17306,6 +18145,17 @@ enum TExpr {
 /// few dozen OR'd conjunct pairs would otherwise hang the parse.
 /// Real filters produce a handful of clauses.
 const MAX_TRAIT_CLAUSES: usize = 512;
+
+/// The names past which CNF conversion refuses, counted where
+/// distribution writes a name again: [`MAX_TRAIT_CLAUSES`] clauses
+/// of as many names. A filter as it is written copies none, however
+/// long its chains are.
+///
+/// (The clauses alone were counted. `(a1 && … && a512) || t1 || … ||
+/// tN` is 512 clauses whatever N is, and each takes the N names: a
+/// query of a megabyte wrote fifty million of them. The cloud
+/// review of 2026-12-18.)
+const MAX_TRAIT_NAMES: usize = MAX_TRAIT_CLAUSES * MAX_TRAIT_CLAUSES;
 
 /// Normalize a trait expression to CNF: one clause per conjunct,
 /// each a disjunction of literals (`name` / `!name`). This is what
@@ -17316,20 +18166,20 @@ fn trait_cnf(e: TExpr) -> Result<Vec<TraitClause>> {
     fn nnf(e: TExpr, neg: bool) -> TExpr {
         match e {
             TExpr::Not(inner) => nnf(*inner, !neg),
-            TExpr::And(a, b) => {
-                let (a, b) = (Box::new(nnf(*a, neg)), Box::new(nnf(*b, neg)));
+            TExpr::And(operands) => {
+                let operands = operands.into_iter().map(|e| nnf(e, neg)).collect();
                 if neg {
-                    TExpr::Or(a, b)
+                    TExpr::Or(operands)
                 } else {
-                    TExpr::And(a, b)
+                    TExpr::And(operands)
                 }
             }
-            TExpr::Or(a, b) => {
-                let (a, b) = (Box::new(nnf(*a, neg)), Box::new(nnf(*b, neg)));
+            TExpr::Or(operands) => {
+                let operands = operands.into_iter().map(|e| nnf(e, neg)).collect();
                 if neg {
-                    TExpr::And(a, b)
+                    TExpr::And(operands)
                 } else {
-                    TExpr::Or(a, b)
+                    TExpr::Or(operands)
                 }
             }
             TExpr::Has(n) => {
@@ -17341,38 +18191,103 @@ fn trait_cnf(e: TExpr) -> Result<Vec<TraitClause>> {
             }
         }
     }
-    // Then distribute OR over AND, refusing past the clause budget.
-    fn clauses(e: TExpr) -> Result<Vec<Vec<String>>> {
-        let out = match e {
-            TExpr::Has(n) => vec![vec![n]],
-            TExpr::And(a, b) => {
-                let mut out = clauses(*a)?;
-                out.extend(clauses(*b)?);
-                out
-            }
-            TExpr::Or(a, b) => {
-                let (ca, cb) = (clauses(*a)?, clauses(*b)?);
-                let mut out = Vec::with_capacity(ca.len().saturating_mul(cb.len()));
-                for x in &ca {
-                    for y in &cb {
-                        let mut alt = x.clone();
-                        alt.extend(y.iter().cloned());
-                        out.push(alt);
-                    }
-                }
-                out
-            }
-            TExpr::Not(_) => unreachable!("nnf removed compound negation"),
-        };
-        if out.len() > MAX_TRAIT_CLAUSES {
+    // Then distribute OR over AND, refusing past the two budgets.
+    // A chain is folded from its left, one operand at a time, and
+    // the budgets are asked at each, BEFORE its clauses are written:
+    // the clauses and their order are the ones the chain read as a
+    // tree of pairs gave.
+    fn within(clauses: usize) -> Result<()> {
+        if clauses > MAX_TRAIT_CLAUSES {
             return Err(QuarbError::parse(format!(
                 "trait filter too complex: its normal form exceeds \
                  {MAX_TRAIT_CLAUSES} clauses"
             )));
         }
-        Ok(out)
+        Ok(())
     }
-    Ok(clauses(nnf(e, false))?
+    // `more` names written again by one distribution, of the
+    // `copied` the filter has written so far.
+    fn copying(copied: &mut usize, more: usize) -> Result<()> {
+        *copied = copied.saturating_add(more);
+        if *copied > MAX_TRAIT_NAMES {
+            return Err(QuarbError::parse(format!(
+                "trait filter too complex: its normal form writes a name again \
+                 more than {MAX_TRAIT_NAMES} times"
+            )));
+        }
+        Ok(())
+    }
+    fn clauses(e: TExpr, copied: &mut usize) -> Result<Vec<Vec<String>>> {
+        match e {
+            TExpr::Has(n) => Ok(vec![vec![n]]),
+            TExpr::And(operands) => {
+                let mut out: Vec<Vec<String>> = Vec::new();
+                for e in operands {
+                    out.extend(clauses(e, copied)?);
+                    within(out.len())?;
+                }
+                Ok(out)
+            }
+            TExpr::Or(operands) => {
+                let mut operands = operands.into_iter();
+                let mut out = match operands.next() {
+                    Some(first) => clauses(first, copied)?,
+                    None => Vec::new(),
+                };
+                for e in operands {
+                    let mut next = clauses(e, copied)?;
+                    let names =
+                        |clauses: &[Vec<String>]| -> usize { clauses.iter().map(Vec::len).sum() };
+                    out = if next.len() == 1 {
+                        // one clause more on the right: each clause
+                        // so far takes its literals. The last takes
+                        // them themselves, so one clause of names,
+                        // a chain as it is written, copies nothing
+                        // and is read in time linear in its length.
+                        let one = next.pop().unwrap_or_default();
+                        copying(
+                            copied,
+                            out.len().saturating_sub(1).saturating_mul(one.len()),
+                        )?;
+                        let last = out.len().saturating_sub(1);
+                        for x in &mut out[..last] {
+                            x.extend(one.iter().cloned());
+                        }
+                        if let Some(x) = out.last_mut() {
+                            x.extend(one);
+                        }
+                        out
+                    } else {
+                        // every clause on the left beside every one
+                        // on the right: asked of the budgets first
+                        let made = out.len().saturating_mul(next.len());
+                        within(made)?;
+                        let written = names(&out)
+                            .saturating_mul(next.len())
+                            .saturating_add(names(&next).saturating_mul(out.len()));
+                        copying(
+                            copied,
+                            written.saturating_sub(names(&out).saturating_add(names(&next))),
+                        )?;
+                        let mut crossed = Vec::with_capacity(made);
+                        for x in &out {
+                            for y in &next {
+                                let mut alt = x.clone();
+                                alt.extend(y.iter().cloned());
+                                crossed.push(alt);
+                            }
+                        }
+                        crossed
+                    };
+                    within(out.len())?;
+                }
+                Ok(out)
+            }
+            TExpr::Not(_) => unreachable!("nnf removed compound negation"),
+        }
+    }
+    let mut copied = 0;
+    Ok(clauses(nnf(e, false), &mut copied)?
         .into_iter()
         .map(|alts| TraitClause { alts })
         .collect())
@@ -17500,8 +18415,8 @@ fn no_such_command_text(name: &str, agg_only: bool) -> String {
 /// The refusal of `@| shift`, with the push that reads the same
 /// neighbour and the command that stays.
 const SHIFT_RETIRED: &str = "'@| shift' is retired: the windowed push with a single offset \
-     reads a thread's neighbour, '| .name@[-1]($_)' for the thread before, and files its \
-     topic under the name on each thread, null at the edge; by a key, '| .k(key) | \
+     reads a thread's neighbour, '| .name@[-1]($_)' for the thread before, and pushes its \
+     topic under the name into each thread's capsa, null at the edge; by a key, '| .k(key) | \
      .name@{.k}[-1]($_)'. A list is shifted by '| shift(n)'";
 
 /// An `@|` command: the name must be an aggregate (any family), and
@@ -18222,6 +19137,16 @@ fn func_command_at(mut call: FnCall, nested: bool) -> Result<Command> {
     } else {
         call.clone()
     };
+    // The columns `csv` and `pretty` name are names after the plain
+    // pipe as after `@|` (spec: named columns, "a bare name being a
+    // string as in operand position"). (An operand that is no name
+    // was dropped in silence here and every column printed: `|
+    // pretty(:b)` drew the whole table, where `@| pretty(:b)` is
+    // refused when the query is read. The review of 2026-12-17,
+    // commands-stdlib W5.)
+    if matches!(call.name.as_str(), "csv" | "pretty") {
+        validate_window_shift(&shaped)?;
+    }
     match spec.map(|s| s.check) {
         Some(Check::Keyed) => validate_keyed(&shaped)?,
         _ => validate_record(&shaped)?,
@@ -18241,6 +19166,8 @@ fn validate_record(call: &FnCall) -> Result<()> {
             [Arg::Lit(v)]
                 if crate::value::encoding::is_decodable(&v.to_string())
                     || crate::value::encoding::is_structured_format(&v.to_string())
+                    // a provenance string, read into its entries
+                    || v.to_string() == "provenance"
                     // a character encoding's name: what a bytes
                     // value spells in it (spec: Bytes)
                     || crate::value::encoding::encoding_for_label(&v.to_string()).is_some() =>
@@ -18251,7 +19178,7 @@ fn validate_record(call: &FnCall) -> Result<()> {
                 return Err(QuarbError::parse(format!(
                     "decode: '{}' is not a decodable format \
                      (base64, base64url, base32, crockford32, hex, \
-                      json, yaml, toml, xml) and no character encoding \
+                      json, yaml, toml, xml, provenance) and no character encoding \
                       (utf-8, windows-1251, …)",
                     v
                 )));
@@ -18634,6 +19561,19 @@ pub(crate) fn fraction_refusal(call: &FnCall) -> Option<String> {
     None
 }
 
+/// The refusal of a data-aware macro in a query that opens with an
+/// expression head (spec: data-aware macros, "an expansion in it has
+/// no dataset to mount: a data-aware macro invoked in such a query
+/// is refused"; the user's ruling of 2026-12-22, such a query "sees
+/// no source").
+fn head_refuses_data_macro(name: &str) -> QuarbError {
+    QuarbError::parse(format!(
+        "'&{name}!' is a data-aware macro, whose expansion reads the dataset, and a query that \
+         opens with an expression head, '= ...', reads no source: open the query at the root, \
+         '^ | ...', or with its path"
+    ))
+}
+
 /// What is wrong with a value where a whole number is expected, the
 /// value named: "2.5 has a fraction", "-1 is below zero", "\"x\" is
 /// no number".
@@ -18855,7 +19795,7 @@ fn validate_window_shift(call: &FnCall) -> Result<()> {
         // signature where the call is read: `@| pretty(--precision=1)`
         // was refused here as no column name, the option the plain
         // pipe takes.)
-        "csv" | "table" | "pretty" => {
+        "csv" | "pretty" => {
             if call.args.iter().all(|a| {
                 matches!(a, Arg::Lit(Value::Str(_)) | Arg::Opt { .. })
                     || matches!(a, Arg::Named { name, .. } if name == "delimiter")
@@ -19182,8 +20122,12 @@ pub(crate) fn literal_value(
     // Quantities), read with the source's units; a pure-time unit
     // is a Duration; a unit nothing reads leaves the text.
     if crate::syntax::lexer::is_quantity_head(text) {
+        // (the magnitude's groups are the number's own spelling:
+        // `1_000_km` is read as `1000_km` and prints so)
+        let plain = crate::syntax::lexer::ungrouped(text);
+        let read = plain.as_deref().unwrap_or(text);
         if let Some((value, base, wv, wu)) =
-            crate::value::quantity::parse_unit_text_with(text, scale)
+            crate::value::quantity::parse_unit_text_with(read, scale)
         {
             return Value::Quantity {
                 value,
@@ -19192,7 +20136,7 @@ pub(crate) fn literal_value(
                 glued: false,
             };
         }
-        let glued = text.replacen('_', "", 1);
+        let glued = read.replacen('_', "", 1);
         if let Some((secs, nanos)) = Value::Str(glued.clone())
             .durational_reading()
             .or_else(|| crate::temporal::span_from_units(&glued, scale))
@@ -19280,15 +20224,19 @@ pub(crate) fn literal_value(
     // table alone is asked, never `scale`.
     if text.starts_with(|c: char| c.is_ascii_digit()) && !text.contains(|c: char| c.is_whitespace())
     {
+        // (its magnitude is a number as the query writes numbers,
+        // groups and all: `1_000km` is the thousand kilometres. It
+        // was a text. Fix F42.)
+        let plain = crate::syntax::lexer::ungrouped(text);
+        let read = plain.as_deref().unwrap_or(text);
         if let Some((value, base, wv, wu)) =
-            crate::value::quantity::parse_unit_text_with(text, &|e| {
+            crate::value::quantity::parse_unit_text_with(read, &|e| {
                 crate::value::quantity::scale_expr(e)
             })
-            // (a calendar offset is a whole number of months or
-            // years: `1.5y` makes no literal and stays the text)
-            .filter(|(_, base, wv, _)| {
-                base != crate::value::quantity::CALENDAR_BASE || wv.fract() == 0.0
-            })
+        // (a fraction glued to `y` or `mo` is the quantity too, as
+        // every built-in unit glues one: `1.5y` is `1.5_y`, the user's
+        // ruling of 2026-12-22, L96, "those should behave
+        // identically". It made no literal and stayed the text.)
         {
             return Value::Quantity {
                 value,
@@ -19875,11 +20823,19 @@ fn subst_pred_expr(e: &mut PredExpr, map: &Subst<'_>) {
             subst_pred_expr(b, map);
         }
         PredExpr::Not(a) => subst_pred_expr(a, map),
-        PredExpr::Compare(l, _, r) => {
+        // A body filled for one call is a comparison of its own, as
+        // it is written with what the call gave it: it takes a place
+        // of its own, where two calls of one definition would be told
+        // as one comparison.
+        PredExpr::Compare(l, _, r, site) => {
+            *site = crate::syntax::ast::Site::fresh(1);
             subst_operand(l, map);
             subst_operand(r, map);
         }
-        PredExpr::Chain(operands, _) => operands.iter_mut().for_each(|o| subst_operand(o, map)),
+        PredExpr::Chain(operands, ops, site) => {
+            *site = crate::syntax::ast::Site::fresh(ops.len());
+            operands.iter_mut().for_each(|o| subst_operand(o, map))
+        }
         PredExpr::Truthy(o) => subst_operand(o, map),
     }
 }
@@ -20321,12 +21277,20 @@ fn subst_operand(o: &mut Operand, map: &Subst<'_>) {
             subst_operand(base, map);
             match shape {
                 ProjShape::Value(v) | ProjShape::Key { key: v, .. } => subst_operand(v, map),
-                ProjShape::Columns { items, index, .. } => {
+                ProjShape::Columns {
+                    items,
+                    index,
+                    casts,
+                    autoindex: _,
+                } => {
                     for (_, item) in items {
                         subst_operand(item, map);
                     }
                     if let Some(i) = index {
                         subst_operand(i, map);
+                    }
+                    for c in casts {
+                        subst_operand(c, map);
                     }
                 }
             }
@@ -21346,14 +22310,20 @@ pub(crate) fn fold_record(args: &[Arg]) -> Option<Value> {
 /// operands and its options, which the command applies to the
 /// members of its input.
 fn bare_read_in_head(op: &Operand, no_topic: bool) -> Option<String> {
+    // (a level of this walk has the room every level of the parser
+    // has, as a level of `head_projections`)
+    grow_stack(|| bare_read_in_head_here(op, no_topic))
+}
+
+fn bare_read_in_head_here(op: &Operand, no_topic: bool) -> Option<String> {
     use crate::syntax::ast::{Anchor, TableRow};
     let it = |o: &Operand| bare_read_in_head(o, no_topic);
     let written = || Some(crate::syntax::unparse::operand(op));
     fn in_condition(e: &PredExpr, no_topic: bool) -> Option<String> {
         let it = |o: &Operand| bare_read_in_head(o, no_topic);
         match e {
-            PredExpr::Compare(l, _, r) => it(l).or_else(|| it(r)),
-            PredExpr::Chain(operands, _) => operands.iter().find_map(it),
+            PredExpr::Compare(l, _, r, _) => it(l).or_else(|| it(r)),
+            PredExpr::Chain(operands, _, _) => operands.iter().find_map(it),
             PredExpr::And(a, b) | PredExpr::Or(a, b) => {
                 in_condition(a, no_topic).or_else(|| in_condition(b, no_topic))
             }
@@ -21554,7 +22524,26 @@ fn path_projections(op: &mut Operand) {
     }
 }
 
+/// The projectors a head's expression spells, each replaced by its
+/// value. A walk of the whole expression, and a level of it has the
+/// room every level of the parser has ([`grow_stack`]): a chain
+/// nested in a chain is a tree as deep as their product, far past
+/// what either bound allows alone. (This walk ran on the thread's
+/// own stack. `= (((1 + 1 + …) + 1 + …) + 1 + …)`, ten levels of
+/// 4,900 operands each, ended a session of the release build on a
+/// stack overflow in this walk, and two such levels a debug build.
+/// The lead the review of 2026-12-17 left under syntax B6.)
+///
+/// What this does not close: the tree itself is as deep as that
+/// product, and no single bound holds it. Every other walk of it
+/// that grows no stack, and the tree's own clone and drop, meet the
+/// same depth further on. That wants one bound on the depth of the
+/// tree, which is a refusal nobody has ruled (the ledger's fix F14).
 fn head_projections(op: &mut Operand) {
+    grow_stack(|| head_projections_here(op))
+}
+
+fn head_projections_here(op: &mut Operand) {
     use crate::syntax::ast::{Anchor, Projection, TableRow};
     if let Operand::Typed { inner, typing } = op {
         let typing = typing.clone();
@@ -21644,9 +22633,32 @@ fn head_projections(op: &mut Operand) {
 /// Whether an operand looks at no node: literals and registers
 /// alone, lists and arithmetic of them (spec: Ordinal Predicates —
 /// such brackets are positional).
+///
+/// A bracket picks by ordinal by the VALUE of such a content, in
+/// whatever form it is written (the user's ruling of 2026-12-21,
+/// IM50, on his ruling of 2026-11-24, "no number is a truth test
+/// there"; spec: the step's brackets and Indexing a Value, lang dev
+/// 40dcc137): a regula's field, a null default and a conditional
+/// read nothing of what the bracket judges either. They were no
+/// such content, so `$_[$.k ?? 2]` and `$_[(1 = 1 ? 2 : 3)]` were
+/// judged for their truth on every item and kept all of them, and
+/// `$_[$.a:n + 1]` was refused as arithmetic on what the brackets
+/// judge.
 pub(crate) fn node_free(op: &Operand) -> bool {
     match op {
         Operand::Lit(_) | Operand::Recall(_) => true,
+        // a field of what a regula holds (`$.a:n`); the bare `:n`
+        // reads the item's own
+        Operand::Field {
+            base, bare: false, ..
+        } => node_free(base),
+        // `a ?? b`, `(c ? a : b)` and a part in parentheses, of
+        // parts that look at no node
+        Operand::Coalesce { left, right } => node_free(left) && node_free(right),
+        Operand::Cond { cond, then, other } => {
+            condition_node_free(cond) && node_free(then) && node_free(other)
+        }
+        Operand::Group(inner) => condition_node_free(inner),
         // a count of the context is a number of what stands around
         // the brackets, as a register is: `@| [$NTHREADS]` is the
         // last thread, `@_[$NTHREADS]` the last topic
@@ -21663,6 +22675,20 @@ pub(crate) fn node_free(op: &Operand) -> bool {
             .flatten()
             .all(|bound| node_free(bound)),
         _ => false,
+    }
+}
+
+/// [`node_free`] of a condition: every operand it compares or reads
+/// for its truth looks at no node.
+fn condition_node_free(e: &PredExpr) -> bool {
+    match e {
+        PredExpr::Or(a, b) | PredExpr::And(a, b) => {
+            condition_node_free(a) && condition_node_free(b)
+        }
+        PredExpr::Not(a) => condition_node_free(a),
+        PredExpr::Compare(l, _, r, _) => node_free(l) && node_free(r),
+        PredExpr::Chain(operands, _, _) => operands.iter().all(node_free),
+        PredExpr::Truthy(o) => node_free(o),
     }
 }
 
@@ -22387,6 +23413,195 @@ mod tests {
         let ok = format!("{}::x{}", "(".repeat(20), ")".repeat(20));
         let toks = lexer::lex(&format!("//a[{ok}]")).unwrap();
         assert!(parse(&toks).is_ok());
+    }
+
+    /// A trait filter's descent is bounded as every other: a run of
+    /// `!`, of `.not.`, of `(` is refused past the nesting bound.
+    /// (60,000 `!` and 30,000 `(` each ended the process on a stack
+    /// overflow: the review of 2026-12-17, syntax B6.) And the name
+    /// algebra's, which is read the same way and asked no bound
+    /// either.
+    #[test]
+    fn a_trait_filter_and_a_name_algebra_are_bounded_in_depth() {
+        for run in [
+            "!".repeat(60_000),
+            "! ".repeat(60_000),
+            "(".repeat(30_000),
+            ".not. ".repeat(20_000),
+        ] {
+            let toks = lexer::lex(&format!("//*<{run}a>")).unwrap();
+            let e = parse(&toks).expect_err("a bound").to_string();
+            assert!(e.contains("nested more than"), "trait: {e}");
+        }
+        for run in [
+            "! ".repeat(60_000),
+            ".not. ".repeat(20_000),
+            format!("a && {}", "(".repeat(30_000)),
+        ] {
+            let toks = lexer::lex(&format!("/({run}b)")).unwrap();
+            let e = parse(&toks).expect_err("a bound").to_string();
+            assert!(e.contains("nested more than"), "names: {e}");
+        }
+        // what a person writes is read as before
+        for q in [
+            "//*<!a>",
+            "//*<!!a>",
+            "//*<.not. (a .or. !b)>",
+            "//*<((a .and. b) || d)>",
+            "/(*.rs && !test_*)",
+            "/(a || (b && !(c || d)))",
+            "/(.not. a .and. b)",
+        ] {
+            let toks = lexer::lex(q).unwrap();
+            assert!(parse(&toks).is_ok(), "{q}");
+        }
+    }
+
+    /// A chain of one connective is as long as it is written and no
+    /// deeper for it: a filter of 100,000 names joined by `||` is
+    /// one clause of 100,000 alternatives, read without a level of
+    /// recursion per name. (5,000 ended the process on a stack
+    /// overflow where the stack was a test's, or the build a debug
+    /// one.) A chain of `&&` is as many clauses, and is refused by
+    /// the clause budget as before.
+    #[test]
+    fn a_chain_of_traits_or_of_names_is_no_deeper_for_its_length() {
+        let chain = |n: usize, by: &str| {
+            let names: Vec<String> = (0..n).map(|i| format!("t{i}")).collect();
+            names.join(by)
+        };
+        for q in [
+            format!("//*<{}>", chain(100_000, " || ")),
+            format!("//*<{}>", chain(100_000, " .or. ")),
+            format!("/({})", chain(100_000, " || ")),
+            format!("//*<{}>", chain(MAX_TRAIT_CLAUSES, " && ")),
+            format!("/({})", chain(MAX_TRAIT_CLAUSES, " && ")),
+            // a chain of chains
+            format!(
+                "//*<({}) && ({})>",
+                chain(50_000, " || "),
+                chain(50_000, " || ")
+            ),
+        ] {
+            let toks = lexer::lex(&q).unwrap();
+            assert!(parse(&toks).is_ok(), "{}…", &q[..40]);
+        }
+        for q in [
+            format!("//*<{}>", chain(MAX_TRAIT_CLAUSES + 1, " && ")),
+            format!("/({})", chain(MAX_TRAIT_CLAUSES + 1, " && ")),
+            // the negation of a chain of `||` is a chain of `&&`
+            format!("//*<!({})>", chain(100_000, " || ")),
+        ] {
+            let toks = lexer::lex(&q).unwrap();
+            let e = parse(&toks).expect_err("the clause budget").to_string();
+            assert!(e.contains("too complex"), "{e}");
+        }
+    }
+
+    /// The budget counts what distribution writes again. Beside a
+    /// chain of `&&`, every name of a chain of `||` goes into every
+    /// clause: 512 clauses stay 512 whatever the chain's length, and
+    /// the names are the cost. The refusal comes before they are
+    /// written.
+    #[test]
+    fn the_trait_budget_counts_the_names_distribution_copies() {
+        let chain = |stem: &str, n: usize, by: &str| {
+            let names: Vec<String> = (0..n).map(|i| format!("{stem}{i}")).collect();
+            names.join(by)
+        };
+        let wide = chain("a", MAX_TRAIT_CLAUSES, " && ");
+        for q in [
+            // 511 copies of 400 names
+            format!("//*<({wide}) || {}>", chain("t", 400, " || ")),
+            // two clauses beside two
+            "//*<(a && b) || (c && d)>".to_string(),
+            // sixteen by sixteen clauses of two names
+            format!(
+                "//*<({}) || ({})>",
+                chain("a", 16, " && "),
+                chain("b", 16, " && ")
+            ),
+            // two clauses beside two, a wide one on each side:
+            // 200,002 names written again
+            format!(
+                "//*<(({}) && x) || (({}) && y)>",
+                chain("a", 100_000, " || "),
+                chain("b", 100_000, " || ")
+            ),
+        ] {
+            let toks = lexer::lex(&q).unwrap();
+            assert!(parse(&toks).is_ok(), "{}…", &q[..40]);
+        }
+        let began = std::time::Instant::now();
+        for q in [
+            format!("//*<({wide}) || {}>", chain("t", 100_000, " || ")),
+            format!("//*<{} || ({wide})>", chain("t", 100_000, " || ")),
+            format!("/(({wide}) || {})", chain("t", 100_000, " || ")),
+            // a wide clause on each side of a distribution: 400,002
+            format!(
+                "//*<(({}) && x) || (({}) && y)>",
+                chain("a", 200_000, " || "),
+                chain("b", 200_000, " || ")
+            ),
+        ] {
+            let toks = lexer::lex(&q).unwrap();
+            let e = parse(&toks).expect_err("the names budget").to_string();
+            assert!(e.contains("trait filter too complex"), "{e}");
+        }
+        // refused before the names are written: no fifty million texts
+        assert!(began.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// The normal form of a filter is the one its chains gave read
+    /// as trees of pairs: the clauses in their order, each clause's
+    /// alternatives in theirs.
+    #[test]
+    fn a_chain_normalizes_as_its_tree_of_pairs_did() {
+        let cnf = |q: &str| -> Vec<Vec<String>> {
+            let toks = lexer::lex(q).unwrap();
+            let expander = crate::graph::reflect::Reflector::new(None);
+            let mut p = Parser::new(&toks, Defs::default(), &expander);
+            // past `//` and `*`, at the `<`
+            p.pos = toks
+                .iter()
+                .position(|t| matches!(t, Token::Lt { .. }))
+                .unwrap();
+            p.try_trait()
+                .unwrap()
+                .unwrap_or_else(|| panic!("{q}: no trait filter"))
+                .into_iter()
+                .map(|c| c.alts)
+                .collect()
+        };
+        let lit = |c: &[&str]| -> Vec<String> { c.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(cnf("//*<a || b || c>"), [lit(&["a", "b", "c"])]);
+        assert_eq!(
+            cnf("//*<a && b && c>"),
+            [lit(&["a"]), lit(&["b"]), lit(&["c"])]
+        );
+        assert_eq!(
+            cnf("//*<(a && b) || (c && d) || e>"),
+            [
+                lit(&["a", "c", "e"]),
+                lit(&["a", "d", "e"]),
+                lit(&["b", "c", "e"]),
+                lit(&["b", "d", "e"]),
+            ]
+        );
+        assert_eq!(
+            cnf("//*<e || (a && b) || (c && d)>"),
+            [
+                lit(&["e", "a", "c"]),
+                lit(&["e", "a", "d"]),
+                lit(&["e", "b", "c"]),
+                lit(&["e", "b", "d"]),
+            ]
+        );
+        assert_eq!(
+            cnf("//*<!(a || b || c) && d>"),
+            [lit(&["!a"]), lit(&["!b"]), lit(&["!c"]), lit(&["d"])]
+        );
+        assert_eq!(cnf("//*<!(a && b && c)>"), [lit(&["!a", "!b", "!c"])]);
     }
 
     #[test]

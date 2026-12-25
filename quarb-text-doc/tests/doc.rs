@@ -7,7 +7,7 @@
 
 use std::io::Write;
 
-use quarb::{AstAdapter, QueryResult};
+use quarb::{ArborAdapter, QueryResult};
 use quarb_text_doc::{blocks, is_ole2, parse};
 
 fn values(model: &quarb_text::TextModel, q: &str) -> Vec<String> {

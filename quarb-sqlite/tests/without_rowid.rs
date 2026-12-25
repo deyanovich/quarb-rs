@@ -5,11 +5,11 @@
 //! same keys. Now such a table is read whole (the engine re-applies
 //! the predicate), and the rows stay distinct.
 
-use quarb::{AstAdapter, QueryResult};
+use quarb::{ArborAdapter, QueryResult};
 use quarb_sqlite::SqliteAdapter;
 use rusqlite::Connection;
 
-fn values<A: AstAdapter>(a: &A, q: &str) -> Vec<String> {
+fn values<A: ArborAdapter>(a: &A, q: &str) -> Vec<String> {
     match quarb::run(q, a).unwrap() {
         QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
         QueryResult::Nodes(ns) => ns.iter().map(|n| a.name(*n).unwrap_or_default()).collect(),

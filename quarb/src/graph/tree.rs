@@ -8,7 +8,7 @@
 //! operands pick a depth, the kind, the traits, the property names,
 //! the properties as a record, and column expressions. One text
 //! value.
-use crate::graph::adapter::AstAdapter;
+use crate::graph::adapter::ArborAdapter;
 use crate::graph::identity::name_path;
 use crate::graph::memo::links_of;
 use crate::syntax::ast::{Arg, FnCall, Operand};
@@ -88,7 +88,7 @@ impl TreeSpec {
 /// `tree` draws `CLAUDE.md -> SYNOPSIS/CLAUDE.md`.
 const INLINE_LINK: &str = "target";
 
-struct Drawer<'a, A: AstAdapter> {
+struct Drawer<'a, A: ArborAdapter> {
     adapter: &'a A,
     spec: &'a TreeSpec,
     column: &'a dyn Fn(NodeId, &Operand) -> Value,
@@ -112,6 +112,17 @@ enum Line {
     Stub,
     /// A crosslink listed under a node.
     Link,
+}
+
+/// One level down in the drawing. The drawing descends as the
+/// source does, a level of recursion for a level of nesting, and a
+/// source may nest thousands of levels deep: each level asks for
+/// room on the stack and takes a new segment where it is short, as
+/// the evaluator and the parser do. (It ran on the thread's own
+/// stack: `^ | tree` over an XML nested 6,000 levels deep ended the
+/// process on a stack overflow.)
+fn deep<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, f)
 }
 
 /// The depth of a line from the prefix before its tee: four cells
@@ -180,7 +191,7 @@ enum Item {
 
 /// Draw the tree of `starts` (the context, in its order).
 pub(crate) fn render(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     starts: &[NodeId],
     spec: &TreeSpec,
     column: &dyn Fn(NodeId, &Operand) -> Value,
@@ -188,14 +199,24 @@ pub(crate) fn render(
     let root = adapter.root();
     // Several mounts under an unnamed, sourceless root: a forest,
     // one top line per mount (each mount root carries its source).
+    // A model's containers stand at a root of mounts beside them and
+    // are tops with them: such a child is none of the mounts, was
+    // read from no mount and carries no source (until 0.80 it
+    // answered a derivation as its source, and was a top by that).
     let (tops, forest): (Vec<NodeId>, bool) = {
         let children = adapter.children(root);
+        let mounts = adapter.mount_names();
+        let beside_the_mounts = |c: NodeId| {
+            mounts
+                .as_ref()
+                .is_some_and(|mounted| adapter.name(c).is_none_or(|name| !mounted.contains(&name)))
+        };
         let forest = adapter.name(root).is_none()
             && adapter.provenance(root).source.is_none()
             && !children.is_empty()
             && children
                 .iter()
-                .all(|c| adapter.provenance(*c).source.is_some());
+                .all(|c| adapter.provenance(*c).source.is_some() || beside_the_mounts(*c));
         if forest {
             (children, true)
         } else {
@@ -264,7 +285,7 @@ pub(crate) fn render(
     d.out.join("\n")
 }
 
-impl<A: AstAdapter> Drawer<'_, A> {
+impl<A: ArborAdapter> Drawer<'_, A> {
     /// Whether `node` is `top` or one of its descendants.
     fn under(&self, node: NodeId, top: NodeId) -> bool {
         let mut cur = Some(node);
@@ -397,6 +418,10 @@ impl<A: AstAdapter> Drawer<'_, A> {
     /// one dotted stub, a shared ancestor as a solid node drawn
     /// once with its own items below it.
     fn draw_items(&mut self, items: Vec<Item>, prefix: &str) {
+        deep(|| self.draw_items_in(items, prefix))
+    }
+
+    fn draw_items_in(&mut self, items: Vec<Item>, prefix: &str) {
         // consecutive starting points are siblings in the drawing:
         // they sample and collapse as children do
         let mut grouped: Vec<Result<Vec<NodeId>, Trie>> = Vec::new();
@@ -474,6 +499,10 @@ impl<A: AstAdapter> Drawer<'_, A> {
     /// children. `remaining` is the depth still allowed below it; a
     /// starting point resets it to the call's.
     fn draw_node(&mut self, node: NodeId, prefix: &str, last: bool, remaining: Option<usize>) {
+        deep(|| self.draw_node_in(node, prefix, last, remaining))
+    }
+
+    fn draw_node_in(&mut self, node: NodeId, prefix: &str, last: bool, remaining: Option<usize>) {
         let (tee, below) = if last {
             ("└── ", "    ")
         } else {
@@ -607,9 +636,16 @@ impl<A: AstAdapter> Drawer<'_, A> {
         // path as "… ×1".)
         struct Alike {
             suffix: String,
-            /// The lines below the first of the run, without what
-            /// stands before a child's tee.
-            below: Vec<String>,
+            /// Where the first of the run stands in the lines drawn:
+            /// its own line, and one past the last line below it.
+            /// The lines of a sibling drawn alike are taken off
+            /// again, so the first's stay where they are until the
+            /// run closes, and a later sibling is held against them
+            /// there. (Each node's lines below were copied when it
+            /// was drawn, at every level, for a sibling that might
+            /// follow: a chain nested 1,600 deep took 2.5 s to draw
+            /// and one of 3,000 gave no answer in ten.)
+            first: (usize, usize),
             last_label: String,
             /// How many after the first were drawn alike.
             rest: usize,
@@ -618,8 +654,10 @@ impl<A: AstAdapter> Drawer<'_, A> {
             held: Option<Drawn>,
         }
         type Drawn = (Vec<String>, Vec<(usize, Line, String)>);
+        // two lines below two siblings read alike: the same after
+        // what stands before a child's tee
         let ahead = prefix.chars().count() + 4;
-        let below = |line: &str| -> String { line.chars().skip(ahead).collect() };
+        let same_below = |a: &str, b: &str| a.chars().skip(ahead).eq(b.chars().skip(ahead));
         let follows = |before: &str, label: &str| {
             before == label
                 || matches!(
@@ -644,11 +682,11 @@ impl<A: AstAdapter> Drawer<'_, A> {
                         && run.as_ref().is_some_and(|r| {
                             r.suffix == suffix
                                 && follows(&r.last_label, &label)
-                                && r.below.len() == self.out.len() - at - 1
-                                && r.below
+                                && r.first.1 - r.first.0 == self.out.len() - at
+                                && self.out[r.first.0 + 1..r.first.1]
                                     .iter()
                                     .zip(&self.out[at + 1..])
-                                    .all(|(a, b)| *a == below(b))
+                                    .all(|(a, b)| same_below(a, b))
                         });
                     if alike {
                         let drawn = (self.out.split_off(at), self.events.split_off(event));
@@ -659,17 +697,24 @@ impl<A: AstAdapter> Drawer<'_, A> {
                         continue;
                     }
                     // the run before it closes ahead of this node's
-                    // lines
+                    // lines, which then stand after what closed it
+                    // (the node was taken to stand where it was
+                    // drawn: its own line counted among the lines
+                    // below it, no sibling after it read alike, and
+                    // a second run of alike siblings under one
+                    // parent was drawn whole, node by node)
+                    let mut at = at;
                     if let Some(r) = run.take().filter(|r| r.rest > 0) {
                         let lines = self.out.split_off(at);
                         let events = self.events.split_off(event);
                         self.close_run(prefix, false, r.held, r.rest);
+                        at = self.out.len();
                         self.out.extend(lines);
                         self.events.extend(events);
                     }
                     run = plain.then(|| Alike {
                         suffix,
-                        below: self.out[at + 1..].iter().map(|l| below(l)).collect(),
+                        first: (at, self.out.len()),
                         last_label: label,
                         rest: 0,
                         held: None,

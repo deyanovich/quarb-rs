@@ -237,6 +237,57 @@ fn a_sweep_of_the_reverse_resolution_reads_its_referrers_together() {
     let _ = std::fs::remove_file(path);
 }
 
+/// A reference followed inside a condition is read for the nodes
+/// under test together, as a step outside a condition reads its
+/// own: the rows the context refers to, in statements of some
+/// hundred keys. A row at a time, the far table's keyed statements
+/// were spent after 64 rows and the table was then read whole
+/// (`SQL-OPTIMIZATION.md`, section 7, item 5: 64 statements of one
+/// key each, then the whole of the far table).
+#[test]
+fn a_condition_reads_its_references_together() {
+    let path = std::env::temp_dir().join(format!("quarb-keyed-{}-cond.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cantos (id INTEGER PRIMARY KEY, title TEXT);
+             CREATE TABLE lines (id INTEGER PRIMARY KEY,
+                 canto_id INTEGER REFERENCES cantos(id), text TEXT);",
+        )
+        .unwrap();
+        // two hundred cantos, and a line for each of the first
+        // hundred: the other hundred are what a whole read would
+        // bring in
+        for n in 1..=200 {
+            conn.execute(
+                "INSERT INTO cantos VALUES (?1, ?2)",
+                (n, format!("canto {n}")),
+            )
+            .unwrap();
+        }
+        for n in 1..=100 {
+            conn.execute("INSERT INTO lines VALUES (?1, ?2, 'a line')", (n, n))
+                .unwrap();
+        }
+    }
+    let read = "| %(n = $_; whole = (^/cantos:::loaded); read = (^/cantos:::\"n-loaded\"))";
+    for q in [
+        "/lines/*[::canto_id-->::title = \"canto 7\"] @| count",
+        "/lines/*[->canto::title = \"canto 7\"] @| count",
+        "/lines/*[::text = \"a line\" && ::canto_id-->::title = \"canto 7\"] @| count",
+        "/lines/*[!(::canto_id-->::title != \"canto 7\")] @| count",
+    ] {
+        let a = SqliteAdapter::open(&path).unwrap();
+        assert_eq!(
+            show(&a, &format!("{q} {read}")),
+            [r#"%(n = 1; whole = false; read = 100)"#],
+            "{q}"
+        );
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 /// A sweep over many rows that refer to many keys is read in time
 /// linear in the rows. The adapter is handed one value a thread and
 /// drops the repeats; it scanned its list of wanted keys for each

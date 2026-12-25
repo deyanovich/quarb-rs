@@ -100,5 +100,18 @@ fn the_old_spelling_points_at_the_family() {
     let d = fixture();
     assert!(err(&d, "/a/* | (@*)").contains("'@*' is retired"));
     assert!(err(&d, "/a/* | @*").contains("'@*' is retired"));
-    assert!(err(&d, "/a/* | ((*) @| count)").contains("'@*' is retired"));
+    // the rounded spelling is told as it was written, with what a
+    // step to the children is there (the backlog's WI69: the pointer
+    // named `@*`, which the query never wrote)
+    let e = err(&d, "/a/* | ((*) @| count)");
+    assert!(
+        e.contains(
+            "'(*)' is retired, the rounded spelling of '@*': the context is '@_' (the topics)"
+        ),
+        "{e}"
+    );
+    assert!(
+        e.contains("and a step to the children is written '/*', '(/* @| count)'"),
+        "{e}"
+    );
 }

@@ -26,7 +26,7 @@
 //! `sslrootcert` are among the options, as the PostgreSQL adapter
 //! takes them ([`quarb_postgres::tls`]).
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_cypher::{bt, literal as cypher_literal};
 use serde_json::Value as Json;
 use std::cell::RefCell;
@@ -84,20 +84,21 @@ struct Target {
 fn parse_target(target: &str) -> Result<Target, AgeError> {
     let bad = || AgeError::Target(quarb::target::Quoted::of(target));
     let rest = target.strip_prefix("age://").ok_or_else(bad)?;
-    let (rest, query) = match rest.split_once('?') {
-        Some((r, q)) => (r, Some(q)),
-        None => (rest, None),
-    };
+    // (the options open after the userinfo: a `?` in a password
+    // is the password's)
+    let (rest, query) = quarb::target::address_and_options(rest);
     // an option the scheme does not take is refused, naming the
     // ones it takes (ruling 2026-11-29, decision 10): it was read
     // as absent, a misspelt option with it
     if let Some(why) = quarb::target::unknown_option(query, &["key", "sslmode", "sslrootcert"]) {
         return Err(AgeError::Target(quarb::target::Quoted::of(&why)));
     }
-    let (creds, rest) = match rest.rsplit_once('@') {
-        Some((c, r)) => (Some(c), r),
-        None => (None, rest),
-    };
+    // (the login as every adapter parts one,
+    // `quarb::target::userinfo_of`: cut at the last `@` of the
+    // address, an `@` in a path took the host for a password's
+    // tail, and the switch that keeps a run on this machine read
+    // another host than the one connected to)
+    let (creds, rest) = quarb::target::userinfo_of(rest);
     let (user, pass) = match creds {
         Some(c) => match c.split_once(':') {
             Some((u, p)) => (u.to_string(), Some(p.to_string())),
@@ -400,22 +401,32 @@ impl AgeAdapter {
         if let Some(cached) = self.edge_cache.get(node, incoming) {
             return cached;
         }
-        let out = self.edges_uncached(node, incoming);
+        // (a read that failed, or one not made in a run that stands
+        // refused, is no answer to keep. It was put in the cache as
+        // a node with no relationships, and the next run of the
+        // session read that with no word said.)
+        let Some(out) = self.edges_uncached(node, incoming) else {
+            return Vec::new();
+        };
         self.edge_cache.put(node, incoming, out.clone());
         out
     }
 
-    fn edges_uncached(&self, node: NodeId, incoming: bool) -> Vec<(String, NodeId)> {
+    /// `None` where the read failed or was not made
+    /// ([`quarb::fetched_opt`]).
+    fn edges_uncached(&self, node: NodeId, incoming: bool) -> Option<Vec<(String, NodeId)>> {
         let gid = match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Entity { gid, .. } => *gid,
-            _ => return Vec::new(),
+            _ => return Some(Vec::new()),
         };
         let arrow = if incoming { "<-[r]-" } else { "-[r]->" };
         let stmt = format!("MATCH (n){arrow}(m) WHERE id(n) = {gid} RETURN r, m ORDER BY id(r)");
-        let rows = quarb::fetched(self.cypher(&stmt, 2), || {
-            format!("age: reading the edges of vertex {gid}")
-        });
-        rows.iter()
+        let rows = quarb::fetched_opt(
+            || self.cypher(&stmt, 2),
+            || format!("age: reading the edges of vertex {gid}"),
+        )?;
+        let out = rows
+            .iter()
             .filter_map(|row| {
                 let edge = agtype_json(row.first()?)?;
                 let vert = agtype_json(row.get(1)?)?;
@@ -437,11 +448,12 @@ impl AgeAdapter {
                     .or_insert(props);
                 Some((label, other))
             })
-            .collect()
+            .collect();
+        Some(out)
     }
 }
 
-impl AstAdapter for AgeAdapter {
+impl ArborAdapter for AgeAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -487,12 +499,38 @@ impl AstAdapter for AgeAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The labels are a set under their names. A label's vertices are
+    /// a set under the value of a `?key=` property where the mount
+    /// names one, a name that belongs to the datum. With no key a
+    /// vertex is named by the store's own id of it, which is the
+    /// store's handle and no datum, "which another load of the same
+    /// data would give otherwise": the vertices bear no name and stand
+    /// by their digests (spec: Digests, "The chain and the nesting").
+    /// Under a key, a vertex that has none of the key's properties is
+    /// named by the store's id all the same, and says so
+    /// ([`quarb::adapter::NAME_IS_HANDLE`], in `metadata`): its line
+    /// bears no name among the lines of the vertices that the key
+    /// names.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        use quarb::adapter::ChildrenStand;
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root => Some(ChildrenStand::Members),
+            Kind::Label { .. } if self.key.is_empty() => Some(ChildrenStand::Unordered),
+            Kind::Label { .. } => Some(ChildrenStand::Members),
+            _ => None,
+        }
+    }
+
     /// A vertex's graph id, the store's own id (the
     /// user's ruling of 2026-12-16, IM33: a store may give a deleted
-    /// node's id to another, so it is read with the instant).
+    /// node's id to another, so it is read with the instant). It is
+    /// one step, written as a step writes a name (the user's ruling
+    /// of 2026-12-23, L123: "one that a source keeps as a single
+    /// text is one step"): an integer, which a bare step spells, so
+    /// the answer is the one it was.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         let dpid = match &self.nodes.borrow()[node.0 as usize].kind {
-            Kind::Entity { gid, .. } => Some(gid.to_string()),
+            Kind::Entity { gid, .. } => Some(quarb::step_name(&gid.to_string())),
             _ => None,
         };
         quarb::Provenance {
@@ -525,6 +563,13 @@ impl AstAdapter for AgeAdapter {
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         let nodes = self.nodes.borrow();
         match (&nodes[node.0 as usize].kind, key) {
+            // A node that the mount's `?key=` could not name, having
+            // none of the key's properties, is named by the store's
+            // own id of it: a handle and no datum (spec: Digests),
+            // so its line among its label's nodes bears no name.
+            (Kind::Entity { props, .. }, quarb::adapter::NAME_IS_HANDLE) => (!self.key.is_empty()
+                && !self.key.iter().any(|k| props.iter().any(|(p, _)| p == k)))
+            .then_some(Value::Bool(true)),
             (Kind::Root, "labels") => Some(Value::list(
                 self.labels.iter().map(|l| Value::Str(l.clone())).collect(),
             )),
@@ -537,9 +582,10 @@ impl AstAdapter for AgeAdapter {
             (Kind::Label { index }, "n-rows") => {
                 let stmt = format!("MATCH (m:{}) RETURN count(m)", bt(&self.labels[*index]));
                 drop(nodes);
-                let rows = quarb::fetched_opt(self.cypher(&stmt, 1), || {
-                    "age: counting a label".to_string()
-                })?;
+                let rows = quarb::fetched_opt(
+                    || self.cypher(&stmt, 1),
+                    || "age: counting a label".to_string(),
+                )?;
                 agtype_json(rows.first()?.first()?).map(|j| cell_value(&j))
             }
             (Kind::Entity { gid, .. }, "id") => Some(Value::Int(*gid)),
@@ -580,9 +626,10 @@ impl AstAdapter for AgeAdapter {
             None => format!("id(m) = {}", cypher_literal(&value)),
         };
         let stmt = format!("MATCH (m:{}) WHERE {cond} RETURN m LIMIT 1", bt(&label));
-        let rows = quarb::fetched_opt(self.cypher(&stmt, 1), || {
-            format!("age: resolving into label {label}")
-        })?;
+        let rows = quarb::fetched_opt(
+            || self.cypher(&stmt, 1),
+            || format!("age: resolving into label {label}"),
+        )?;
         self.intern(&agtype_json(rows.first()?.first()?)?)
     }
 

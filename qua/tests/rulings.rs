@@ -69,27 +69,27 @@ fn pattern_literals_match() {
 fn strict_hole_refuses() {
     let a = doc();
     // the refusal surfaces as run()'s Refused error
-    let e = quarb::run(r#"= "${/items/2::missing:?}""#, &a).unwrap_err();
+    let e = quarb::run(r#"^ | "${/items/2::missing:?}""#, &a).unwrap_err();
     assert!(e.to_string().contains("is null"), "{e}");
-    let e = quarb::run(r#"= "${/items/2::missing:?no gz name}""#, &a).unwrap_err();
+    let e = quarb::run(r#"^ | "${/items/2::missing:?no gz name}""#, &a).unwrap_err();
     assert!(e.to_string().contains("no gz name"), "{e}");
     // a present value splices with no refusal
-    assert_eq!(values(r#"= "got ${/items/1::name:?}""#), ["got app-web"]);
+    assert_eq!(values(r#"^ | "got ${/items/1::name:?}""#), ["got app-web"]);
 }
 
 #[test]
 fn default_hole_coalesces() {
     assert_eq!(
-        values(r#"= "got ${/items/1::missing:-"n/a"}""#),
+        values(r#"^ | "got ${/items/1::missing:-"n/a"}""#),
         ["got n/a"]
     );
     // the fallback is a full value expression
     assert_eq!(
-        values(r#"= "got ${/items/1::missing:-/items/2::name}""#),
+        values(r#"^ | "got ${/items/1::missing:-/items/2::name}""#),
         ["got data.gz"]
     );
     assert_eq!(
-        values(r#"= "got ${/items/1::name:-"n/a"}""#),
+        values(r#"^ | "got ${/items/1::name:-"n/a"}""#),
         ["got app-web"]
     );
 }
@@ -97,11 +97,11 @@ fn default_hole_coalesces() {
 #[test]
 fn pipe_tails_in_holes() {
     assert_eq!(
-        values(r#"= "got ${/items/1::name | upper}""#),
+        values(r#"^ | "got ${/items/1::name | upper}""#),
         ["got APP-WEB"]
     );
     assert_eq!(
-        values(r#"= "got ${/items/1::name | s/app/svc/ | upper}""#),
+        values(r#"^ | "got ${/items/1::name | s/app/svc/ | upper}""#),
         ["got SVC-WEB"]
     );
 }

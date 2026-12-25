@@ -30,12 +30,33 @@ fn fixture(tag: &str) -> PathBuf {
     dir
 }
 
+/// The command line of a run. A query that opens with an expression
+/// head reads no source, and the tool tells of one named beside it
+/// (SOURCE_UNREAD): such a query is run with none, the sources that
+/// follow it on the line left out.
+fn command_line<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let head = |a: &&str| {
+        let a = a.trim_start();
+        a.starts_with('=')
+            || ((a.starts_with("def ") || a.starts_with("macro ")) && quarb::opens_with_head(a))
+    };
+    // (an environment is no source: `sh=shell:`, `u=exec:DIR`)
+    let environment = |a: &str| a.contains("=shell:") || a.contains("=exec:");
+    match args.iter().rposition(head) {
+        Some(query) if args[query + 1..].iter().all(|a| !a.starts_with('-')) => {
+            let mut line = args[..=query].to_vec();
+            line.extend(args[query + 1..].iter().copied().filter(|a| environment(a)));
+            line
+        }
+        _ => args.to_vec(),
+    }
+}
+
 fn qua(dir: &Path, args: &[&str]) -> (String, String, bool) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
         .env("QUARB_LOCALE", "C")
         .current_dir(dir)
-        .args(args)
-        .arg("h.json")
+        .args(command_line(&[args, &["h.json"]].concat()))
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -450,8 +471,8 @@ fn a_kernel_files_what_the_body_files() {
 fn window_and_shift_are_retired() {
     let d = fixture("deprecated");
     const WINDOW: &str = "'@| window' is retired: the windowed push reads a thread's neighbours, \
-         '| .name@[span](body)', its body fed their topics and its answer filed under the name \
-         on each thread; by a key, '| .k(key) | .name@{.k}[span](body)'";
+         '| .name@[span](body)', its body fed their topics and its result pushed under the name \
+         into each thread's capsa; by a key, '| .k(key) | .name@{.k}[span](body)'";
     for (query, at) in [
         ("/speeches/* | ::words @| window(-1..1) | sum", 32),
         ("/speeches/* | ::words @| window(3) | sum @| last", 32),
@@ -498,8 +519,8 @@ fn window_and_shift_are_retired() {
     // `@| shift(n)` read the thread n places back: the offset -n of
     // the push that replaces it
     const SHIFT: &str = "'@| shift' is retired: the windowed push with a single offset reads a \
-         thread's neighbour, '| .name@[-1]($_)' for the thread before, and files its topic \
-         under the name on each thread, null at the edge; by a key, '| .k(key) | \
+         thread's neighbour, '| .name@[-1]($_)' for the thread before, and pushes its topic \
+         under the name into each thread's capsa, null at the edge; by a key, '| .k(key) | \
          .name@{.k}[-1]($_)'. A list is shifted by '| shift(n)'";
     for (query, at) in [
         ("/speeches/* | ::words @| shift(1)", 0),

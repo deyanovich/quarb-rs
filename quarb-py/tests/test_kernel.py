@@ -61,7 +61,14 @@ def run_cell(kc, code, timeout=30):
             outputs.append(msg)
         if t == "status" and msg["content"]["execution_state"] == "idle":
             break
-    reply = kc.get_shell_msg(timeout=timeout)
+    # the reply to THIS cell: a reply left over from an earlier
+    # request (the client's own at start, on a loaded machine) is
+    # passed over, where it was taken for this cell's and a refused
+    # cell read "ok" (seen once under load, 2026-12-23)
+    while True:
+        reply = kc.get_shell_msg(timeout=timeout)
+        if reply["parent_header"].get("msg_id") == msg_id:
+            break
     status = reply["content"]["status"]
     return status, outputs
 

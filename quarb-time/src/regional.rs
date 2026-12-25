@@ -18,6 +18,9 @@ use crate::datenames::{self, Names};
 pub struct Regional {
     pub tag: &'static str,
     pub instant: &'static str,
+    /// The medium date form alone, for an instant that prints at
+    /// the day.
+    pub date: &'static str,
     pub decimal: char,
     pub group: &'static str,
     pub min_grouping: usize,
@@ -951,6 +954,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "ar-DZ",
         instant: "%d\u{200f}/%m\u{200f}/%Y\u{60c} %-I:%M:%S %p",
+        date: "%d\u{200f}/%m\u{200f}/%Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -959,6 +963,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "ar-IL",
         instant: "%d\u{200f}/%m\u{200f}/%Y\u{60c} %-H:%M:%S",
+        date: "%d\u{200f}/%m\u{200f}/%Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -967,6 +972,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "ar-IQ",
         instant: "%d\u{200f}/%m\u{200f}/%Y\u{60c} %-I:%M:%S %p",
+        date: "%d\u{200f}/%m\u{200f}/%Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -975,6 +981,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "ar-JO",
         instant: "%d\u{200f}/%m\u{200f}/%Y\u{60c} %-I:%M:%S %p",
+        date: "%d\u{200f}/%m\u{200f}/%Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -983,6 +990,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "ar-KM",
         instant: "%d\u{200f}/%m\u{200f}/%Y\u{60c} %H:%M:%S",
+        date: "%d\u{200f}/%m\u{200f}/%Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -991,6 +999,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "ar-LB",
         instant: "%d\u{200f}/%m\u{200f}/%Y\u{60c} %-I:%M:%S %p",
+        date: "%d\u{200f}/%m\u{200f}/%Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -999,6 +1008,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "ar-LY",
         instant: "%d\u{200f}/%m\u{200f}/%Y\u{60c} %-I:%M:%S %p",
+        date: "%d\u{200f}/%m\u{200f}/%Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1007,6 +1017,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "ar-MA",
         instant: "%d\u{200f}/%m\u{200f}/%Y\u{60c} %H:%M:%S",
+        date: "%d\u{200f}/%m\u{200f}/%Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1015,6 +1026,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "ar-MR",
         instant: "%d\u{200f}/%m\u{200f}/%Y\u{60c} %-I:%M:%S %p",
+        date: "%d\u{200f}/%m\u{200f}/%Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1023,6 +1035,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "ar-PS",
         instant: "%d\u{200f}/%m\u{200f}/%Y\u{60c} %-I:%M:%S %p",
+        date: "%d\u{200f}/%m\u{200f}/%Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1031,6 +1044,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "ar-SY",
         instant: "%d\u{200f}/%m\u{200f}/%Y\u{60c} %-I:%M:%S %p",
+        date: "%d\u{200f}/%m\u{200f}/%Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1039,6 +1053,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "ar-TN",
         instant: "%d\u{200f}/%m\u{200f}/%Y\u{60c} %-I:%M:%S %p",
+        date: "%d\u{200f}/%m\u{200f}/%Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1047,6 +1062,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "de-AT",
         instant: "%d.%m.%Y, %H:%M:%S",
+        date: "%d.%m.%Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -1055,6 +1071,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "de-CH",
         instant: "%d.%m.%Y, %H:%M:%S",
+        date: "%d.%m.%Y",
         decimal: '.',
         group: "'",
         min_grouping: 1,
@@ -1063,6 +1080,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "de-IT",
         instant: "%d.%m.%Y, %H:%M:%S",
+        date: "%d.%m.%Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1071,6 +1089,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "de-LI",
         instant: "%d.%m.%Y, %H:%M:%S",
+        date: "%d.%m.%Y",
         decimal: '.',
         group: "'",
         min_grouping: 1,
@@ -1079,6 +1098,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-001",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1087,6 +1107,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-150",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1095,6 +1116,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-AE",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1103,6 +1125,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-AG",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1111,6 +1134,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-AI",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1119,6 +1143,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-AT",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1127,6 +1152,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-AU",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1135,6 +1161,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-BB",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1143,6 +1170,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-BE",
         instant: "%d %b %Y, %H:%M:%S",
+        date: "%d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1151,6 +1179,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-BI",
         instant: "%b %-d, %Y, %H:%M:%S",
+        date: "%b %-d, %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1159,6 +1188,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-BM",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1167,6 +1197,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-BS",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1175,6 +1206,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-BW",
         instant: "%d %b %Y, %H:%M:%S",
+        date: "%d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1183,6 +1215,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-BZ",
         instant: "%d-%b-%Y, %H:%M:%S",
+        date: "%d-%b-%Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1191,6 +1224,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-CA",
         instant: "%b %-d, %Y, %-I:%M:%S %p",
+        date: "%b %-d, %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1199,6 +1233,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-CC",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1207,6 +1242,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-CH",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: "'",
         min_grouping: 1,
@@ -1215,6 +1251,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-CK",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1223,6 +1260,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-CM",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1231,6 +1269,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-CX",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1239,6 +1278,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-CY",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1247,6 +1287,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-CZ",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -1255,6 +1296,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-DE",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1263,6 +1305,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-DG",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1271,6 +1314,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-DK",
         instant: "%-d %b %Y, %H.%M.%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1279,6 +1323,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-DM",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1287,6 +1332,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-EE",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -1295,6 +1341,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-ER",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1303,6 +1350,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-ES",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1311,6 +1359,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-FI",
         instant: "%-d %b %Y, %-H.%M.%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -1319,6 +1368,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-FJ",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1327,6 +1377,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-FK",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1335,6 +1386,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-FM",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1343,6 +1395,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-FR",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{202f}",
         min_grouping: 1,
@@ -1351,6 +1404,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-GB",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1359,6 +1413,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-GD",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1367,6 +1422,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-GE",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{202f}",
         min_grouping: 1,
@@ -1375,6 +1431,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-GG",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1383,6 +1440,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-GH",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1391,6 +1449,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-GI",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1399,6 +1458,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-GM",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1407,6 +1467,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-GS",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1415,6 +1476,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-GY",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1423,6 +1485,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-HK",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1431,6 +1494,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-HU",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -1439,6 +1503,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-ID",
         instant: "%-d %b %Y, %H.%M.%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1447,6 +1512,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-IE",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1455,6 +1521,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-IL",
         instant: "%-d %b %Y, %-H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1463,6 +1530,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-IM",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1471,6 +1539,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-IN",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1479,6 +1548,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-IO",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1487,6 +1557,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-IT",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1495,6 +1566,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-JE",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1503,6 +1575,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-JM",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1511,6 +1584,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-JP",
         instant: "%b %-d, %Y, %-H:%M:%S",
+        date: "%b %-d, %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1519,6 +1593,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-KE",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1527,6 +1602,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-KI",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1535,6 +1611,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-KN",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1543,6 +1620,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-KY",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1551,6 +1629,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-LC",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1559,6 +1638,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-LR",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1567,6 +1647,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-LS",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1575,6 +1656,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-LT",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -1583,6 +1665,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-LV",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -1591,6 +1674,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-MG",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1599,6 +1683,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-MO",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1607,6 +1692,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-MS",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1615,6 +1701,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-MT",
         instant: "%d %b %Y, %H:%M:%S",
+        date: "%d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1623,6 +1710,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-MU",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1631,6 +1719,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-MV",
         instant: "%d-%m-%Y %H:%M:%S",
+        date: "%d-%m-%Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1639,6 +1728,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-MW",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1647,6 +1737,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-MY",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1655,6 +1746,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-NA",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1663,6 +1755,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-NF",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1671,6 +1764,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-NG",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1679,6 +1773,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-NL",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1687,6 +1782,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-NO",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -1695,6 +1791,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-NR",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1703,6 +1800,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-NU",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1711,6 +1809,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-NZ",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1719,6 +1818,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-PG",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1727,6 +1827,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-PK",
         instant: "%d-%b-%Y, %-I:%M:%S %p",
+        date: "%d-%b-%Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1735,6 +1836,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-PL",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1743,6 +1845,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-PN",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1751,6 +1854,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-PT",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -1759,6 +1863,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-PW",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1767,6 +1872,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-RO",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1775,6 +1881,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-RW",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1783,6 +1890,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-SB",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1791,6 +1899,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-SC",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1799,6 +1908,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-SD",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1807,6 +1917,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-SE",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -1815,6 +1926,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-SG",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1823,6 +1935,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-SH",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1831,6 +1944,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-SI",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -1839,6 +1953,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-SK",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -1847,6 +1962,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-SL",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1855,6 +1971,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-SS",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1863,6 +1980,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-SX",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1871,6 +1989,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-SZ",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1879,6 +1998,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-TC",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1887,6 +2007,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-TK",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1895,6 +2016,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-TO",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1903,6 +2025,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-TT",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1911,6 +2034,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-TV",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1919,6 +2043,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-TZ",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1927,6 +2052,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-UA",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -1935,6 +2061,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-UG",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1943,6 +2070,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-VC",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1951,6 +2079,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-VG",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1959,6 +2088,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-VU",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1967,6 +2097,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-WS",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1975,6 +2106,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-ZA",
         instant: "%d %b %Y, %H:%M:%S",
+        date: "%d %b %Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -1983,6 +2115,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-ZM",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1991,6 +2124,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "en-ZW",
         instant: "%d %b,%Y, %H:%M:%S",
+        date: "%d %b,%Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -1999,6 +2133,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-419",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2007,6 +2142,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-AR",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -2015,6 +2151,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-BO",
         instant: "%-d %b de %Y, %-I:%M:%S %p",
+        date: "%-d %b de %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -2023,6 +2160,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-BR",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2031,6 +2169,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-BZ",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2039,6 +2178,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-CL",
         instant: "%d-%m-%Y, %-I:%M:%S %p",
+        date: "%d-%m-%Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -2047,6 +2187,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-CO",
         instant: "%-d/%m/%Y, %-I:%M:%S %p",
+        date: "%-d/%m/%Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -2055,6 +2196,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-CR",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -2063,6 +2205,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-CU",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2071,6 +2214,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-DO",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2079,6 +2223,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-EC",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -2087,6 +2232,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-GT",
         instant: "%-d/%m/%Y, %-I:%M:%S %p",
+        date: "%-d/%m/%Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2095,6 +2241,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-HN",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2103,6 +2250,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-MX",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2111,6 +2259,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-NI",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2119,6 +2268,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-PA",
         instant: "%m/%d/%Y, %-I:%M:%S %p",
+        date: "%m/%d/%Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2127,6 +2277,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-PE",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2135,6 +2286,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-PH",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 2,
@@ -2143,6 +2295,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-PR",
         instant: "%m/%d/%Y, %-I:%M:%S %p",
+        date: "%m/%d/%Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2151,6 +2304,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-PY",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -2159,6 +2313,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-SV",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2167,6 +2322,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-US",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2175,6 +2331,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-UY",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -2183,6 +2340,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "es-VE",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -2191,6 +2349,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "fr-CA",
         instant: "%-d %b %Y, %H h %M min %S s",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -2199,6 +2358,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "fr-CH",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "'",
         min_grouping: 1,
@@ -2207,6 +2367,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "fr-CM",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{202f}",
         min_grouping: 1,
@@ -2215,6 +2376,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "fr-DJ",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{202f}",
         min_grouping: 1,
@@ -2223,6 +2385,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "fr-DZ",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{202f}",
         min_grouping: 1,
@@ -2231,6 +2394,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "fr-LU",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -2239,6 +2403,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "fr-MA",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -2247,6 +2412,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "fr-MR",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{202f}",
         min_grouping: 1,
@@ -2255,6 +2421,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "fr-SY",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{202f}",
         min_grouping: 1,
@@ -2263,6 +2430,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "fr-TD",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{202f}",
         min_grouping: 1,
@@ -2271,6 +2439,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "fr-TN",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{202f}",
         min_grouping: 1,
@@ -2279,6 +2448,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "fr-VU",
         instant: "%-d %b %Y, %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: "\u{202f}",
         min_grouping: 1,
@@ -2287,6 +2457,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "it-CH",
         instant: "%-d %b %Y, %H:%M:%S",
+        date: "%-d %b %Y",
         decimal: '.',
         group: "'",
         min_grouping: 2,
@@ -2295,6 +2466,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "pt-AO",
         instant: "%d/%m/%Y, %H:%M:%S",
+        date: "%d/%m/%Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 1,
@@ -2303,6 +2475,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "pt-CH",
         instant: "%d/%m/%Y, %H:%M:%S",
+        date: "%d/%m/%Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 2,
@@ -2311,6 +2484,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "pt-CV",
         instant: "%d/%m/%Y, %H:%M:%S",
+        date: "%d/%m/%Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 2,
@@ -2319,6 +2493,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "pt-GQ",
         instant: "%d/%m/%Y, %H:%M:%S",
+        date: "%d/%m/%Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 2,
@@ -2327,6 +2502,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "pt-GW",
         instant: "%d/%m/%Y, %H:%M:%S",
+        date: "%d/%m/%Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 2,
@@ -2335,6 +2511,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "pt-LU",
         instant: "%d/%m/%Y, %H:%M:%S",
+        date: "%d/%m/%Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 2,
@@ -2343,6 +2520,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "pt-MO",
         instant: "%d/%m/%Y, %-I:%M:%S %p",
+        date: "%d/%m/%Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 2,
@@ -2351,6 +2529,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "pt-MZ",
         instant: "%d/%m/%Y, %H:%M:%S",
+        date: "%d/%m/%Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 2,
@@ -2359,6 +2538,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "pt-PT",
         instant: "%d/%m/%Y, %H:%M:%S",
+        date: "%d/%m/%Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 2,
@@ -2367,6 +2547,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "pt-ST",
         instant: "%d/%m/%Y, %H:%M:%S",
+        date: "%d/%m/%Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 2,
@@ -2375,6 +2556,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "pt-TL",
         instant: "%d/%m/%Y, %H:%M:%S",
+        date: "%d/%m/%Y",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 2,
@@ -2383,6 +2565,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "ru-UA",
         instant: "%-d %b %Y г., %H:%M:%S",
+        date: "%-d %b %Y г.",
         decimal: ',',
         group: "\u{a0}",
         min_grouping: 2,
@@ -2391,6 +2574,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "tr-CY",
         instant: "%-d %b %Y %-I:%M:%S %p",
+        date: "%-d %b %Y",
         decimal: ',',
         group: ".",
         min_grouping: 1,
@@ -2399,6 +2583,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "zh-Hans-HK",
         instant: "%Y年%-m月%-d日 %p%-I:%M:%S",
+        date: "%Y年%-m月%-d日",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2407,6 +2592,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "zh-Hans-MO",
         instant: "%Y年%-m月%-d日 %p%-I:%M:%S",
+        date: "%Y年%-m月%-d日",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2415,6 +2601,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "zh-Hans-MY",
         instant: "%Y年%-m月%-d日 %p%-I:%M:%S",
+        date: "%Y年%-m月%-d日",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2423,6 +2610,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "zh-Hans-SG",
         instant: "%Y年%-m月%-d日 %p%-I:%M:%S",
+        date: "%Y年%-m月%-d日",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2431,6 +2619,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "zh-Hant",
         instant: "%Y年%-m月%-d日 %p%-I:%M:%S",
+        date: "%Y年%-m月%-d日",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2439,6 +2628,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "zh-Hant-HK",
         instant: "%Y年%-m月%-d日 %p%-I:%M:%S",
+        date: "%Y年%-m月%-d日",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2447,6 +2637,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "zh-Hant-MO",
         instant: "%Y年%-m月%-d日 %p%-I:%M:%S",
+        date: "%Y年%-m月%-d日",
         decimal: '.',
         group: ",",
         min_grouping: 1,
@@ -2455,6 +2646,7 @@ pub static REGIONAL: &[Regional] = &[
     Regional {
         tag: "zh-Hant-MY",
         instant: "%Y年%-m月%-d日 %p%-I:%M:%S",
+        date: "%Y年%-m月%-d日",
         decimal: '.',
         group: ",",
         min_grouping: 1,

@@ -32,8 +32,16 @@
 //! (`Date.now()` in the page) — wasm32-unknown-unknown has no
 //! clock of its own.
 
-use quarb::{AstAdapter, NodeId, QueryResult, Value};
+use quarb::{ArborAdapter, NodeId, QueryResult, Value};
 use wasm_bindgen::prelude::*;
+
+/// An error as the page takes it. Every error this module hands to
+/// the page is made here, and its words pass through the mask here
+/// ([`quarb::target::masked`]): a source's address may hold a token,
+/// and a text that quotes it prints none.
+fn js_error(message: &str) -> JsError {
+    JsError::new(&quarb::target::masked(message))
+}
 
 /// The engine version shown in the playground footer.
 #[wasm_bindgen]
@@ -133,11 +141,7 @@ pub fn run(format: &str, input: &str, query: &str, now_millis: f64) -> String {
             };
             match parsed {
                 Ok(a) => go(query, &a, |n| a.locator(n), secs, nanos),
-                Err(e) => Err(quarb::Diagnostic::error(
-                    quarb::diagnostic::ERROR,
-                    "mount",
-                    format!("reading CoNLL-U: {e}"),
-                )),
+                Err(e) => Err(mount_error(format!("reading CoNLL-U: {e}"))),
             }
         }
         // The corpus reading: the same three, tokenized.
@@ -169,7 +173,7 @@ pub fn table_css() -> String {
 /// The lines a result prints, and — when the query's closing
 /// command is `@| pretty` — the HTML grid the host draws instead
 /// ([`quarb::table_html`]); the lines are then the text table.
-fn go<A: AstAdapter>(
+fn go<A: ArborAdapter>(
     query: &str,
     adapter: &A,
     render: impl Fn(NodeId) -> String,
@@ -200,9 +204,12 @@ fn go<A: AstAdapter>(
         if let Some(closing) = out.closing.filter(|c| !c.csv) {
             let rows: Vec<Value> =
                 quarb::table_rows_of(adapter, out.result, &closing.columns, &render);
-            let columns = (!closing.columns.is_empty()).then_some(closing.columns.as_slice());
-            let text = quarb::tabulate_with(&rows, columns, false, b',');
-            let html = quarb::table_html_plain(&rows, columns);
+            // The two grids under the command's options, as the tool
+            // draws its closing table (the backlog's WI139): the
+            // digits, the grid's own locale and its grouping. The
+            // playground prints under no locale of its own. (The
+            // plain grid was drawn, and no option read.)
+            let (text, html) = closing.drawn(&rows, None);
             return Ok((vec![text], Some(html), out.diagnostics, copy, None));
         }
     }
@@ -231,10 +238,14 @@ fn go<A: AstAdapter>(
     Ok((lines, None, out.diagnostics, copy, files))
 }
 
-/// A source that would not open: an error at the mount, with no
-/// rule's code.
+/// A source that would not open, or that is not written in the
+/// format it was handed over as: an error at the mount, under the
+/// code every host tells it by (the user's ruling of 2026-12-22,
+/// L110: "agreed, (a)"). The message is the reader's own words; a
+/// page's one source has no name and no target to say. It was told
+/// under `ERROR`, the code of a failure no rule has named.
 fn mount_error(message: String) -> quarb::Diagnostic {
-    quarb::Diagnostic::error(quarb::diagnostic::ERROR, "mount", message)
+    quarb::Diagnostic::error(quarb::diagnostic::SOURCE_NOT_OPENED, "mount", message)
 }
 
 /// A run's answer for JS: the lines, the HTML grid of a closing
@@ -313,8 +324,7 @@ pub fn archive(
     name: &str,
     now_millis: f64,
 ) -> Result<Vec<u8>, JsError> {
-    packed(|| run(format, input, query, now_millis), name, now_millis)
-        .map_err(|why| JsError::new(&why))
+    packed(|| run(format, input, query, now_millis), name, now_millis).map_err(|why| js_error(&why))
 }
 
 /// The page of the codes. A one-shot host has no session to take
@@ -405,7 +415,7 @@ impl Site {
     /// is a model file over the site, empty for none.
     pub fn open(bytes: &[u8], base_url: &str, model: &str) -> Result<Site, JsError> {
         let site = quarb_web::archive::open_tar(bytes, base_url)
-            .map_err(|e| JsError::new(&format!("reading the archive: {e}")))?;
+            .map_err(|e| js_error(&format!("reading the archive: {e}")))?;
         Self::over(site, model)
     }
 
@@ -416,13 +426,13 @@ impl Site {
     /// string. `base_url` and `model` as in [`open`](Self::open).
     pub fn from_pages(pages: &str, base_url: &str, model: &str) -> Result<Site, JsError> {
         let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(pages)
-            .map_err(|e| JsError::new(&format!("reading the pages: {e}")))?;
+            .map_err(|e| js_error(&format!("reading the pages: {e}")))?;
         let files = map
             .into_iter()
             .map(|(path, html)| {
                 let html = match html {
                     serde_json::Value::String(s) => Ok(s),
-                    _ => Err(JsError::new(&format!(
+                    _ => Err(js_error(&format!(
                         "page {path}: the value must be an HTML string"
                     ))),
                 }?;
@@ -444,12 +454,12 @@ impl Site {
         model: &str,
     ) -> Result<Site, JsError> {
         let model = quarb_model::parse_model(model)
-            .map_err(|e| JsError::new(&format!("reading the model: {e}")))?;
+            .map_err(|e| js_error(&format!("reading the model: {e}")))?;
         let defs = model.defs_text.clone();
         let inner = quarb_model::ModelAdapter::new(site, model);
         inner
             .check()
-            .map_err(|e| JsError::new(&format!("reading the model: {e}")))?;
+            .map_err(|e| js_error(&format!("reading the model: {e}")))?;
         Ok(Site { inner, defs })
     }
 
@@ -475,7 +485,7 @@ impl Site {
     /// bytes ([`archive`]): `//page | markdown | file(&::path)` and
     /// `site.zip` is the site as Markdown files.
     pub fn archive(&self, query: &str, name: &str, now_millis: f64) -> Result<Vec<u8>, JsError> {
-        packed(|| self.query(query, now_millis), name, now_millis).map_err(|why| JsError::new(&why))
+        packed(|| self.query(query, now_millis), name, now_millis).map_err(|why| js_error(&why))
     }
 
     /// The pages as locators, for a quick listing without a query.
@@ -553,13 +563,17 @@ mod tests {
         ));
         let d = &v["diagnostics"][0];
         assert!(d["lead"].is_null() && d["door"].is_null() && d["tail"].is_null());
-        // an error is the array's one item, with its door
-        let v: serde_json::Value = serde_json::from_str(&outcome_json(Err(
-            quarb::Diagnostic::error(quarb::diagnostic::ERROR, "mount", "no such file"),
-        )))
-        .unwrap();
+        // an error is the array's one item, with its door: a source
+        // that would not open, under its own code
+        let v: serde_json::Value =
+            serde_json::from_str(&outcome_json(Err(mount_error("no such file".to_string()))))
+                .unwrap();
         assert_eq!(v["ok"], false);
-        assert_eq!(v["diagnostics"][0]["code"], "ERROR");
+        assert_eq!(v["diagnostics"][0]["code"], "SOURCE_NOT_OPENED");
+        assert_eq!(
+            v["diagnostics"][0]["door"],
+            "https://quarb.org/diagnostics.html#code-SOURCE_NOT_OPENED"
+        );
     }
 
     const POEM: &str = "# The poem\n\nThree canticles.\n\n## The frame\n\nLast words.\n";

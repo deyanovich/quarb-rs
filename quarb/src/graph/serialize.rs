@@ -7,8 +7,7 @@ use super::*;
 /// the node-mode json pair. Built bottom-up on an explicit stack,
 /// so a document nested as deep as its source allows serializes
 /// within the thread's stack.
-#[cfg_attr(not(feature = "kaiv"), allow(dead_code))]
-pub(crate) fn node_to_json(adapter: &impl AstAdapter, node: NodeId) -> Value {
+pub(crate) fn node_to_json(adapter: &impl ArborAdapter, node: NodeId) -> Value {
     struct Frame {
         node: NodeId,
         children: Vec<NodeId>,
@@ -46,7 +45,7 @@ pub(crate) fn node_to_json(adapter: &impl AstAdapter, node: NodeId) -> Value {
 /// assembled from its children's, so the depth of the document
 /// never becomes the depth of the stack (and no nested value is
 /// built to be dropped).
-pub(crate) fn node_to_json_text(adapter: &impl AstAdapter, node: NodeId) -> String {
+pub(crate) fn node_to_json_text(adapter: &impl ArborAdapter, node: NodeId) -> String {
     struct Frame {
         node: NodeId,
         children: Vec<NodeId>,
@@ -75,31 +74,19 @@ pub(crate) fn node_to_json_text(adapter: &impl AstAdapter, node: NodeId) -> Stri
                 entries.push((k, v.to_json()));
             }
         }
-        let text = if entries.is_empty() {
-            // a container with nothing in it is written as what it
-            // is; a node that is no container is its own scalar
-            match empty_container(adapter, done.node) {
-                Some(true) => "{}".to_string(),
-                Some(false) => "[]".to_string(),
-                None => adapter
-                    .default_value(done.node)
-                    .unwrap_or(Value::Null)
-                    .to_json(),
-            }
-        } else {
-            // a list: every name is its item's ordinal, from one,
-            // on a node that does not say it is a record
-            let is_array = listed(&mut entries, || says_record(adapter, done.node));
-            if is_array {
+        let text = match form_of(adapter, done.node, &mut entries) {
+            Form::Array => {
                 let inner: Vec<&str> = entries.iter().map(|(_, t)| t.as_str()).collect();
                 format!("[{}]", inner.join(", "))
-            } else {
+            }
+            Form::Record => {
                 let inner: Vec<String> = entries
                     .iter()
                     .map(|(k, t)| format!("{}: {t}", Value::Str(k.clone()).to_json()))
                     .collect();
                 format!("{{{}}}", inner.join(", "))
             }
+            Form::Own(value) => value.to_json(),
         };
         match stack.last_mut() {
             Some(parent) => parent
@@ -110,75 +97,87 @@ pub(crate) fn node_to_json_text(adapter: &impl AstAdapter, node: NodeId) -> Stri
     }
 }
 
-/// Whether a node's entries are a list: every name the place of its
-/// item, the places one to the count, on a node that does not say it
-/// is a record. A list's entries are then put in the order of their
-/// places (a mixed array comes back in the source's order). Entries
-/// that are no list keep the order they came in: a record keyed by
-/// numbers was sorted on the way out by the list's rule, asked before
-/// the node was (`{"10": 1, "2": 2, "1": 3}` left `| json` as 1, 2,
-/// 10 where `| %` kept 10, 2, 1). One decision for the two
-/// serializers.
-fn listed<V>(entries: &mut [(String, V)], says_record: impl FnOnce() -> bool) -> bool {
+/// The form a node's value takes: the one decision of the two
+/// serializers, and of every writer that prints a node's subtree
+/// (`| json`, `| kaiv`, the row `@| #` reads of a node, a push into
+/// the session memory).
+enum Form {
+    /// An array of the entries' values, their names left out.
+    Array,
+    /// An object under the entries' names, in the order they come.
+    Record,
+    /// A node that holds nothing and is neither: its own value.
+    Own(Value),
+}
+
+/// Which form a node takes (ruling 2026-12-22): "A node is written
+/// as an array where it carries `list` and nowhere else. A table is
+/// then an object keyed by its rows' names whatever the keys are.
+/// The array of the rows is asked for." Nothing is inferred from the
+/// names of the entries. Until then a node whose entries were named
+/// one to their count was written as an array unless it said it was a
+/// record (the traits `object` and `map`): a table keyed 1, 2, 3 was
+/// an array of its rows and one keyed 1, 2, 4 an object, so a deleted
+/// row changed the form of the whole answer.
+///
+/// A list's entries are put in the order of their places where their
+/// names are the places (an array of the property reading comes back
+/// in the source's order: its containers are children and its scalars
+/// properties, and the entries arrive as the children, then the
+/// properties). Every other node with entries is a record that keeps
+/// their names and the order they came in.
+///
+/// A node with no entries: a list is the empty array; a node with no
+/// trait at all is the empty record, unless it has a value of its
+/// own (a scalar leaf of a reader that names no kinds), which it
+/// then is, as before; a node of another kind stays its own value
+/// (an element with no content is its empty text).
+fn form_of<V>(adapter: &impl ArborAdapter, node: NodeId, entries: &mut [(String, V)]) -> Form {
+    let traits = adapter.traits(node);
+    if traits.iter().any(|t| t == "list") {
+        in_place_order(entries);
+        return Form::Array;
+    }
+    if !entries.is_empty() {
+        return Form::Record;
+    }
+    match adapter.default_value(node) {
+        Some(value) => Form::Own(value),
+        None if traits.is_empty() => Form::Record,
+        None => Form::Own(Value::Null),
+    }
+}
+
+/// A list's entries in the order of their places, where their names
+/// are the places one to the count, each as it is written (`01` is a
+/// name). Entries with any other name among them keep the order they
+/// came in.
+fn in_place_order<V>(entries: &mut [(String, V)]) {
+    let place = |name: &str| match name.parse::<usize>() {
+        Ok(n) if name == n.to_string() => Some(n),
+        _ => None,
+    };
     let mut places: Vec<usize> = Vec::with_capacity(entries.len());
     for (name, _) in entries.iter() {
-        match name.parse::<usize>() {
-            // the place as it is written: `01` is a name
-            Ok(n) if *name == n.to_string() => places.push(n),
-            _ => return false,
+        match place(name) {
+            Some(n) => places.push(n),
+            None => return,
         }
     }
-    let mut sorted = places.clone();
-    sorted.sort_unstable();
-    if !sorted.iter().enumerate().all(|(i, n)| *n == i + 1) || says_record() {
-        return false;
-    }
-    entries.sort_by_key(|(name, _)| name.parse::<usize>().unwrap_or(usize::MAX));
-    true
-}
-
-/// Whether a node says of itself that it is a record: the kind a
-/// mapping has in the adapters of the JSON data model (`<object>`
-/// in JSON, YAML and TOML; `<map>` in CBOR, the document stores and
-/// Kubernetes). A mapping keyed `"1"`, `"2"` (a map by id, a common
-/// shape, and CBOR's integer keys) has the names a two-item list
-/// has; its kind tells them apart, and it keeps its keys on the
-/// way out. A node that says nothing is told by its names.
-pub(crate) fn says_record(adapter: &impl AstAdapter, node: NodeId) -> bool {
-    adapter
-        .traits(node)
-        .iter()
-        .any(|t| t == "object" || t == "map")
-}
-
-/// What a node with no entries is, where its kind says it is a
-/// container: `Some(true)` a record (`{}`), `Some(false)` a list
-/// (`[]`), `None` a node that is no container and is its own
-/// scalar. An empty object and an empty array were both written
-/// null, so a document did not come back from `| json` as it was
-/// read.
-fn empty_container(adapter: &impl AstAdapter, node: NodeId) -> Option<bool> {
-    let traits = adapter.traits(node);
-    if traits.iter().any(|t| t == "object" || t == "map") {
-        Some(true)
-    } else if traits.iter().any(|t| t == "list") {
-        Some(false)
-    } else {
-        None
+    places.sort_unstable();
+    if places.iter().enumerate().all(|(i, n)| *n == i + 1) {
+        entries.sort_by_key(|(name, _)| place(name));
     }
 }
 
 /// The value of a node whose children are already built: the
 /// entries (children, then the enumerated properties a child does
 /// not shadow — a reading that keeps scalars off the tree) as a
-/// list when every name is its item's ordinal (from one, as a
-/// list item is named: ruling 2026-11-14) and the node does not say
-/// it is a record ([`says_record`]), else a record; a node with no
-/// entries is the empty record or the empty list where its kind
-/// says it is a container, else its own scalar.
-#[cfg_attr(not(feature = "kaiv"), allow(dead_code))]
+/// list where the node carries the trait `list`, else as a record
+/// under their names; a node with no entries is the empty list, the
+/// empty record or its own value ([`form_of`]).
 pub(crate) fn node_value_from(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     node: NodeId,
     mut entries: Vec<(String, Value)>,
 ) -> Value {
@@ -187,25 +186,17 @@ pub(crate) fn node_value_from(
             entries.push((k, v));
         }
     }
-    if entries.is_empty() {
-        return match empty_container(adapter, node) {
-            Some(true) => Value::Record(Vec::new().into()),
-            Some(false) => Value::list(Vec::new()),
-            None => adapter.default_value(node).unwrap_or(Value::Null),
-        };
-    }
-    let is_array = listed(&mut entries, || says_record(adapter, node));
-    if is_array {
-        Value::list(entries.into_iter().map(|(_, v)| v).collect())
-    } else {
-        Value::Record(entries.into())
+    match form_of(adapter, node, &mut entries) {
+        Form::Array => Value::list(entries.into_iter().map(|(_, v)| v).collect()),
+        Form::Record => Value::Record(entries.into()),
+        Form::Own(value) => value,
     }
 }
 
 /// Serialize a node's subtree as XML: the node's name is the tag
 /// (an unnamed root emits its children bare); children nest, a
 /// leaf carries its scalar as text.
-pub(crate) fn node_to_xml(adapter: &impl AstAdapter, node: NodeId) -> String {
+pub(crate) fn node_to_xml(adapter: &impl ArborAdapter, node: NodeId) -> String {
     match adapter.name(node) {
         Some(tag) => node_to_xml_named(adapter, node, &xml_tag(&tag)),
         None => adapter
@@ -222,7 +213,7 @@ pub(crate) fn node_to_xml(adapter: &impl AstAdapter, node: NodeId) -> String {
     }
 }
 
-pub(crate) fn node_to_xml_named(adapter: &impl AstAdapter, node: NodeId, tag: &str) -> String {
+pub(crate) fn node_to_xml_named(adapter: &impl ArborAdapter, node: NodeId, tag: &str) -> String {
     // Bottom-up on an explicit stack, as the JSON form: a node's
     // element is assembled once its children's are.
     struct Frame {
@@ -310,10 +301,29 @@ pub(crate) fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// The name an element's own text stood under until 0.80, in the
+/// record that `decode(xml)` answered and in the one that `| xml`
+/// read. The text stands under the empty name in both (the user's
+/// ruling of 2026-12-23 on IM44), and the writer refuses a record
+/// that still holds this name.
+const RETIRED_TEXT_NAME: &str = "#text";
+
 /// Serialize a value as XML, wrapping it in `<tag>` when it needs
 /// a name (a scalar, or a list's items). A record's `@name`
-/// fields become attributes, `#text` its text, the rest nested
-/// elements — the inverse of the decode convention.
+/// fields become attributes, the field under the empty name its
+/// text, the rest nested elements — the inverse of the decode
+/// convention (spec: Value Commands, Encodings and digests, "`| xml`
+/// writes such a record back as it was read"; the user's ruling of
+/// 2026-12-23 on IM44).
+///
+/// Until 0.80 the text's field was `#text`, and a field under the
+/// empty name was written as a child named `item`. A record that
+/// still holds `#text` is refused in a sentence that names the
+/// empty name, as a command refuses a retired spelling (`'| [1]' is
+/// retired: …`): the name is no XML name, so its field would be
+/// written as a child named `item`, the text silently in an element
+/// of its own. (Keeping the name for a release under a warning
+/// would take a code of its own in the inventory of diagnostics.)
 pub(crate) fn value_to_xml(v: &Value, tag: &str) -> String {
     match v {
         Value::Record(fields) => {
@@ -322,8 +332,15 @@ pub(crate) fn value_to_xml(v: &Value, tag: &str) -> String {
             for (k, val) in fields {
                 if let Some(a) = k.strip_prefix('@') {
                     attrs.push_str(&format!(" {a}=\"{}\"", xml_escape(&val.to_string())));
-                } else if k == "#text" {
+                } else if k.is_empty() {
                     body.push_str(&xml_escape(&val.to_string()));
+                } else if k == RETIRED_TEXT_NAME {
+                    crate::value::ambient::record_refusal(
+                        "the field \"#text\" of a record handed to '| xml' is retired: an \
+                         element's own text is the field under the empty name, as decode(xml) \
+                         answers it, %(\"@currency\" = \"EUR\"; \"\" = \"12.50\")"
+                            .to_string(),
+                    );
                 } else if let Value::List(items) = val {
                     for it in items.iter() {
                         body.push_str(&value_to_xml(it, &xml_tag(k)));

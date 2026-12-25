@@ -217,11 +217,11 @@ fn walk_pred_in<V: Visitor + ?Sized>(v: &mut V, e: &PredExpr) {
             v.pred(b);
         }
         PredExpr::Not(a) => v.pred(a),
-        PredExpr::Compare(l, _, r) => {
+        PredExpr::Compare(l, _, r, _) => {
             v.operand(l);
             v.operand(r);
         }
-        PredExpr::Chain(operands, _) => operands.iter().for_each(|o| v.operand(o)),
+        PredExpr::Chain(operands, _, _) => operands.iter().for_each(|o| v.operand(o)),
         PredExpr::Truthy(o) => v.operand(o),
     }
 }
@@ -261,12 +261,20 @@ fn walk_operand_in<V: Visitor + ?Sized>(v: &mut V, o: &Operand) {
             match shape {
                 crate::syntax::ast::ProjShape::Value(x)
                 | crate::syntax::ast::ProjShape::Key { key: x, .. } => v.operand(x),
-                crate::syntax::ast::ProjShape::Columns { items, index, .. } => {
+                crate::syntax::ast::ProjShape::Columns {
+                    items,
+                    index,
+                    casts,
+                    autoindex: _,
+                } => {
                     for (_, item) in items {
                         v.operand(item);
                     }
                     if let Some(i) = index {
                         v.operand(i);
+                    }
+                    for c in casts {
+                        v.operand(c);
                     }
                 }
             }

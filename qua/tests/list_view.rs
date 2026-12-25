@@ -143,7 +143,7 @@ fn the_gather_is_one_item_per_thread() {
     assert_eq!(values("/*[::year > 5000]::title @| @"), ["@()"]);
     assert_eq!(values("/*[::year > 5000]::title @| rows"), ["@()"]);
     assert_eq!(
-        values("= 1 | %(l = (^/*[::year > 5000]::title @| @))"),
+        values("^ | 1 | %(l = (^/*[::year > 5000]::title @| @))"),
         ["%(l = @())"]
     );
 }

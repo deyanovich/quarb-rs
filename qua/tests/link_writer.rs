@@ -207,3 +207,72 @@ fn code_around_a_link_reads_back() {
     assert_eq!(ok(&d, "^ | markdown", "text:back.md"), markdown);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `qua` over a query and several mount strings: standard output as
+/// printed.
+fn ok_over(dir: &Path, query: &str, targets: &[&str]) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+        .env("QUARB_LOCALE", "C")
+        .current_dir(dir)
+        .arg(query)
+        .args(targets)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    assert!(out.status.success(), "{query} {targets:?}: {err}");
+    assert_eq!(err, "", "{query} {targets:?}");
+    String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+}
+
+/// A table's cell is written with its links and its code whatever
+/// stands between the writer and the reading (the Readings,
+/// Serialization Commands: "The renderer is adapter-generic", "A
+/// `ref` is written as a link wherever it stands, a table's cell
+/// included"): the document alone, one of two mounts, a document of
+/// a directory. (The reading named each cell's node to the writer by
+/// its own number, in a value: under two mounts the mount table was
+/// asked for a number that was another node's or none, and the cells
+/// were written as their words, with no word said; under a
+/// directory the number was past the directory's nodes and the
+/// process ended. The review of 2026-12-17, text B1.)
+#[test]
+fn a_cell_keeps_its_links_under_any_mount() {
+    let dir = std::env::temp_dir().join(format!("quarb-linkwriter-{}-cells", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("shelf")).unwrap();
+    let notes = "# Notes\n\nA paragraph of the first document.\n";
+    let poets = "# Poets\n\n| Poet | Work |\n|------|------|\n\
+                 | Homer | the [Iliad](http://example.org/iliad) and `menin` |\n\
+                 | Dante | the [Commedia](http://example.org/commedia) |\n";
+    for at in ["", "shelf/"] {
+        std::fs::write(dir.join(format!("{at}notes.md")), notes).unwrap();
+        std::fs::write(dir.join(format!("{at}poets.md")), poets).unwrap();
+    }
+    let markdown = "| Poet | Work |\n|---|---|\n\
+                    | Homer | the [Iliad](http://example.org/iliad) and `menin` |\n\
+                    | Dante | the [Commedia](http://example.org/commedia) |";
+    let html = "<tr><td>Homer</td><td>the <a href=\"http://example.org/iliad\">Iliad</a> and \
+                <code>menin</code></td></tr>";
+    for targets in [
+        &["text:poets.md"][..],
+        &["a=text:notes.md", "b=text:poets.md"],
+        &["a=text:poets.md", "b=text:notes.md"],
+        &["text:shelf"],
+        &["a=text:shelf", "b=text:notes.md"],
+    ] {
+        assert_eq!(
+            ok_over(&dir, "//*<tabula> | markdown", targets),
+            markdown,
+            "{targets:?}"
+        );
+        let written = ok_over(&dir, "//*<tabula> | html", targets);
+        assert!(written.contains(html), "{targets:?}: {written}");
+        // and `| #` reads the same grid everywhere
+        assert_eq!(
+            ok_over(&dir, "//*<tabula> | #", targets),
+            "#(@(Poet; Work);\n  %(\"Homer\"; \"the Iliad and menin\");\n  %(\"Dante\"; \"the Commedia\"))",
+            "{targets:?}"
+        );
+    }
+}

@@ -5,7 +5,7 @@
 //! decoded under the mount's rule, the HTML readable as HTML
 //! through the compose graft.
 
-use quarb::{AstAdapter, QueryResult};
+use quarb::{ArborAdapter, QueryResult};
 use quarb_archive::ArchiveAdapter;
 
 const BOUNDARY: &str = "----MultipartBoundary--abc123----";
@@ -45,7 +45,7 @@ fn mhtml() -> Vec<u8> {
     s.into_bytes()
 }
 
-fn values<A: AstAdapter>(a: &A, q: &str) -> Vec<String> {
+fn values<A: ArborAdapter>(a: &A, q: &str) -> Vec<String> {
     match quarb::run(q, a).unwrap() {
         QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
         QueryResult::Nodes(ns) => ns.iter().map(|n| a.name(*n).unwrap_or_default()).collect(),

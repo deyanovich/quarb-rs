@@ -98,7 +98,8 @@ mod tests {
         );
         // A method of ndarray, the input its receiver; the
         // two-dimensional array it returns comes back as a table
-        // (an array, no header), read by its rows.
+        // (a matrix: no header, the columns all numbers), read by its
+        // rows.
         let t = agg(
             "transpose",
             Value::list(vec![nums(&[1, 2, 3]), nums(&[4, 5, 6])]),
@@ -107,7 +108,7 @@ mod tests {
         .unwrap();
         let Value::Table(f) = &t else { panic!("{t:?}") };
         assert!(
-            f.header.is_none() && f.kind().starts_with("an array 3×2"),
+            f.header.is_none() && f.kind().starts_with("a matrix 3×2"),
             "{}",
             f.kind()
         );

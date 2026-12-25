@@ -8,10 +8,29 @@
 //! in a `warning:` line on stderr; without it such a construct is
 //! refused, the refusal naming the flag.
 
+use std::io::Read;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    const USAGE: &str = "usage: xpath2quarb [--lenient] <XPATH>";
+    // (the help was read as the thing to translate: `--help` ended in
+    // a refusal of a query or a statement. Lang's finding of
+    // 2026-12-18.)
+    const HELP: &str = concat!(
+        "xpath2quarb: translate an XPath 1.0 expression to a Quarb query.\n",
+        "\n",
+        "usage: xpath2quarb [--lenient] [XPATH]\n",
+        "\n",
+        "The expression is the operand, or standard input where none is given. The\n",
+        "query goes to standard output, notes and warnings to standard error.\n",
+        "  --lenient   write a construct that has no exact form in its nearest one, with a\n",
+        "              warning that names what differs (without it such a one is refused)\n",
+        "  -h, --help  this text",
+    );
+    if std::env::args().skip(1).any(|a| a == "--help" || a == "-h") {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    const USAGE: &str = "usage: xpath2quarb [--lenient] [XPATH]";
     let mut lenient = false;
     let mut xpath = None;
     for arg in std::env::args().skip(1) {
@@ -24,9 +43,18 @@ fn main() -> ExitCode {
             }
         }
     }
-    let Some(xpath) = xpath else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
+    // (the operand, or standard input where none is given, as the
+    // five other translators take their text)
+    let xpath = match xpath {
+        Some(xpath) => xpath,
+        None => {
+            let mut s = String::new();
+            if let Err(e) = std::io::stdin().read_to_string(&mut s) {
+                eprintln!("error: standard input: {e}");
+                return ExitCode::from(2);
+            }
+            s
+        }
     };
     let result = if lenient {
         quarb_xpath::translate_lenient(&xpath)

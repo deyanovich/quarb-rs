@@ -26,7 +26,7 @@
 //! this one, `cloc` becomes a join: comments from the grammar,
 //! totals and blanks from here.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 /// A Quarb adapter over the lines of a text.
 pub struct LinesAdapter {
@@ -44,10 +44,17 @@ impl LinesAdapter {
 
     /// A locator path to `node`, like `/line[3]`, for rendering.
     pub fn locator(&self, node: NodeId) -> String {
-        if node.0 == 0 {
-            "/".to_string()
-        } else {
-            format!("/line[{}]", node.0)
+        // The node's path, as `:path` answers it (spec: Data
+        // Provenance, "A node prints as this locator on every
+        // mount"): the ordinal stands where the name repeats, so a
+        // lone line is `/line`, which printed `/line[1]`. Written
+        // here from the line's number, since the general writer
+        // ([`quarb::locator_path`]) lists a node's siblings, and a
+        // file's lines are listed for nothing.
+        match (node.0, self.lines.len()) {
+            (0, _) => "/".to_string(),
+            (_, 1) => "/line".to_string(),
+            (k, _) => format!("/line[{k}]"),
         }
     }
 
@@ -62,7 +69,7 @@ impl LinesAdapter {
     }
 }
 
-impl AstAdapter for LinesAdapter {
+impl ArborAdapter for LinesAdapter {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false
@@ -98,6 +105,14 @@ impl AstAdapter for LinesAdapter {
         if node.0 == 0 { None } else { Some(NodeId(0)) }
     }
 
+    /// The text and its lines, and no id past them. (The default
+    /// guard asks `parent` and `name`, which answer every id but the
+    /// root's by arithmetic: `((!99999))` over a text of three lines
+    /// was a line.)
+    fn has_node(&self, node: NodeId) -> bool {
+        node.0 <= self.lines.len() as u64
+    }
+
     /// The kind first (spec: Traits): the root is the `text`, every
     /// other node a `line`, a blank one `blank` too.
     fn traits(&self, node: NodeId) -> Vec<String> {
@@ -109,6 +124,14 @@ impl AstAdapter for LinesAdapter {
             out.push("blank".to_string());
         }
         out
+    }
+
+    /// The lines stand in the text's order and bear no name (spec:
+    /// Digests, "The chain and the nesting"): the text orders them,
+    /// and `line` is this reader's word for each, no name that the
+    /// text gives.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        (node.0 == 0).then_some(quarb::adapter::ChildrenStand::Items)
     }
 
     /// The line's text, verbatim.
@@ -188,8 +211,15 @@ impl LinesStream {
             }
             let start = at;
             at += n as u64;
-            let body = line.strip_suffix(b"\n").unwrap_or(&line);
-            let body = body.strip_suffix(b"\r").unwrap_or(body);
+            // A line ends at a line feed, a carriage return before
+            // it taken off with it. A last line with no line feed
+            // keeps a carriage return it ends in, as the whole
+            // reading does (`str::lines`): it was taken off here,
+            // and `a\r` was "a" streamed and "a\r" read whole.
+            let body = match line.strip_suffix(b"\n") {
+                Some(body) => body.strip_suffix(b"\r").unwrap_or(body),
+                None => &line[..],
+            };
             // a BOM opens no line
             let bom = if start == 0 && body.starts_with(b"\xEF\xBB\xBF") {
                 3
@@ -197,6 +227,17 @@ impl LinesStream {
                 0
             };
             let body = &body[bom..];
+            // Bytes that are no UTF-8 are no text of this door: the
+            // caller reads the file whole, by what it declares, or
+            // refuses it naming the option. (They were read with
+            // replacement characters and nothing said, where a
+            // smaller file with the same bytes is refused.)
+            if std::str::from_utf8(body).is_err() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("line {} holds bytes that are no UTF-8", starts.len() + 1),
+                ));
+            }
             let is_blank = body.iter().all(|c| c.is_ascii_whitespace());
             if is_blank {
                 n_blank += 1;
@@ -221,10 +262,17 @@ impl LinesStream {
     }
 
     pub fn locator(&self, node: NodeId) -> String {
-        if node.0 == 0 {
-            "/".to_string()
-        } else {
-            format!("/line[{}]", node.0)
+        // The node's path, as `:path` answers it (spec: Data
+        // Provenance, "A node prints as this locator on every
+        // mount"): the ordinal stands where the name repeats, so a
+        // lone line is `/line`, which printed `/line[1]`. Written
+        // here from the line's number, since the general writer
+        // ([`quarb::locator_path`]) lists a node's siblings, and a
+        // file's lines are listed for nothing.
+        match (node.0, self.starts.len()) {
+            (0, _) => "/".to_string(),
+            (_, 1) => "/line".to_string(),
+            (k, _) => format!("/line[{k}]"),
         }
     }
 
@@ -286,7 +334,7 @@ impl LinesStream {
     }
 }
 
-impl AstAdapter for LinesStream {
+impl ArborAdapter for LinesStream {
     fn estimate(&self, _scope: &[&str], plan: &quarb::StepPlan<'_>) -> Option<quarb::Estimate> {
         let n = self.starts.len() as u64;
         let nodes = match plan.limit {
@@ -304,6 +352,20 @@ impl AstAdapter for LinesStream {
 
     fn root(&self) -> NodeId {
         NodeId(0)
+    }
+
+    /// The text and its lines, and no id past them, as the text
+    /// held in memory answers ([`LinesAdapter`]'s guard).
+    fn has_node(&self, node: NodeId) -> bool {
+        node.0 <= self.starts.len() as u64
+    }
+
+    /// This source defines no references to resolve, as the whole
+    /// reading says of itself. (The stream left the default: a
+    /// resolution answered no node where the whole reading refuses
+    /// it, and a reverse one was refused in other words.)
+    fn resolves_references(&self) -> bool {
+        false
     }
 
     fn walks_for_references(&self) -> bool {
@@ -355,6 +417,12 @@ impl AstAdapter for LinesStream {
             out.push("blank".to_string());
         }
         out
+    }
+
+    /// The lines in the text's order, with no name, as the whole
+    /// reader has them ([`LinesAdapter`]).
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        (node.0 == 0).then_some(quarb::adapter::ChildrenStand::Items)
     }
 
     fn default_value(&self, node: NodeId) -> Option<Value> {

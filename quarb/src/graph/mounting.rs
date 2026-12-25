@@ -21,6 +21,7 @@
 //! keeps its sources its own way (files, fetched texts, Python
 //! objects) and asks here what stands after a line.
 
+use crate::target::Target;
 use crate::{Diagnostic, MountString};
 
 /// A source as a session holds it.
@@ -30,7 +31,8 @@ pub struct Standing {
     /// source stands alone; beside others a source always has a name.
     pub name: Option<String>,
     /// Its target as an opener takes it: readings, path, options.
-    pub target: String,
+    /// It prints masked; an opener asks for `target.raw()`.
+    pub target: Target,
 }
 
 /// What a host knows that the rules do not.
@@ -167,6 +169,30 @@ pub fn say_origins_lost(warnings: &mut [Diagnostic]) {
     }
 }
 
+/// What `remount` is told where the session's memory holds values
+/// with origins (the user's ruling of 2026-12-19, AS170: "(a) as
+/// recommended"): reading the sources again is the line's own work
+/// and is not told of it, and that the values answer no origins
+/// after it is, under the same code. One text for every host, with
+/// the line as its site.
+pub fn origins_lost_info(site: &str) -> Diagnostic {
+    Diagnostic::info(crate::diagnostic::SOURCES_REMOUNTED, site, ORIGINS_LOST)
+}
+
+/// `remount`'s line of the origins ([`origins_lost_info`]).
+const ORIGINS_LOST: &str =
+    "the values in the session's memory answer no origins after the sources are read again";
+
+/// Whether what a line is told holds `remount`'s line of the
+/// origins already: a host that adds the clause to every line that
+/// read the sources again ([`say_origins_lost`]) leaves that one as
+/// it is.
+pub fn tells_origins_lost(warnings: &[Diagnostic]) -> bool {
+    warnings
+        .iter()
+        .any(|d| d.code == crate::diagnostic::SOURCES_REMOUNTED && d.message == ORIGINS_LOST)
+}
+
 impl Mounting {
     /// Whether what stands is an apex mount.
     pub fn is_apex(&self) -> bool {
@@ -188,7 +214,9 @@ fn names(sources: &[Standing], host: &Host) -> String {
 }
 
 fn name_of(s: &Standing, host: &Host) -> Option<String> {
-    s.name.clone().or_else(|| (host.default_name)(&s.target))
+    s.name
+        .clone()
+        .or_else(|| (host.default_name)(s.target.raw()))
 }
 
 /// A target's path, its options set aside: what tells one source
@@ -212,7 +240,10 @@ pub fn mount_into(
     incoming: &[MountString],
     host: &Host,
 ) -> Result<Mounting, String> {
-    let refused = |why: String| why;
+    // (a refusal quotes the target it refuses, and its words pass
+    // through the mask as an error's do: these bear no code and are
+    // no `QuarbError`, so the mask is asked here)
+    let refused = |why: String| crate::target::masked(&why).into_owned();
     let mut now: Vec<(Standing, Origin)> = standing
         .iter()
         .cloned()
@@ -224,17 +255,18 @@ pub fn mount_into(
     // at once are named mounts, each under its own name
     let brought = incoming
         .iter()
-        .filter(|m| !m.target.starts_with('?'))
+        .filter(|m| !m.target.raw().starts_with('?'))
         .count();
     for (nth, string) in incoming.iter().enumerate() {
         let current: Vec<Standing> = now.iter().map(|(s, _)| s.clone()).collect();
         // the source that stands, read again under other options
-        if let Some(options) = string.target.strip_prefix('?') {
+        if let Some(options) = string.target.raw().strip_prefix('?') {
             let at = match &string.name {
                 None => {
                     if now.len() != 1 {
                         return Err(refused(format!(
-                            "name the source to re-read, 'mount NAME=?{options}'; the sources: {}",
+                            "name the source to re-read, 'mount NAME={}'; the sources: {}",
+                            string.target,
                             names(&current, host)
                         )));
                     }
@@ -250,7 +282,7 @@ pub fn mount_into(
                         ))
                     })?,
             };
-            now[at].0.target = (host.under_options)(&now[at].0.target, options);
+            now[at].0.target = Target::new((host.under_options)(now[at].0.target.raw(), options));
             now[at].1 = match now[at].1 {
                 Origin::Kept(was) | Origin::Reread(was) => Origin::Reread(was),
                 brought => brought,
@@ -262,7 +294,7 @@ pub fn mount_into(
             let apex = current[0].clone();
             if string.name.is_none()
                 && brought == 1
-                && path_of(&string.target) == path_of(&apex.target)
+                && path_of(string.target.raw()) == path_of(apex.target.raw())
             {
                 // the apex mount's own source, mounted again with no
                 // name: it is read again where it stands
@@ -278,35 +310,36 @@ pub fn mount_into(
             now.clear();
             // the same source brought back under a name by this line
             let back = incoming.iter().find(|m| {
-                !m.target.starts_with('?') && path_of(&m.target) == path_of(&apex.target)
+                !m.target.raw().starts_with('?')
+                    && path_of(m.target.raw()) == path_of(apex.target.raw())
             });
             let message = match back {
                 Some(m) => {
                     let name = m
                         .name
                         .clone()
-                        .or_else(|| (host.default_name)(&m.target))
+                        .or_else(|| (host.default_name)(m.target.raw()))
                         .unwrap_or_default();
                     format!(
                         "'{}' stood at the root with no name, an apex mount, and an apex mount \
                          stands alone: it is mounted as /{name} now, and the paths that opened \
                          at its root open at /{name}",
-                        crate::target::redact(&apex.target)
+                        apex.target
                     )
                 }
                 None => {
-                    let named = |target: &str, written: &Option<String>| {
+                    let named = |target: &Target, written: &Option<String>| {
                         let name = written
                             .clone()
-                            .or_else(|| (host.default_name)(target))
+                            .or_else(|| (host.default_name)(target.raw()))
                             .unwrap_or_else(|| "NAME".to_string());
-                        format!("{name}={}", crate::target::redact(target))
+                        format!("{name}={target}")
                     };
                     let both = std::iter::once(named(&apex.target, &None))
                         .chain(
                             incoming
                                 .iter()
-                                .filter(|m| !m.target.starts_with('?'))
+                                .filter(|m| !m.target.raw().starts_with('?'))
                                 .map(|m| named(&m.target, &m.name)),
                         )
                         .collect::<Vec<_>>()
@@ -315,14 +348,13 @@ pub fn mount_into(
                         "'{}' stood at the root with no name, an apex mount, and left the \
                          session: an apex mount stands alone, and '{}' was mounted over it; to \
                          have both, 'mount {both}'",
-                        crate::target::redact(&apex.target),
-                        crate::target::redact(&string.text())
+                        apex.target, string
                     )
                 }
             };
             warnings.push(Diagnostic::warning(
                 crate::diagnostic::APEX_DROPPED,
-                crate::target::redact(&string.text()),
+                string.to_string(),
                 message,
             ));
         }
@@ -341,7 +373,7 @@ pub fn mount_into(
         // among named mounts: a source with no name takes its file's
         let name = match &string.name {
             Some(name) => name.clone(),
-            None => (host.default_name)(&string.target).ok_or_else(|| {
+            None => (host.default_name)(string.target.raw()).ok_or_else(|| {
                 refused(format!(
                     "'{}' gives no name to mount it under beside the other sources: write one, \
                      'NAME={}'",
@@ -360,15 +392,14 @@ pub fn mount_into(
         {
             Some(at) => {
                 let old = &current[at];
-                if path_of(&old.target) != path_of(&string.target) {
+                if path_of(old.target.raw()) != path_of(string.target.raw()) {
                     warnings.push(Diagnostic::warning(
                         crate::diagnostic::MOUNT_REPLACED,
-                        crate::target::redact(&string.text()),
+                        string.to_string(),
                         format!(
                             "/{name} was '{}' and is '{}' now: a mount under a name that stands \
                              takes that mount's place; under another name both stand",
-                            crate::target::redact(&old.target),
-                            crate::target::redact(&string.target)
+                            old.target, string.target
                         ),
                     ));
                 }
@@ -381,7 +412,7 @@ pub fn mount_into(
     if now.len() > 1 {
         for (s, _) in &mut now {
             if s.name.is_none() {
-                let name = (host.default_name)(&s.target).ok_or_else(|| {
+                let name = (host.default_name)(s.target.raw()).ok_or_else(|| {
                     refused(format!(
                         "'{}' gives no name to mount it under beside the other sources: write \
                          one, 'NAME={}'",
@@ -396,7 +427,10 @@ pub fn mount_into(
     // the line changed the sources where it brought one or read one
     // again; what stood beside it and stays was read again with it
     let changed = origin.iter().any(|o| !matches!(o, Origin::Kept(_)));
-    let site = incoming.first().map(MountString::text).unwrap_or_default();
+    let site = incoming
+        .first()
+        .map(MountString::to_string)
+        .unwrap_or_default();
     let read_again = if changed {
         told_read_again(&sources, &origin, &site, host, &mut warnings)
     } else {
@@ -498,7 +532,7 @@ mod tests {
     fn st(name: Option<&str>, target: &str) -> Standing {
         Standing {
             name: name.map(str::to_string),
-            target: target.to_string(),
+            target: target.into(),
         }
     }
 
@@ -523,8 +557,8 @@ mod tests {
         m.sources
             .iter()
             .map(|s| match &s.name {
-                Some(n) => format!("{n}={}", s.target),
-                None => s.target.clone(),
+                Some(n) => format!("{n}={}", s.target.raw()),
+                None => s.target.raw().to_string(),
             })
             .collect()
     }

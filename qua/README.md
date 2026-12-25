@@ -69,7 +69,7 @@ file, a repository with a log.
 
 ## Output for other programs
 
-`--json`, `--jsonl` and `--csv` print the same answer for a
+`--json`, `--jsonl` and `--csv` print the same result for a
 program, and `--pretty` as a table for a reader:
 
 ```text

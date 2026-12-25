@@ -133,3 +133,99 @@ fn a_fresh_name_hides_from_the_named_view_and_the_positions() {
         rows[0]
     );
 }
+
+/// The lines `qua` prints for `query` over `file` in `dir`.
+fn qua(dir: &std::path::Path, query: &str, file: &str) -> Vec<String> {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+        .env("QUARB_LOCALE", "C")
+        .current_dir(dir)
+        .args([query, file])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{query}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// A query in the body of a data-aware macro answers as the same
+/// query outside does: the expansion "mounts the queried dataset as
+/// the root child `data`, so the body reads the data at expansion
+/// time" (spec: Data-aware macros). The adapter the body runs on left
+/// forty-two of the trait's methods to their defaults, so a text was
+/// not grafted at a step (the count read 0) and a reference was not
+/// followed by the node's own property (the read was null); the
+/// review of 2026-12-17, graph W1.
+#[test]
+fn a_macros_body_reads_the_data_as_a_query_outside_does() {
+    let dir = std::env::temp_dir().join(format!("quarb-templates-{}-body", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("p.csv"),
+        "id,payload\n1,\"{\"\"k\"\": 1}\"\n2,\"{\"\"k\"\": 2}\"\n3,plain\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("ref.json"),
+        r##"{"defs": {"a": {"v": 7}}, "use": {"$ref": "#/defs/a"}}"##,
+    )
+    .unwrap();
+
+    // a cell of a row, named by its column under a notation
+    assert_eq!(
+        qua(&dir, "/row/payload<json>/k | 1 @| count", "p.csv"),
+        ["2"]
+    );
+    assert_eq!(
+        qua(
+            &dir,
+            "macro &m!: q(@(${/data/row/payload<json>/k | 1 @| count})); ^ | &m!",
+            "p.csv"
+        ),
+        ["@(2)"]
+    );
+    // a reference followed by the node's own property
+    assert_eq!(qua(&dir, "/use-->::v", "ref.json"), ["7"]);
+    assert_eq!(
+        qua(
+            &dir,
+            "macro &m!: q(@(${/data/use-->::v})); ^ | &m!",
+            "ref.json"
+        ),
+        ["@(7)"]
+    );
+    // a text grafted on demand: the composing layer stands behind
+    // the data (the body was refused, "this host has none")
+    assert_eq!(
+        qua(
+            &dir,
+            "macro &m!: q(@(${/data/row | ::payload | graft(json) | ::k @| sum})); ^ | &m!",
+            "p.csv"
+        ),
+        ["@(3)"]
+    );
+    // what a node records of itself: its path under its mount (it
+    // read "/data/use", the path from the expansion's root) and the
+    // keys it answers (none were listed)
+    assert_eq!(
+        qua(&dir, "/use | @(:path; :meta)", "ref.json"),
+        [r#"@("/use"; @(:::type; :::length))"#]
+    );
+    assert_eq!(
+        qua(
+            &dir,
+            "macro &m!: q(@(${/data/use | @(:path; :meta)})); ^ | &m!",
+            "ref.json"
+        ),
+        [r#"@(@("/use"; @(:::type; :::length)))"#]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

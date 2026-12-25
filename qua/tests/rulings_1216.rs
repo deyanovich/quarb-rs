@@ -206,7 +206,10 @@ fn a_duckdb_file_is_read_in_the_schema_the_mount_names() {
     // a pushed plan reads it too, and answers as the scan
     let (sum, told) = good(&["--diagnostics=info", "/books/*::lines @| sum", archive]);
     assert_eq!(sum, "21891");
-    assert!(told.contains("SELECT SUM(lines) FROM books"), "{told}");
+    assert!(
+        told.contains("SELECT SUM(books.lines) FROM books"),
+        "{told}"
+    );
     assert_eq!(
         good(&["--no-pushdown", "/books/*::lines @| sum", archive]).0,
         "21891"

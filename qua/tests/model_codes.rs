@@ -191,19 +191,27 @@ fn an_error_inside_keeps_its_own_code() {
     assert!(!e.contains("MODEL_SYNTAX"), "{e}");
 }
 
+/// A model that cannot be opened or read is a file the run names
+/// and cannot open: SOURCE_NOT_OPENED at the model, and a model that
+/// a model uses the same (the user's ruling of 2026-12-23 on L114,
+/// "(a)"). Both printed with no code, "Error: parsing model
+/// absent.model: reading absent.model: No such file or directory (os
+/// error 2)".
 #[test]
-fn a_file_that_cannot_be_read_is_a_plain_line() {
+fn a_model_that_cannot_be_read_is_a_source_not_opened() {
     let d = dir("plain");
     let e = model(&d, "use nosuch.model;\n");
-    assert!(
-        e.starts_with("Error: parsing model m.model: use nosuch.model: reading "),
-        "{e}"
+    assert_eq!(
+        e.trim_end(),
+        "error SOURCE_NOT_OPENED (model): model 'nosuch.model' of a 'use' statement: reading \
+         nosuch.model: No such file or directory (os error 2). Check the source: qua man \
+         SOURCE_NOT_OPENED"
     );
-    assert!(!e.contains("qua man"), "{e}");
     let e = refused(&d, &["--model", "absent.model", "/*", "books=books.csv"]);
-    assert!(
-        e.starts_with("Error: parsing model absent.model: reading absent.model"),
-        "{e}"
+    assert_eq!(
+        e.trim_end(),
+        "error SOURCE_NOT_OPENED (model): model 'absent.model': No such file or directory (os \
+         error 2). Check the source: qua man SOURCE_NOT_OPENED"
     );
 }
 

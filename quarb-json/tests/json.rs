@@ -119,12 +119,14 @@ fn type_traits() {
         vec!["/users/1/admin", "/users/2/admin"]
     );
     // `scalar` umbrellas the primitive types, null included; a
-    // container is never one.
-    assert_eq!(nodes("//*<scalar>"), nodes("//*<!object><!list>"));
+    // container is never one: an object carries no trait at all,
+    // so `<*>` leaves it out (it carried `object` until 0.80), and
+    // a list carries `list`.
+    assert_eq!(nodes("//*<scalar>"), nodes("//*<*><!list>"));
     // (the old word negated holds for every node, the lists among
     // them, and is told as the positive one is)
-    assert_eq!(nodes("//*<!object><!array>").len(), 8);
-    assert_eq!(diagnostics("//*<!object><!array>").len(), 1);
+    assert_eq!(nodes("//*<*><!array>").len(), 8);
+    assert_eq!(diagnostics("//*<*><!array>").len(), 1);
     assert_eq!(nodes("/*<scalar>"), vec!["/count"]);
     assert_eq!(nodes("/users/1/*<scalar>"), nodes("/users/1/*"));
 }
@@ -371,11 +373,20 @@ fn property_reading() {
     assert_eq!(run("/mixed::2"), [""]);
     assert_eq!(run("/mixed::4"), [""]);
     assert_eq!(run(r#"/mixed::"01""#), [""]);
-    // the whole-row record reads each scalar item it names (the
-    // container item is listed among the names by the engine's
-    // default, which names a node's children too, and has no value)
-    assert_eq!(run("/mixed | :props"), ["1, 3, 2"]);
-    assert_eq!(run("/mixed | %"), [r#"%("1" = 1; "3" = "s"; "2" = null)"#]);
+    // the whole-row record reads each scalar item it names. The
+    // container item is a child node and no property (the user's
+    // ruling of 2026-12-22, L103: "no nodes in | %, only
+    // properties"): it was listed among the names and stood in the
+    // record as a null.
+    // (under the property reading a mixed list projects its scalar
+    // items as a list: that is its default projection, the property
+    // with the empty name, first among the names and in the record;
+    // the user's ruling of 2026-12-22 on the digests, AT3)
+    assert_eq!(run("/mixed | :props"), [", 1, 3"]);
+    assert_eq!(
+        run("/mixed | %"),
+        [r#"%("" = @(1; "s"); "1" = 1; "3" = "s")"#]
+    );
     // Length counts fields and children alike; the ref still resolves.
     assert_eq!(run("/server:::length"), ["4"]);
     assert_eq!(run(r##"/ref::"$ref"-->::name"##), ["Kitty"]);

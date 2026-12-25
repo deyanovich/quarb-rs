@@ -25,11 +25,11 @@
 //! engine memoizes anything; a question about "every mount"
 //! (`quantifier_bound`, `unit_scale`, `document_by_ref`) consults
 //! the active ones, since an inactive mount has not been reached.
-//! [`AstAdapter::tree_identities`] answers for a latent mount from
+//! [`ArborAdapter::tree_identities`] answers for a latent mount from
 //! its declaration, with a stand-in root id that resolves to the
 //! real root (opening the mount) when the engine touches it.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 /// One mounted adapter: a name (the root child's name) and the
 /// adapter itself.
@@ -42,19 +42,19 @@ pub struct Mount {
     /// the name stands for in a run's table of mounts. `None` when
     /// the host constructed the adapter without one.
     pub target: Option<String>,
-    pub adapter: Box<dyn AstAdapter>,
+    pub adapter: Box<dyn ArborAdapter>,
 }
 
 /// What a mounted adapter says of a node, with the source left to
 /// the mount (spec: Data Provenance: the mount answers the source
 /// for every node beneath it, and no adapter does). A source an
 /// adapter names all the same is the data's own claim, and is kept
-/// as that where the adapter made none. A derivation stays: the
-/// node a model elevates was read from no mount.
+/// as that where the adapter made none. (Until 0.80 one source
+/// stayed, the derivation that a node a model elevated answered;
+/// such a node answers the sources of its value since, and no
+/// adapter says a derivation.)
 fn own_claim(mut said: quarb::Provenance) -> quarb::Provenance {
-    if !said.is_derived()
-        && let Some(named) = said.source.take()
-    {
+    if let Some(named) = said.source.take() {
         said.claim.get_or_insert(named);
     }
     said
@@ -97,7 +97,7 @@ fn mount_identity(target: &str) -> Option<String> {
 }
 
 /// What opens a latent mount when it is first reached.
-pub type Opener = Box<dyn FnOnce() -> Result<Box<dyn AstAdapter>, String>>;
+pub type Opener = Box<dyn FnOnce() -> Result<Box<dyn ArborAdapter>, String>>;
 
 /// A declared mount, opened when first reached
 /// ([`MountAdapter::declare`]).
@@ -121,7 +121,7 @@ struct Entry {
     /// Identities declared for the root beyond the target's own (a
     /// page's URL for a file fetched from it).
     identities: Vec<String>,
-    cell: std::cell::OnceCell<Box<dyn AstAdapter>>,
+    cell: std::cell::OnceCell<Box<dyn ArborAdapter>>,
     opener: std::cell::RefCell<Option<Opener>>,
     catalog: Option<quarb::CatalogLookup>,
     /// What the mount has learnt of the names that repeat among a
@@ -149,7 +149,7 @@ impl Entry {
 /// unnamed root with nothing under it (the refusal was recorded).
 struct Empty;
 
-impl AstAdapter for Empty {
+impl ArborAdapter for Empty {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -188,7 +188,7 @@ const ROOT_ALIAS: u64 = INNER_MASK;
 pub struct MountAdapter {
     mounts: Vec<Entry>,
     /// Whether the engine asked for whole listings
-    /// (`AstAdapter::whole_listings`), to tell a mount opened later.
+    /// (`ArborAdapter::whole_listings`), to tell a mount opened later.
     whole_listings: std::cell::Cell<bool>,
 }
 
@@ -299,21 +299,21 @@ impl MountAdapter {
 
     /// The `idx`-th mount's adapter, opened on first use; a failed
     /// opener is reported as a refusal and the mount stands empty.
-    fn adapter(&self, m: usize) -> &dyn AstAdapter {
+    fn adapter(&self, m: usize) -> &dyn ArborAdapter {
         match self.open(m) {
             Ok(a) => a,
             Err(_) => self.mounts[m].cell.get().expect("set on failure").as_ref(),
         }
     }
 
-    fn open(&self, m: usize) -> Result<&dyn AstAdapter, String> {
+    fn open(&self, m: usize) -> Result<&dyn ArborAdapter, String> {
         let e = &self.mounts[m];
         if let Some(a) = e.cell.get() {
             return Ok(a.as_ref());
         }
         let opened = match e.opener.borrow_mut().take() {
             Some(open) => open(),
-            None => Ok(Box::new(Empty) as Box<dyn AstAdapter>),
+            None => Ok(Box::new(Empty) as Box<dyn ArborAdapter>),
         };
         match opened {
             Ok(a) => {
@@ -332,7 +332,7 @@ impl MountAdapter {
     }
 
     /// The adapter of an active mount; `None` while latent.
-    fn active(&self, m: usize) -> Option<&dyn AstAdapter> {
+    fn active(&self, m: usize) -> Option<&dyn ArborAdapter> {
         self.mounts[m].cell.get().map(|a| a.as_ref())
     }
 
@@ -387,7 +387,7 @@ impl MountAdapter {
 }
 
 impl MountAdapter {
-    /// [`AstAdapter::estimate`] for a step from the table's root.
+    /// [`ArborAdapter::estimate`] for a step from the table's root.
     fn estimate_root(&self, plan: &quarb::StepPlan<'_>) -> Option<quarb::Estimate> {
         let n = self.mounts.len() as u64;
         if plan.axis == quarb::PlanAxis::Child {
@@ -422,7 +422,7 @@ impl MountAdapter {
     }
 }
 
-impl AstAdapter for MountAdapter {
+impl ArborAdapter for MountAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -662,7 +662,7 @@ impl AstAdapter for MountAdapter {
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         let Some((m, inner)) = self.decode(node) else {
-            // (to leave in 0.77) the names the kinds of the sources
+            // The names the kinds of the sources
             // mounted here bore: the root is none of them, and the
             // engine asks the root after a run. Every mount that is
             // open answers for it, its fields gathered; a mount no
@@ -971,6 +971,28 @@ impl AstAdapter for MountAdapter {
         Some(self.mounts.iter().map(|m| m.name.clone()).collect())
     }
 
+    /// The root holds the sources, each under the name it was mounted
+    /// under, which is the reader's and no data (spec: Digests, "The
+    /// chain and the nesting"): they stand by their subtree digests
+    /// with no name, and the root is no link of their chains, so that
+    /// no digest moves with a mount's name. A mounted node answers as
+    /// its own adapter does.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match self.decode(node) {
+            None => Some(quarb::adapter::ChildrenStand::Sources),
+            Some((m, inner)) => self.adapter(m).children_stand(inner),
+        }
+    }
+
+    /// The children the mounted source declares for the node: a
+    /// database's tables and a workbook's sheets under the mount's
+    /// name (`/erp/books`, UNKNOWN_TABLE). The root of the mounts
+    /// declares none here: its sources are `mount_names`.
+    fn declared_children(&self, node: NodeId) -> Option<quarb::adapter::DeclaredChildren> {
+        let (m, inner) = self.decode(node)?;
+        self.adapter(m).declared_children(inner)
+    }
+
     fn intrinsic(&self, node: NodeId) -> NodeId {
         match self.decode(node) {
             Some((m, inner)) => self.encode(m, self.adapter(m).intrinsic(inner)),
@@ -1051,6 +1073,18 @@ impl AstAdapter for MountAdapter {
     }
 
     fn has_node(&self, node: NodeId) -> bool {
+        // The id may be of another run, over other mounts (spec, the
+        // node-id anchor: "An id the adapter never minted yields no
+        // node"): its high bits may number a mount that is not
+        // here. That is asked before the id is decoded, since
+        // `decode` opens the mount it numbers. (It was not asked:
+        // `((!N))` over the id of a third mount, with two mounted,
+        // indexed past the mounts and ended the process, a session
+        // with it.)
+        let m = (node.0 >> SHIFT) as usize;
+        if m > self.mounts.len() {
+            return false;
+        }
         match self.decode(node) {
             None => node == self.root(),
             Some((m, inner)) => self.adapter(m).has_node(inner),
@@ -1264,10 +1298,89 @@ impl AstAdapter for MountAdapter {
             .unwrap_or(100_000)
     }
 
+    /// The graph bound of the most permissive open mount, as the two
+    /// bounds above.
+    fn graph_bound(&self) -> usize {
+        (0..self.mounts.len())
+            .filter_map(|m| self.active(m))
+            .map(|a| a.graph_bound())
+            .max()
+            .unwrap_or(10_000_000)
+    }
+
+    /// A source's promise is about its own links, and no link of a
+    /// mount leaves it (`links`, `resolve`): the mount that holds the
+    /// node answers, so a history mounted by name keeps its promise
+    /// beside a source that makes none (spec: Model Files, Acyclic
+    /// links).
+    fn acyclic_link(&self, node: NodeId, label: &str) -> Option<String> {
+        let (m, inner) = self.decode(node)?;
+        self.adapter(m).acyclic_link(inner, label)
+    }
+
+    fn property_withheld(&self, node: NodeId, name: &str) -> bool {
+        match self.decode(node) {
+            Some((m, inner)) => self.adapter(m).property_withheld(inner, name),
+            None => false,
+        }
+    }
+
+    /// What any open mount withholds. The engine asks before it
+    /// builds a store's query, and a name one mount withholds is
+    /// pushed into none of them: the engine judges that conjunct
+    /// itself, and the answer is the same.
+    fn withheld_properties(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for a in (0..self.mounts.len()).filter_map(|m| self.active(m)) {
+            for n in a.withheld_properties() {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        names
+    }
+
+    /// Asked once after the run, of the mounts the run opened: one
+    /// never opened dropped nothing.
+    fn nodes_withheld(&self) -> bool {
+        (0..self.mounts.len())
+            .filter_map(|m| self.active(m))
+            .any(|a| a.nodes_withheld())
+    }
+
+    fn declared_notation(&self, node: NodeId) -> Option<String> {
+        let (m, inner) = self.decode(node)?;
+        self.adapter(m).declared_notation(inner)
+    }
+
+    /// The hint of a frontier's reads, each mount handed its own
+    /// nodes.
+    fn prefetch_properties(&self, nodes: &[NodeId], names: &[&str]) {
+        let mut by_mount: Vec<Vec<NodeId>> = vec![Vec::new(); self.mounts.len()];
+        for &n in nodes {
+            if let Some((m, inner)) = self.decode(n) {
+                by_mount[m].push(inner);
+            }
+        }
+        for (m, inner) in by_mount.into_iter().enumerate() {
+            if !inner.is_empty() {
+                self.adapter(m).prefetch_properties(&inner, names);
+            }
+        }
+    }
+
     /// The mount is a provenance layer: the inner adapter answers
     /// first with what its substrate records, and the mount fills a
     /// missing `:source` with its target (the real-world address;
     /// the query-local mount name only as a fallback).
+    ///
+    /// (`elevated` and `elevated_from` are left to the trait's
+    /// defaults: they say that a node was made from a value and read
+    /// from no source, as a model elevates one, and a model stands
+    /// over the mounts and is mounted under none. The origins such a
+    /// node answers are nodes of its own adapter, which are no nodes
+    /// of this root.)
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         match self.decode(node) {
             None => quarb::Provenance::default(),
@@ -1392,6 +1505,6 @@ impl MountAdapter {
 /// `a` stays usable.
 pub struct Shared<A>(pub std::rc::Rc<A>);
 
-impl<A: AstAdapter> AstAdapter for Shared<A> {
-    quarb::forward_ast_adapter!(0);
+impl<A: ArborAdapter> ArborAdapter for Shared<A> {
+    quarb::forward_arbor_adapter!(0);
 }

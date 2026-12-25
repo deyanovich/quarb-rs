@@ -118,7 +118,7 @@ fn autocast_re_types_from_the_cells_present() {
     );
     let (_, e, ok) = qua(&d, "/row @| # | autocast(1)");
     assert!(!ok);
-    assert!(e.contains("names its columns bare"), "{e}");
+    assert!(e.contains("names its columns by projector"), "{e}");
     // a list is one column; a record is neither
     let (out, _, _) = qua(&d, "= @(\"1\"; \"2\"; null) | autocast");
     assert_eq!(out, "@(1; 2; null)");

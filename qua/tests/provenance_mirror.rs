@@ -8,7 +8,7 @@
 //! datum in the answer reads its provenance in FILE.
 //!
 //! `--prov-fd=3 … 3> prov.csv` writes it to a descriptor the caller
-//! opened: the third channel of a run, beside its answer and its
+//! opened: the third channel of a run, beside its result and its
 //! diagnostics (ruling AS130). The table of mounts has no place in
 //! the data's shape and goes to a sidecar (AS131).
 
@@ -29,6 +29,18 @@ fn fixture(tag: &str) -> PathBuf {
     )
     .unwrap();
     dir
+}
+
+/// The digests that end the file of the table of mounts: the file
+/// digest of the fixture's database, the SHA-256 of the file's bytes,
+/// hashed here, and the seal, the digest of the provenance layer's own
+/// file (`layer`), as the engine's reader of a file hashes it.
+fn file_digests(dir: &Path, layer: &str) -> String {
+    format!(
+        "\"file-digests\": {{\"lib\": \"{}\"}}, \"provenance-digest\": \"{}\"",
+        quarb::sha256_hex(&std::fs::read(dir.join("lib.db")).unwrap()),
+        quarb::file_digest(&dir.join(layer)).unwrap()
+    )
 }
 
 /// Standard output as it is, standard error trimmed, and whether the
@@ -113,11 +125,11 @@ fn a_csv_mirror_reads_by_the_datas_query() {
     assert_eq!(answer(&d, &["/row[2]::t", "data.csv"]), "Candide\n");
     assert_eq!(
         answer(&d, &["/row[2]::t", "prov.csv"]),
-        "?/lib/books/2::title#books/2\n"
+        "?lib:/books/2::title#books/2\n"
     );
     assert_eq!(
         answer(&d, &["/row[2]::y", "prov.csv"]),
-        "?/lib/books/2::year#books/2\n"
+        "?lib:/books/2::year#books/2\n"
     );
     // a value read from nothing has no line: its cell is empty
     for row in mirror.lines().skip(1) {
@@ -132,10 +144,12 @@ fn a_csv_mirror_reads_by_the_datas_query() {
 #[test]
 fn a_structured_mirror_holds_the_entries() {
     let d = fixture("json");
+    // (a digest is null in an entry of a run that asks for none)
     let entry = |table: &str, key: u8, field: &str| {
         format!(
             "{{\"source\": \"lib\", \"path\": \"/{table}/{key}\", \"field\": \"{field}\", \
              \"instant\": null, \"instant-from\": null, \"dpid\": \"{table}/{key}\", \
+             \"node-digest\": null, \"ancestry-digest\": null, \"subtree-digest\": null, \
              \"claim\": null, \"count\": null, \"at-most\": null, \"query\": null}}"
         )
     };
@@ -177,8 +191,8 @@ fn every_cell_of_a_table_computed_whole_holds_the_tables_line() {
     let mirror = std::fs::read_to_string(d.join("prov.csv")).unwrap();
     assert_eq!(mirror.lines().next(), data.lines().next());
     assert_eq!(mirror.lines().count(), data.lines().count());
-    let line = "?/lib/authors/1#authors/1;/lib/authors/2#authors/2;\
-                /lib/books/1#books/1;/lib/books/2#books/2";
+    let line = "?lib:/authors/1#authors/1;lib:/authors/2#authors/2;\
+                lib:/books/1#books/1;lib:/books/2#books/2";
     let row = [line; 4].join(",");
     for got in mirror.lines().skip(1) {
         assert_eq!(got, row);
@@ -232,7 +246,7 @@ fn a_descriptor_takes_the_mirror() {
     );
     assert_eq!(mirror.lines().next(), Some("t,y,n"));
     assert_eq!(mirror.lines().count(), data.lines().count());
-    assert!(mirror.contains("?/lib/books/3::title#books/3"), "{mirror}");
+    assert!(mirror.contains("?lib:/books/3::title#books/3"), "{mirror}");
     // a descriptor has no name to stand beside: no sidecar is written
     // for it unless its own switch names one
     assert!(!d.join("prov.csv.meta.json").exists());
@@ -277,9 +291,14 @@ fn a_named_mirror_has_its_sidecar() {
         )),
         "{meta}"
     );
-    // (the fixture's runs hold their instants back: no `instant`)
+    // (the fixture's runs hold their instants back: no `instant`);
+    // after the settings, the file digest of each source that is a
+    // file
     assert!(
-        meta.ends_with("\", \"origins\": 8, \"reproducible\": true}\n"),
+        meta.ends_with(&format!(
+            "\", \"origins\": 8, \"reproducible\": true, {}}}\n",
+            file_digests(&d, "prov.csv")
+        )),
         "{meta}"
     );
     // the bound, a seed and the run's instant where they are set
@@ -308,10 +327,11 @@ fn a_named_mirror_has_its_sidecar() {
     );
     let meta = std::fs::read_to_string(d.join("prov.jsonl.meta.json")).unwrap();
     assert!(
-        meta.ends_with(
+        meta.ends_with(&format!(
             "\", \"instant\": \"2026-12-07T03:12:03Z\", \"origins\": \"all\", \
-             \"reproducible\": false, \"seed\": 7}\n"
-        ),
+             \"reproducible\": false, \"seed\": 7, {}}}\n",
+            file_digests(&d, "prov.jsonl")
+        )),
         "{meta}"
     );
     // named elsewhere by its own switch

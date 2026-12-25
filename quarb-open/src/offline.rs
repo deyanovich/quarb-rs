@@ -26,7 +26,7 @@
 //! reach, by design: a program the user names (`serve:`, a query's
 //! own commands), and a local file or directory, whatever it holds.
 
-use quarb_http::{Offline, refusal, url_hosts};
+use quarb_http::{Offline, hosts_in, refusal, url_hosts};
 
 /// How a target names what it reaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,16 +126,50 @@ pub fn reach(target: &str) -> Option<(&'static str, Reach)> {
         .map(|&(prefix, r)| (prefix, r))
 }
 
+/// The switch in force, as one word (`Off`, `All`, `Localhost`; a
+/// value the switch does not take, as it is written): what a resident
+/// session's key holds of it, so that a client is answered under the
+/// switch it set and no other.
+pub fn word() -> String {
+    match quarb_http::offline() {
+        Ok(mode) => format!("{mode:?}"),
+        Err(_) => std::env::var(quarb_http::OFFLINE_VAR).unwrap_or_default(),
+    }
+}
+
 /// The switch at a mount: `Ok` when `target` may be opened. Every
 /// mount passes here; a target on the disk costs one look at the
 /// environment.
 pub fn gate(target: &str) -> anyhow::Result<()> {
-    let mode = quarb_http::offline().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mode = quarb_http::offline().map_err(|e| Refused(e.to_string()))?;
     match refused(target, mode, |v| std::env::var_os(v).is_some()) {
         None => Ok(()),
-        Some(why) => anyhow::bail!("{}: {why}", quarb::target::redact(target)),
+        // The switch's refusal of a mount is a refusal of the run's
+        // own, REFUSED at the mount (the user's ruling of 2026-12-23
+        // on L114, "(a)"): the source was never asked, so it is no
+        // failure of opening one. It printed with no code.
+        Some(why) => Err(quarb::QuarbError::refused(format!(
+            "{}: {why}",
+            quarb::target::redact(target)
+        ))
+        .with_site("mount")
+        .into()),
     }
 }
+
+/// The switch itself as it could not be read: a value of the
+/// variable that is none of its own. A host tells it as it stands,
+/// with no code ([`crate::not_opened`] passes it by).
+#[derive(Debug)]
+pub struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 /// Why `target` is refused under `mode`, or `None`. `set` answers
 /// whether a stand-in variable is set.
@@ -158,9 +192,13 @@ pub fn refused(target: &str, mode: Offline, set: impl Fn(&str) -> bool) -> Optio
                  ({stand_in} names a recorded stand-in to run in its place)"
             )
         }),
-        Reach::Host => refusal(mode, &url_hosts(after(under, prefix))),
+        Reach::Host => refusal(mode, &hosts_under(under, prefix)),
         Reach::Url => refusal(mode, &url_hosts(&under[prefix.len()..])),
-        Reach::Keywords => refusal(mode, &keyword_hosts(under)),
+        // (the keywords too are asked of the client that reads them)
+        Reach::Keywords => refusal(
+            mode,
+            &quarb_postgres::tls::hosts_named(under).unwrap_or_else(|| keyword_hosts(under)),
+        ),
         Reach::Service => match endpoint(under) {
             Some(e) => refusal(mode, &url_hosts(e)),
             None if mode == Offline::All => refusal(mode, &[]),
@@ -171,9 +209,74 @@ pub fn refused(target: &str, mode: Offline, set: impl Fn(&str) -> bool) -> Optio
         },
         Reach::EndpointOrHost => match endpoint(under) {
             Some(e) => refusal(mode, &url_hosts(e)),
-            None => refusal(mode, &url_hosts(after(under, prefix))),
+            None => refusal(mode, &hosts_under(under, prefix)),
         },
     }
+}
+
+/// The hosts the target that opens `under` names: for each scheme
+/// the host its client connects to, read as that client reads it.
+///
+/// - A page's address goes to the HTTP client as written, and that
+///   client's own parser is asked ([`url_hosts`]).
+/// - PostgreSQL's client parses what its adapter hands it, and reads
+///   hosts in the URL's options as well (`?host=`, `?hostaddr=`): its
+///   own parse is asked (`quarb_postgres::tls::hosts_named`).
+/// - Every other scheme is parted by the engine's one reading of a
+///   login (`quarb::target::userinfo_of`; for Oracle and SQL Server,
+///   which take no address without one, `required_userinfo_of`). An
+///   adapter that parts its own address asks the same function, and
+///   one whose client parses the address hands it the login
+///   percent-encoded (`quarb::target::for_client`), so that client
+///   reads the login the engine read.
+///
+/// The hosts then end where the adapter ends them: at the first `/`
+/// or `?` for most, at the options alone for Kafka's brokers, at the
+/// first `/` alone for Oracle's connect string. A `#` ends no host
+/// here: a client that looks a host's name up takes the `#` and what
+/// follows for a part of the name, and such a name is not this
+/// machine's.
+///
+/// (All were read by one rule in `quarb_http::url_hosts`, the
+/// mask's: a password to the last `@` of the address, and the hosts
+/// to the first `/`, `?` or `#`. Under `QUARB_OFFLINE=localhost`,
+/// `redis://:pw@remote.example?scan=a@localhost` then named
+/// `localhost` and connected to `remote.example`; so did
+/// `postgres://localhost/app?host=remote.example`, whose option was
+/// not read at all, and `oracle://localhost:123/x@remote.example/svc`,
+/// whose login Oracle's adapter alone reads. The cloud review of
+/// 2026-12-18, and what was found while its finding was mended.)
+fn hosts_under(under: &str, prefix: &str) -> Vec<String> {
+    match prefix {
+        "http://" | "https://" => return url_hosts(under),
+        "postgres://" | "postgresql://" => {
+            // (a string the client does not read connects to nothing:
+            // its hosts are read below for the refusal's words)
+            if let Some(hosts) = quarb_postgres::tls::hosts_named(under) {
+                return hosts;
+            }
+        }
+        _ => {}
+    }
+    let rest = after(under, prefix);
+    let host = match prefix {
+        "oracle://" | "mssql://" => {
+            quarb::target::required_userinfo_of(rest).map_or(rest, |(_, after)| after)
+        }
+        _ => quarb::target::userinfo_of(rest).1,
+    };
+    let until = |text: &'_ str, ends: &[char]| text.find(ends).unwrap_or(text.len());
+    let hosts = match prefix {
+        "kafka://" | "kafka:" => host[..until(host, &['?'])].trim_end_matches('/'),
+        // (the Easy Connect form opens with `//`, which read as no
+        // host: a local `//127.0.0.1:1521/db` was refused)
+        "oracle://" => {
+            let host = host.trim_start_matches('/');
+            &host[..until(host, &['/'])]
+        }
+        _ => &host[..until(host, &['/', '?'])],
+    };
+    hosts_in(hosts)
 }
 
 /// What follows the prefix, as [`url_hosts`] reads an authority:
@@ -222,6 +325,170 @@ mod tests {
 
     fn none(_: &str) -> bool {
         false
+    }
+
+    /// The hosts the switch judges at a mount ([`hosts_under`]), by
+    /// scheme, and that they are the hosts of the address the engine
+    /// leaves once the credentials are off
+    /// (`quarb::target::without_credentials`). No host holds a letter
+    /// of a password.
+    #[test]
+    fn the_hosts_of_an_address() {
+        let at_the_gate = |url: &str| {
+            let (prefix, _) = reach(url).unwrap_or_else(|| panic!("{url}"));
+            hosts_under(url, prefix)
+        };
+        for (url, hosts) in [
+            // an `@` after the host beside a password is the path's
+            // or an option's
+            (
+                "https://u:p@remote.example/x?next=a@localhost",
+                vec!["remote.example"],
+            ),
+            (
+                "redis://:pw@remote.example?scan=a@localhost",
+                vec!["remote.example"],
+            ),
+            (
+                "mongodb://u:pw@db.example/app?x=a@localhost",
+                vec!["db.example"],
+            ),
+            ("imaps://ada:pw@host/Lists/dev@localhost", vec!["host"]),
+            (
+                "kafka://b1:9092,b2:9092?group=a@localhost",
+                vec!["b1", "b2"],
+            ),
+            ("kafka://b1:9092/", vec!["b1"]),
+            // a password that holds what would end it
+            (
+                "neo4j://virgil:MadeUp7@db.example.org:7687/app",
+                vec!["db.example.org"],
+            ),
+            (
+                "neo4j://virgil:Zq#MadeUp7@db.example.org:7687/app",
+                vec!["db.example.org"],
+            ),
+            (
+                "neo4j://virgil:Zq/MadeUp7@db.example.org:7687/app",
+                vec!["db.example.org"],
+            ),
+            (
+                "neo4j://virgil:Zq?MadeUp7@db.example.org:7687/app",
+                vec!["db.example.org"],
+            ),
+            (
+                "neo4j://virgil:Zq@MadeUp7@db.example.org:7687/app",
+                vec!["db.example.org"],
+            ),
+            // a `#` after the host ends no host
+            (
+                "neo4j://virgil:MadeUp7@localhost#y@db.example.org/app",
+                vec!["localhost#y@db.example.org"],
+            ),
+            (
+                "mongodb://virgil@db.example.org/app?root=a@b",
+                vec!["db.example.org"],
+            ),
+            (
+                "kafka://ada:MadeUp7@b1:9092,b2:9092?topics=a",
+                vec!["b1", "b2"],
+            ),
+            ("https://example.social:8443/@ada", vec!["example.social"]),
+            ("http://[::1]:9000/notes/ada@home.json", vec!["::1"]),
+            ("ldap://host:389/dc=x?user=a:b@c", vec!["host"]),
+            // PostgreSQL, as its client reads what it is handed
+            (
+                "postgres://ada:MadeUp7@db.example.org/app?application_name=a@localhost",
+                vec!["db.example.org"],
+            ),
+            (
+                "postgres://localhost/app?host=db.example.org",
+                vec!["localhost", "db.example.org"],
+            ),
+            // the two schemes that take no address without a login
+            (
+                "oracle://u:MadeUp7@//db.example.org:1521/svc",
+                vec!["db.example.org"],
+            ),
+            (
+                "oracle://u:MadeUp7@db.example.org/svc",
+                vec!["db.example.org"],
+            ),
+        ] {
+            assert_eq!(at_the_gate(url), hosts, "{url}");
+            let stripped = quarb::target::without_credentials(url);
+            assert_eq!(at_the_gate(&stripped), hosts, "{url} as {stripped}");
+            assert!(
+                !stripped.contains("MadeUp7") && !stripped.contains("Zq"),
+                "{stripped}"
+            );
+        }
+        // An `@` in an option, under a scheme that takes no address
+        // without a login: with the login written, the option's `@`
+        // is the option's. With none written the address is not one
+        // the adapter takes, and what it reads of it, to the last
+        // `@`, is what the switch judges.
+        let written = "mssql://sa:MadeUp7@db.example.org:1433/music?schema=a@b";
+        assert_eq!(at_the_gate(written), ["db.example.org"]);
+        let stripped = quarb::target::without_credentials(written);
+        assert_eq!(stripped, "mssql://db.example.org:1433/music?schema=a@b");
+        assert_eq!(at_the_gate(&stripped), ["b"]);
+    }
+
+    /// What the switch lets through is what the client connects to:
+    /// the shapes that read one host to the switch and another to
+    /// the client.
+    #[test]
+    fn no_address_names_this_machine_for_another_host() {
+        for outside in [
+            // an `@` after the host
+            "https://u:p@remote.example/x?next=a@localhost",
+            "redis://:pw@remote.example?scan=a@localhost",
+            "mongodb://u:pw@remote.example/app?x=a@localhost",
+            "neo4j://u:pw@remote.example/app@localhost",
+            "kafka://remote.example:9092,b2:9092?group=a@localhost",
+            "mssql://sa:pw@remote.example/db?schema=a@localhost",
+            // a `\` that ends a page's authority
+            "http://remote.example\\@localhost/",
+            // a login only these two schemes read
+            "oracle://localhost:123/x@remote.example/svc",
+            "mssql://localhost:123/x@remote.example/db",
+            // PostgreSQL's hosts in its options
+            "postgres://localhost/app?host=remote.example",
+            "postgres://localhost/app?hostaddr=192.0.2.7",
+            "postgres://localhost/app?%68ost=remote.example",
+            "postgres://localhost:1/app?host=remote.example&port=5432",
+            "host=localhost hostaddr=192.0.2.7 dbname=app",
+            // what a client would look up as one name
+            "mssql://sa:pw@localhost#.remote.example/db",
+            "age://localhost#.remote.example/db/g",
+            "neo4j://u:pw@localhost#y@remote.example/app",
+            "kafka://localhost/.remote.example:9092",
+            "oracle://u:pw@localhost?.remote.example/svc",
+            "oracle://u:pw@tcps://remote.example:2484/svc",
+        ] {
+            assert!(
+                refused(outside, Offline::Localhost, none).is_some(),
+                "{outside}"
+            );
+        }
+        for here in [
+            "redis://:pw@localhost?scan=mail:*@*",
+            "imaps://ada:pw@localhost/Lists/dev@lists",
+            "neo4j://ada:Zq/MadeUp7@127.0.0.1:7687/app",
+            "oracle://u:123/45@localhost/svc",
+            "oracle://u:pw@//127.0.0.1:1521/db",
+            "http://ada:pw@localhost:8080/notes/@ada",
+            "kafka://localhost:9092/",
+            "mssql://sa:pw@localhost:1433/music?schema=a@b",
+            // an `@` in an option is the option's: the client is
+            // handed it as `%40` and connects to this machine
+            "postgres://localhost/app?application_name=a@remote.example/x",
+            "postgres:///app?host=/run/postgresql",
+            "host=/run/postgresql dbname=app",
+        ] {
+            assert_eq!(refused(here, Offline::Localhost, none), None, "{here}");
+        }
     }
 
     #[test]

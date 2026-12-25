@@ -27,6 +27,28 @@ fn fixture(tag: &str) -> PathBuf {
     dir
 }
 
+/// The command line of a run. A query that opens with an expression
+/// head reads no source, and the tool tells of one named beside it
+/// (SOURCE_UNREAD): such a query is run with none, the sources that
+/// follow it on the line left out.
+fn command_line<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let head = |a: &&str| {
+        let a = a.trim_start();
+        a.starts_with('=')
+            || ((a.starts_with("def ") || a.starts_with("macro ")) && quarb::opens_with_head(a))
+    };
+    // (an environment is no source: `sh=shell:`, `u=exec:DIR`)
+    let environment = |a: &str| a.contains("=shell:") || a.contains("=exec:");
+    match args.iter().rposition(head) {
+        Some(query) if args[query + 1..].iter().all(|a| !a.starts_with('-')) => {
+            let mut line = args[..=query].to_vec();
+            line.extend(args[query + 1..].iter().copied().filter(|a| environment(a)));
+            line
+        }
+        _ => args.to_vec(),
+    }
+}
+
 /// Standard output without its last line end, standard error
 /// trimmed, and whether the run succeeded.
 fn qua(dir: &Path, args: &[&str]) -> (String, String, bool) {
@@ -35,7 +57,7 @@ fn qua(dir: &Path, args: &[&str]) -> (String, String, bool) {
         .env("HOME", dir)
         .env_remove("QUARB_TRACK")
         .current_dir(dir)
-        .args(args)
+        .args(command_line(args))
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -186,7 +208,7 @@ fn an_arrow_step_from_a_node_is_told_nothing() {
     );
     held(
         &d,
-        &["= 1 | .t | /row/*[1] | %(t = $.t; a = <-x)", "rows.json"],
+        &["^ | 1 | .t | /row/*[1] | %(t = $.t; a = <-x)", "rows.json"],
         "%(t = 1; a = null)",
         "",
         true,

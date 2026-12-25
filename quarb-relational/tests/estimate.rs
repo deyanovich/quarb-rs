@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use quarb::{AstAdapter, Confidence, Conjunct, Estimate, Latency, PlanAxis, StepPlan, Value};
+use quarb::{ArborAdapter, Confidence, Conjunct, Estimate, Latency, PlanAxis, StepPlan, Value};
 use quarb_relational::{RelationalModel, RowSpec, TableSpec, planner_estimate, where_equals};
 
 fn specs() -> Vec<TableSpec> {
@@ -17,6 +17,7 @@ fn specs() -> Vec<TableSpec> {
         fks: vec![],
         json_columns: Vec::new(),
         column_types: Vec::new(),
+        stored: None,
     }]
 }
 

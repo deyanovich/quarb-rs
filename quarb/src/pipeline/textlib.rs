@@ -1,7 +1,7 @@
 //! `text:` — the text library (spec: The text library): the engine's
 //! own, beside `graph:`. Its commands are handed NODES, the
 //! positions of a text, and ask the source for the prose between
-//! them ([`crate::AstAdapter::prose_between`]); a linked library is
+//! them ([`crate::ArborAdapter::prose_between`]); a linked library is
 //! handed values and could not. Declared as a command library so the
 //! gate checks a call against its synopsis and `qua man` lists it;
 //! the call itself never reaches `call`: the pipeline runs a command

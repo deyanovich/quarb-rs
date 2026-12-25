@@ -32,6 +32,10 @@ pub struct Session {
     /// A bound every line is held to before it runs: the executor
     /// plans the line and a plan past the bound is refused unrun.
     budget: Option<quarb::plan::Budget>,
+    /// Whether the line last evaluated was refused. A refused line
+    /// raised nothing beside its error, and what the executor still
+    /// holds is the diagnostics of the line before it.
+    refused: std::cell::Cell<bool>,
 }
 
 impl Session {
@@ -48,6 +52,7 @@ impl Session {
             replays: HashMap::new(),
             line_no,
             budget: None,
+            refused: Default::default(),
         }
     }
 
@@ -56,6 +61,7 @@ impl Session {
     /// bound is refused before anything is read.
     pub fn set_budget(&mut self, budget: Option<quarb::plan::Budget>) {
         self.budget = budget;
+        self.executor.set_budgeted(self.budget.is_some());
     }
 
     /// The budget the session holds its lines to, if any.
@@ -94,6 +100,7 @@ impl Session {
     /// re-runs against the new source set.
     pub fn set_executor(&mut self, executor: Box<dyn Executor>) {
         self.executor = executor;
+        self.executor.set_budgeted(self.budget.is_some());
     }
 
     /// Seed the fragment table from a `--defs` file (validated first).
@@ -111,16 +118,29 @@ impl Session {
     /// definitions in FILE"). (It was laid under "parsing --defs"
     /// here, for a model's definitions too.)
     pub fn seed_defs(&mut self, text: &str) -> Result<()> {
+        if let Some(candidate) = self.check_defs(text)? {
+            self.defs_text = candidate;
+            self.persist();
+        }
+        Ok(())
+    }
+
+    /// What [`seed_defs`](Self::seed_defs) would make of the table,
+    /// with nothing changed: the table with the statements added,
+    /// `None` where it holds them already, and the engine's error
+    /// where they do not read with it. A host asks this before it
+    /// replaces anything for a cell that also mounts (spec: The
+    /// session's sources, "A line that is refused leaves the sources
+    /// as they were and takes no label").
+    pub fn check_defs(&self, text: &str) -> Result<Option<String>> {
         quarb::parse_defs(text)?;
         let stripped = quarb::strip_defs_comments(text);
         if !stripped.trim().is_empty() && self.defs_text.contains(stripped.trim()) {
-            return Ok(());
+            return Ok(None);
         }
         let candidate = format!("{}{}\n", self.defs_text, stripped);
         quarb::parse_defs(&candidate)?;
-        self.defs_text = candidate;
-        self.persist();
-        Ok(())
+        Ok(Some(candidate))
     }
 
     /// Whether a line closes with a session push, `| ,name`, asked of
@@ -175,8 +195,17 @@ impl Session {
     /// history is not touched (a failed line commits nothing).
     pub fn eval(&self, line: &str) -> Result<Vec<Cell>> {
         let q = self.combined(line);
-        self.within_budget(&q)?;
-        self.in_line(self.executor.run(&q))
+        self.ran(
+            self.within_budget(&q)
+                .and_then(|()| self.in_line(self.executor.run(&q))),
+        )
+    }
+
+    /// A line's result as it goes back to the host, kept note of for
+    /// [`diagnostics`](Self::diagnostics): whether it was refused.
+    fn ran<T>(&self, result: Result<T>) -> Result<T> {
+        self.refused.set(result.is_err());
+        result
     }
 
     /// Evaluate a line, and when its closing command is `@| pretty`,
@@ -185,12 +214,13 @@ impl Session {
     /// [`crate::Executor::run_table`].
     pub fn eval_table(&self, line: &str) -> Result<(Vec<Cell>, Option<String>)> {
         let q = self.combined(line);
-        self.within_budget(&q)?;
-        self.in_line(if quarb::closes_with_table(&q) {
-            self.executor.run_table(&q)
-        } else {
-            self.executor.run(&q).map(|cells| (cells, None))
-        })
+        self.ran(self.within_budget(&q).and_then(|()| {
+            self.in_line(if quarb::closes_with_table(&q) {
+                self.executor.run_table(&q)
+            } else {
+                self.executor.run(&q).map(|cells| (cells, None))
+            })
+        }))
     }
 
     /// Evaluate a line and hand back its rich form beside the cells
@@ -198,8 +228,10 @@ impl Session {
     /// every line — see [`crate::Executor::run_rich`].
     pub fn eval_rich(&self, line: &str) -> Result<(Vec<Cell>, Option<String>)> {
         let q = self.combined(line);
-        self.within_budget(&q)?;
-        self.in_line(self.executor.run_rich(&q))
+        self.ran(
+            self.within_budget(&q)
+                .and_then(|()| self.in_line(self.executor.run_rich(&q))),
+        )
     }
 
     /// The rich form of values already in hand (a frozen `&N=`
@@ -264,8 +296,15 @@ impl Session {
     }
 
     /// The warnings and infos the last evaluation raised beside its
-    /// answer (spec: Diagnostics), in raising order.
+    /// answer (spec: Diagnostics), in raising order. None after a
+    /// refused line, which has its error and nothing beside it (a
+    /// host that asked after a refusal was handed the diagnostics of
+    /// the line before, a diagnostic belonging to the cell that
+    /// raised it).
     pub fn diagnostics(&self) -> Vec<quarb::Diagnostic> {
+        if self.refused.get() {
+            return Vec::new();
+        }
         self.executor.diagnostics()
     }
 
@@ -365,7 +404,15 @@ impl Session {
         let lits: Vec<String> = cells
             .iter()
             .map(|c| match c {
-                Cell::Value(v) => v.to_quarb(),
+                // (a node reference inside the value as the text of
+                // its locator, the rule a node cell has below: "`=` is
+                // the stored result, as it was when the line ran,
+                // nothing run". It was written bare, a path, so `&1= |
+                // :me` on a stored `%(me = $$_; …)` answered `true`,
+                // the path's existence, and null once the source was
+                // no longer mounted. The review of 2026-12-17,
+                // frontends B4.)
+                Cell::Value(v) => v.to_quarb_stored(),
                 Cell::Node(s) => quarb::Value::Str(s.clone()).to_quarb(),
             })
             .collect();
@@ -554,8 +601,9 @@ fn remount_word(text: &str) -> Option<Read> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reader {
     /// A line of a session, a terminal's or a page's: `&_` and `&-N`
-    /// are its forms, and a line that opens with `def` or `macro` is
-    /// a definition.
+    /// are its forms, a line that opens with `def` or `macro` is a
+    /// definition, and one that opens with another statement of the
+    /// model grammar is a model cell.
     Line,
     /// A cell of a notebook file: it names its cell (`&N`; the
     /// previous-line forms are refused), a cell of definitions alone
@@ -740,6 +788,18 @@ impl Session {
                     || text == "macro"
                 {
                     return Read::Definitions(text.to_string());
+                }
+                // A line that opens with a statement of the model
+                // grammar is a model cell, as a notebook's cell is
+                // (the user's ruling of 2026-12-22, IM107: "Agreed,
+                // (a)"): `unit cubit = 0.45 m;`, a `ref`, a `node`.
+                // No query opens with one of those words: a path
+                // opens with a navigation operator. The line was
+                // refused as a query, "expected a navigation operator
+                // before 'unit'", so a session could mount a source
+                // and could not declare a unit for it.
+                if quarb_model::STATEMENTS.contains(&first) {
+                    return Read::Model(text.to_string());
                 }
                 text
             }

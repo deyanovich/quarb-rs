@@ -36,7 +36,7 @@
 //!   and numeric character references are resolved.
 
 use quarb::names::Names;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Decoder, Reader};
@@ -116,9 +116,25 @@ pub struct XmlAdapter {
     /// `id` / `xml:id` attribute value → the element carrying it.
     ids: HashMap<String, NodeId>,
     root: NodeId,
+    /// The ordinals of the siblings whose names repeat, as the
+    /// node's path writes them, listed once a parent however many
+    /// of its children are printed ([`quarb::SiblingOrdinals`]).
+    ordinals: quarb::SiblingOrdinals,
 }
 
 impl XmlAdapter {
+    /// Whether the document is a stored part of an OpenDocument
+    /// file, or a flat one: its top element is one of the office
+    /// namespace's documents (`office:document-content`,
+    /// `office:document`, …).
+    fn is_office_part(&self) -> bool {
+        let top = self.nodes[self.root.0 as usize]
+            .children
+            .iter()
+            .find_map(|c| self.nodes[c.0 as usize].tag);
+        top.is_some_and(|t| self.names.get(t).starts_with("office:document"))
+    }
+
     /// Parse `xml` and build the adapter. The document must be
     /// well-formed: exactly one root element, matched tags, unique
     /// attributes, and only predefined or numeric entities.
@@ -199,6 +215,7 @@ impl XmlAdapter {
         nodes[0].text = nodes[nodes[0].children[0].0 as usize].text.clone();
 
         Ok(XmlAdapter {
+            ordinals: Default::default(),
             nodes,
             names,
             ids,
@@ -215,38 +232,14 @@ impl XmlAdapter {
     /// rendering. A `[n]` index is added only to disambiguate
     /// same-tag siblings.
     pub fn locator(&self, node: NodeId) -> String {
-        let mut segments = Vec::new();
-        let mut cur = Some(node);
-        while let Some(id) = cur {
-            let n = &self.nodes[id.0 as usize];
-            if let Some(tag) = n.tag {
-                segments.push(self.segment(id, tag));
-            }
-            cur = n.parent;
-        }
-        segments.reverse();
-        format!("/{}", segments.join("/"))
-    }
-
-    fn segment(&self, node: NodeId, tag: u32) -> String {
-        // (a tag as a path step writes it: `"dc:title"` for a name
-        // with a prefix, which a bare step would read otherwise)
-        let name = quarb::step_name(self.names.get(tag));
-        let Some(parent) = self.nodes[node.0 as usize].parent else {
-            return name.to_string();
-        };
-        let siblings = &self.nodes[parent.0 as usize].children;
-        let same_tag: Vec<NodeId> = siblings
-            .iter()
-            .copied()
-            .filter(|&s| self.nodes[s.0 as usize].tag == Some(tag))
-            .collect();
-        if same_tag.len() > 1 {
-            let n = same_tag.iter().position(|&s| s == node).unwrap() + 1;
-            format!("{name}[{n}]")
-        } else {
-            name.to_string()
-        }
+        // The node's path (spec: Data Provenance, "A node prints as
+        // this locator on every mount"), as `:path` answers it: a
+        // name a bare step does not spell in quotes, an ordinal
+        // wherever a name repeats.
+        // (The adapter wrote its own, and listed a node's siblings for
+        // every node printed: 60,000 elements under one parent printed
+        // in eleven seconds.)
+        quarb::locator_path_held(self, node, &self.ordinals)
     }
 }
 
@@ -303,7 +296,7 @@ fn split_qualified(tag: &str) -> (Option<&str>, &str) {
     }
 }
 
-impl AstAdapter for XmlAdapter {
+impl ArborAdapter for XmlAdapter {
     /// The arena knows how many nodes a step reaches; nothing is read.
     fn estimate(&self, scope: &[&str], plan: &quarb::StepPlan<'_>) -> Option<quarb::Estimate> {
         quarb::adapter::arena_estimate(self, scope, plan, quarb::Latency::Memory, None)
@@ -335,13 +328,22 @@ impl AstAdapter for XmlAdapter {
     /// DocBook, HTML in XML) then carries `tabula`, the one trait
     /// a table has in every substrate (spec: The Table):
     /// `//*<tabula>` finds it, `| #` reads it.
+    ///
+    /// A stored part of an OpenDocument file is the exception: "An
+    /// office file carries it in the text model alone: its plain
+    /// mount is the archive graft, the stored parts under the
+    /// format's own names, and holds no table" (Readings, Tables
+    /// Denormalize into Lists; the user's ruling of 2026-12-21,
+    /// lang's L53 point 1). Its `table:table` took the trait by its
+    /// local name, and `| #` on it answered an empty table, its rows
+    /// and cells being no rows or cells the table reading knows.
     fn traits(&self, node: NodeId) -> Vec<String> {
         let Some(name) = self.name(node) else {
             return vec!["document".to_string()];
         };
         let local = name.rsplit(':').next().unwrap_or("");
         let mut out = vec!["element".to_string()];
-        if local == "table" {
+        if local == "table" && !(name == "table:table" && self.is_office_part()) {
             out.push("tabula".to_string());
         }
         out
@@ -475,6 +477,11 @@ pub struct XmlStream {
     ids: HashMap<String, u32>,
     last: std::cell::RefCell<Option<(u32, XmlAdapter)>>,
     reader: std::cell::RefCell<(quarb::source::Window, u32)>,
+    /// Each child's ordinal among the children of its tag, counted
+    /// from one, and zero for a child alone of its tag: what the
+    /// child's step in a path is written with. Counted at the first
+    /// path asked for, one pass over the tags.
+    nth: std::cell::OnceCell<Vec<u32>>,
 }
 
 const CHILD_SHIFT: u32 = 32;
@@ -639,6 +646,7 @@ impl XmlStream {
             0,
         );
         Ok(Some(XmlStream {
+            nth: std::cell::OnceCell::new(),
             size,
             prefix,
             anchor,
@@ -733,34 +741,67 @@ impl XmlStream {
     /// The node's locator, as the whole read spells it: a child among
     /// same-tag siblings numbered when the tag repeats.
     pub fn locator(&self, node: NodeId) -> String {
+        // The node's path (spec: Data Provenance, "A node prints as
+        // this locator on every mount"), as `:path` answers it and
+        // as the whole read prints it: the document element's path,
+        // the child's step, and the path below the child in its own
+        // arbor. The child's ordinal comes of the tags, counted once
+        // ([`Self::nth`]): the general writer
+        // ([`quarb::locator_path`]) lists a node's siblings, which
+        // here are the file's children, and what it held of them
+        // would stay for as long as the file is open.
+        // (The child's tag was written as the source has it,
+        // `/lib/dc:book[1]`, where the whole read and the node's path
+        // say `/lib/"dc:book"[1]`, and the tags were counted twice
+        // over for every child printed.)
         match Self::unpack(node) {
             None => self.prefix.locator(node),
             Some((i, local)) => {
                 let base = self.prefix.locator(self.anchor);
-                let tag = self.tags[i as usize];
-                let repeats = self.tags.iter().filter(|&&t| t == tag).count() > 1;
-                let nth = self.tags[..i as usize]
-                    .iter()
-                    .filter(|&&t| t == tag)
-                    .count()
-                    + 1;
-                let segment = if repeats {
-                    format!("{}[{nth}]", self.tag_names[tag as usize])
-                } else {
-                    self.tag_names[tag as usize].clone()
+                let name = quarb::step_name(&self.tag_names[self.tags[i as usize] as usize]);
+                let step = match self.nth()[i as usize] {
+                    0 => name,
+                    k => format!("{name}[{k}]"),
                 };
+                // the child's arbor: /root/child[/…]. The first two
+                // steps are the wrapping and the child itself, and a
+                // tag holds no `/`, in quotes or out of them.
                 let inner = self.with_child(i, |a| a.locator(local)).unwrap_or_default();
-                // the arbor's locator: /root/child[/…]: the first two
-                // segments are the wrapping and the child itself
-                let rest: Vec<&str> = inner.trim_start_matches('/').splitn(3, '/').collect();
-                let tail = rest.get(2).map(|r| format!("/{r}")).unwrap_or_default();
-                format!("{base}/{segment}{tail}")
+                let tail = inner
+                    .trim_start_matches('/')
+                    .splitn(3, '/')
+                    .nth(2)
+                    .map(|rest| format!("/{rest}"))
+                    .unwrap_or_default();
+                format!("{base}/{step}{tail}")
             }
         }
     }
+
+    /// Each child's ordinal among the children of its tag, zero for
+    /// a child alone of its tag.
+    fn nth(&self) -> &[u32] {
+        self.nth.get_or_init(|| {
+            let mut seen = vec![0u32; self.tag_names.len()];
+            let mut nth: Vec<u32> = self
+                .tags
+                .iter()
+                .map(|&t| {
+                    seen[t as usize] += 1;
+                    seen[t as usize]
+                })
+                .collect();
+            for (k, &t) in nth.iter_mut().zip(&self.tags) {
+                if seen[t as usize] == 1 {
+                    *k = 0;
+                }
+            }
+            nth
+        })
+    }
 }
 
-impl AstAdapter for XmlStream {
+impl ArborAdapter for XmlStream {
     fn estimate(&self, _scope: &[&str], plan: &quarb::StepPlan<'_>) -> Option<quarb::Estimate> {
         let n = self.matching(plan.name).count() as u64;
         let nodes = match plan.limit {
@@ -778,6 +819,28 @@ impl AstAdapter for XmlStream {
 
     fn root(&self) -> NodeId {
         self.prefix.root()
+    }
+
+    /// A node of the document around the children, a child the
+    /// document element holds, and a node under that child in its
+    /// own arbor. The wrapping a child is parsed in (its arbor's
+    /// root and the document element's copy, below [`LOCAL_ROOT`])
+    /// is no node of the document. (The default guard asks `parent`,
+    /// which answers the document element for ANY child's number,
+    /// by arithmetic: child 100,000 of three was a node, and so was
+    /// a child's wrapping.)
+    ///
+    /// [`LOCAL_ROOT`]: XmlStream::LOCAL_ROOT
+    fn has_node(&self, node: NodeId) -> bool {
+        match Self::unpack(node) {
+            None => self.prefix.has_node(node),
+            Some((i, local)) => {
+                (i as usize) < self.offsets.len()
+                    && (local == Self::LOCAL_ROOT
+                        || (local.0 > Self::LOCAL_ROOT.0
+                            && self.with_child(i, |a| a.has_node(local)).unwrap_or(false)))
+            }
+        }
     }
 
     fn walks_for_references(&self) -> bool {
@@ -1057,6 +1120,46 @@ mod stream_tests {
         let e3 = s.children(dict)[3];
         let back = s.resolve(s.children(e3)[2], "ref", None).expect("resolves");
         assert_eq!(s.property(back, "id"), Some(Value::Str("e1".into())));
+    }
+
+    /// A child's step is written as a path step writes its tag, in
+    /// quotes where the tag has a prefix, and with its ordinal among
+    /// the children of its tag alone: the streamed read printed
+    /// `/lib/dc:book[1]`, which names no node, where the whole read
+    /// and the node's path say `/lib/"dc:book"[1]` (the review of
+    /// 2026-12-17, the adapters' finding W2).
+    #[test]
+    fn a_child_is_located_as_the_whole_file_locates_it() {
+        const SHELF: &str = "<lib xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+            <dc:book n=\"1\"><t>Iliad</t></dc:book>\
+            <scroll><t>Aeneid</t></scroll>\
+            <dc:book n=\"2\"><t>Odyssey</t><t>Telemachy</t></dc:book></lib>";
+        let p = file("shelf.xml", SHELF);
+        let s = XmlStream::open(&p)
+            .unwrap()
+            .expect("a document worth streaming");
+        let w = XmlAdapter::parse(SHELF).unwrap();
+        walk(&s, s.root(), &w, w.root(), 0);
+        let lib = s.children(s.root())[0];
+        let printed: Vec<String> = s.children(lib).iter().map(|&c| s.locator(c)).collect();
+        assert_eq!(
+            printed,
+            [
+                r#"/lib/"dc:book"[1]"#,
+                "/lib/scroll",
+                r#"/lib/"dc:book"[2]"#
+            ]
+        );
+        // below a child, and as the node's path answers it
+        let second = s.children(lib)[2];
+        let below: Vec<String> = s.children(second).iter().map(|&c| s.locator(c)).collect();
+        assert_eq!(
+            below,
+            [r#"/lib/"dc:book"[2]/t[1]"#, r#"/lib/"dc:book"[2]/t[2]"#]
+        );
+        for &c in s.children(lib).iter().chain(&s.children(second)) {
+            assert_eq!(s.locator(c), quarb::locator_path(&s, c));
+        }
     }
 
     #[test]

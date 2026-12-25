@@ -15,7 +15,7 @@
 //! `ACCESS_MODE=READ_ONLY`).
 
 use duckdb::Connection;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_relational::{RelationalModel, RowSpec, TableSpec};
 
 /// An error opening or loading a database.
@@ -72,7 +72,22 @@ fn connection(path: &std::path::Path, schema: Option<&str>) -> Result<Connection
 /// A DuckDB database, exposed as an arbor.
 pub struct DuckdbAdapter {
     model: RelationalModel,
+    /// The connection the adapter reads over and the schema the
+    /// mount names, for the door a session's cell asks beside it
+    /// ([`DuckdbAdapter::door`]).
+    conn: std::rc::Rc<Connection>,
+    schema: Option<String>,
+    /// The catalog as the adapter read it at the mount, for that
+    /// door: the tables' specs, and their unique keys where a
+    /// session asked for them to be held
+    /// ([`DuckdbAdapter::hold_catalog`]).
+    specs: std::rc::Rc<Vec<TableSpec>>,
+    uniques: std::cell::OnceCell<std::rc::Rc<Uniques>>,
 }
+
+/// The unique keys of each table of a schema, by the table's name:
+/// its primary key and its UNIQUE constraints, each as its columns.
+type Uniques = std::collections::HashMap<String, Vec<Vec<String>>>;
 
 /// Split a `TimeUnit`-scaled count into whole seconds and the
 /// non-negative sub-second nanosecond remainder (so pre-epoch values
@@ -281,11 +296,14 @@ impl DuckdbAdapter {
     ) -> Result<Self, DuckdbError> {
         let conn = connection(path, schema)?;
         let specs = introspect(&conn)?;
+        let read = std::rc::Rc::new(specs.clone());
         // One row source with an optional WHERE: the whole read and
         // the keyed read a step makes (`WHERE key IN (…)`).
         let conn = std::rc::Rc::new(conn);
+        let held = conn.clone();
         let conn2 = conn.clone();
         let conn3 = conn.clone();
+        let streamed = conn.clone();
         let model = RelationalModel::lazy_where(
             specs,
             std::rc::Rc::new(
@@ -296,13 +314,27 @@ impl DuckdbAdapter {
             filter,
             quarb_relational::quote_double,
         )
+        // A whole read hands its rows over as the statement steps to
+        // them: no vector of the table stands beside the model.
+        .with_row_stream(Box::new(move |_, spec, sink| {
+            stream_rows(&streamed, spec, None, None, sink).map_err(|e| e.to_string())
+        }))
         // the exact count of a table not read (the pushdown scanning
         // round, 2026-11-06)
         .with_counter(Box::new(move |_, spec| {
+            // (the name as the catalog gave it, quoted: it was
+            // written bare here and in the fetch below, so a table
+            // named `order` or `my table` was listed and could not
+            // be read. The review of 2026-12-17, bridges-sql W-10.)
             conn3
-                .query_row(&format!("SELECT count(*) FROM {}", spec.name), [], |r| {
-                    r.get::<_, i64>(0)
-                })
+                .query_row(
+                    &format!(
+                        "SELECT count(*) FROM {}",
+                        quarb_relational::quote_double(&spec.name)
+                    ),
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
                 .map(|n| n.max(0) as usize)
                 .map_err(|e| e.to_string())
         }))
@@ -329,12 +361,85 @@ impl DuckdbAdapter {
                 },
             })
         }));
-        Ok(DuckdbAdapter { model })
+        Ok(DuckdbAdapter {
+            model,
+            conn: held,
+            schema: schema.map(str::to_string),
+            specs: read,
+            uniques: Default::default(),
+        })
     }
 
     /// A human-readable locator: `/table/key` for rows.
     pub fn locator(&self, node: NodeId) -> String {
         self.model.locator(node)
+    }
+
+    /// The relational model behind the adapter, on which a session
+    /// sets a cell's prefilter (`RelationalModel::filter_listing`).
+    pub fn model(&self) -> &RelationalModel {
+        &self.model
+    }
+
+    /// Hold the catalog as the adapter read it, for the doors of a
+    /// session's lines ([`DuckdbAdapter::door`]): asked where a
+    /// session mounts the file. The specs are held from the opening;
+    /// the unique keys, which only a plan with a join asks for, are
+    /// read here, in one statement. "The tables and the columns that
+    /// a session knows of a source are the ones it read at the mount,
+    /// until remount, whatever the kind of the source" (spec: The
+    /// session's sources; the user's ruling of 2026-12-23, L119).
+    pub fn hold_catalog(&self) -> Result<(), DuckdbError> {
+        if self.uniques.get().is_some() {
+            return Ok(());
+        }
+        let mut uniques = Uniques::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT table_name, array_to_string(constraint_column_names, chr(31)) \
+             FROM duckdb_constraints() \
+             WHERE schema_name = current_schema() \
+               AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let table: String = r.get(0)?;
+            let columns: String = r.get(1)?;
+            uniques
+                .entry(table)
+                .or_default()
+                .push(columns.split('\u{1f}').map(str::to_string).collect());
+        }
+        let _ = self.uniques.set(std::rc::Rc::new(uniques));
+        Ok(())
+    }
+
+    /// Another connection to the database the adapter has open, in
+    /// the mount's schema: a door of its own would open the file a
+    /// second time in the process.
+    fn beside(&self) -> Result<Connection, DuckdbError> {
+        let conn = self.conn.try_clone()?;
+        if let Some(schema) = &self.schema {
+            conn.execute_batch(&format!("SET schema = '{}'", schema.replace('\'', "''")))?;
+        }
+        Ok(conn)
+    }
+
+    /// The door of a session's line, beside the adapter that stands
+    /// (`SQL-OPTIMIZATION.md`, section 7, item 6): a connection of its
+    /// own for the line's statement and what it asks of the rows, and
+    /// for everything it asks of the catalog the one the adapter read
+    /// at the mount ([`DuckdbAdapter::hold_catalog`]). A table or a
+    /// column made in the file since is then unknown to a plan as it
+    /// is to the session's tree, and a statement over a name that is
+    /// gone is the database's to refuse, as over a server. (The door
+    /// read the file's own catalog at each line.)
+    pub fn door(&self) -> Result<PlanDoor, DuckdbError> {
+        self.hold_catalog()?;
+        Ok(PlanDoor {
+            conn: self.beside()?,
+            specs: std::cell::OnceCell::from(self.specs.clone()),
+            held: self.uniques.get().cloned(),
+        })
     }
 }
 
@@ -437,19 +542,35 @@ fn introspect(conn: &Connection) -> Result<Vec<TableSpec>, DuckdbError> {
             fks,
             json_columns,
             column_types,
+            stored: None,
         });
     }
     Ok(specs)
 }
 
-/// Stream one table's rows; order follows the key when one names
-/// rows.
+/// One table's rows as a vector; order follows the key when one
+/// names rows.
 fn fetch_rows(
     conn: &Connection,
     spec: &TableSpec,
     where_sql: Option<&str>,
     limit: Option<usize>,
 ) -> Result<Vec<RowSpec>, DuckdbError> {
+    let mut out = Vec::new();
+    stream_rows(conn, spec, where_sql, limit, &mut |r| out.push(r))?;
+    Ok(out)
+}
+
+/// The same rows handed over one at a time, in the same order: a
+/// whole read gives the model each row as the statement steps to it,
+/// and holds no vector of the table.
+fn stream_rows(
+    conn: &Connection,
+    spec: &TableSpec,
+    where_sql: Option<&str>,
+    limit: Option<usize>,
+    sink: &mut dyn FnMut(RowSpec),
+) -> Result<(), DuckdbError> {
     // a prefix: the first rows in the order the whole read uses
     let cut = limit.map(|k| format!(" LIMIT {k}")).unwrap_or_default();
     let cols = spec
@@ -471,21 +592,20 @@ fn fetch_rows(
     };
     let mut stmt = conn.prepare(&format!(
         "SELECT {cols} FROM {}{filter}{order}{cut}",
-        spec.name
+        quarb_relational::quote_double(&spec.name)
     ))?;
     let mut rows = stmt.query([])?;
-    let mut out = Vec::new();
     let mut i = 0i64;
     while let Some(r) = rows.next()? {
         i += 1;
-        out.push(RowSpec {
+        sink(RowSpec {
             rowid: Some(i),
             values: (0..spec.columns.len())
                 .map(|c| with_zone(cell(r, c), spec.column_types.get(c)))
                 .collect(),
         });
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Execute pushed-down SQL directly: the column names and rows,
@@ -519,35 +639,41 @@ fn column_catalog_on(
         while let Some(r) = rows.next()? {
             let name: String = r.get(0)?;
             let declared: String = r.get(1)?;
-            let d = declared.to_ascii_uppercase();
-            // the integer, floating and decimal types (DECIMAL(18,3)
-            // carries its parameters in the name)
-            let base = d.split('(').next().unwrap_or("").trim();
-            let numeric = matches!(
-                base,
-                "TINYINT"
-                    | "SMALLINT"
-                    | "INTEGER"
-                    | "BIGINT"
-                    | "HUGEINT"
-                    | "UTINYINT"
-                    | "USMALLINT"
-                    | "UINTEGER"
-                    | "UBIGINT"
-                    | "UHUGEINT"
-                    | "FLOAT"
-                    | "DOUBLE"
-                    | "DECIMAL"
-            );
-            // text compares by bytes (a column declared under a
-            // collation is not looked for). A blob holds bytes, which
-            // to the engine have no text (spec: Bytes), so no text
-            // comparison of such a column is the scan's and none is
-            // taken to compare exactly, as on SQLite.
-            catalog.push((name, numeric, d == "JSON", d != "BLOB"));
+            catalog.push(column_fact(name, &declared));
         }
     }
     Ok(catalog)
+}
+
+/// One column as a plan's assumptions are held against it, of its
+/// name and its type as the catalog declares it.
+fn column_fact(name: String, declared: &str) -> (String, bool, bool, bool) {
+    let d = declared.to_ascii_uppercase();
+    // the integer, floating and decimal types (DECIMAL(18,3)
+    // carries its parameters in the name)
+    let base = d.split('(').next().unwrap_or("").trim();
+    let numeric = matches!(
+        base,
+        "TINYINT"
+            | "SMALLINT"
+            | "INTEGER"
+            | "BIGINT"
+            | "HUGEINT"
+            | "UTINYINT"
+            | "USMALLINT"
+            | "UINTEGER"
+            | "UBIGINT"
+            | "UHUGEINT"
+            | "FLOAT"
+            | "DOUBLE"
+            | "DECIMAL"
+    );
+    // text compares by bytes (a column declared under a
+    // collation is not looked for). A blob holds bytes, which
+    // to the engine have no text (spec: Bytes), so no text
+    // comparison of such a column is the scan's and none is
+    // taken to compare exactly, as on SQLite.
+    (name, numeric, d == "JSON", d != "BLOB")
 }
 
 /// A plan's float sums in the form that adds in key order (0.71).
@@ -566,23 +692,18 @@ pub fn float_sum_forms(
     PlanDoor::open(path)?.float_sum_forms(sums)
 }
 
-/// [`float_sum_forms`], over a connection that is open and the
-/// tables' specs as its door read them.
+/// [`float_sum_forms`], over the tables' specs as its door read
+/// them, and each column's type as `type_of` answers it: of the
+/// database for a one-shot run's door, of the catalog a session read
+/// at the mount for the door of one of its lines.
 fn float_sum_forms_on(
-    conn: &Connection,
+    type_of: &dyn Fn(&str, &str) -> Option<String>,
     specs: &[TableSpec],
     sums: &[quarb_relational::FloatSum<'_>],
 ) -> Result<Vec<Option<String>>, DuckdbError> {
     let mut forms = Vec::new();
     for s in sums {
-        let data_type: Option<String> = conn
-            .query_row(
-                "SELECT data_type FROM information_schema.columns \
-                 WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
-                [s.table, s.column],
-                |r| r.get(0),
-            )
-            .ok();
+        let data_type: Option<String> = type_of(s.table, s.column);
         let value = match data_type.as_deref() {
             Some("DOUBLE") => s.column_sql.to_string(),
             Some("FLOAT" | "REAL") => format!("({})::DOUBLE", s.column_sql),
@@ -636,17 +757,26 @@ fn raw_query_on(
     // key and the UNIQUE constraints (a unique index made apart from
     // the table is not looked for, and such a plan scans).
     if let Some((table, cols)) = join_left {
-        let mut stmt = conn.prepare(
-            "SELECT array_to_string(constraint_column_names, chr(31)) FROM duckdb_constraints() \
-             WHERE schema_name = current_schema() AND table_name = ? \
-               AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')",
-        )?;
-        let mut rows = stmt.query([table])?;
-        let mut keys: Vec<Vec<String>> = Vec::new();
-        while let Some(r) = rows.next()? {
-            let columns: String = r.get(0)?;
-            keys.push(columns.split('\u{1f}').map(str::to_string).collect());
-        }
+        let keys: Vec<Vec<String>> = match &door.held {
+            // (a session's line: the keys the session read at the
+            // mount)
+            Some(held) => held.get(table).cloned().unwrap_or_default(),
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT array_to_string(constraint_column_names, chr(31)) \
+                     FROM duckdb_constraints() \
+                     WHERE schema_name = current_schema() AND table_name = ? \
+                       AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')",
+                )?;
+                let mut rows = stmt.query([table])?;
+                let mut keys: Vec<Vec<String>> = Vec::new();
+                while let Some(r) = rows.next()? {
+                    let columns: String = r.get(0)?;
+                    keys.push(columns.split('\u{1f}').map(str::to_string).collect());
+                }
+                keys
+            }
+        };
         if !quarb_relational::binds_unique_key(&keys, cols) {
             return Err(DuckdbError::Plan(
                 quarb_relational::not_bound_by_a_unique_key(table),
@@ -702,7 +832,13 @@ fn raw_query_on(
 /// [`raw_query`] are this door opened for one question.)
 pub struct PlanDoor {
     conn: Connection,
-    specs: std::cell::OnceCell<Vec<TableSpec>>,
+    specs: std::cell::OnceCell<std::rc::Rc<Vec<TableSpec>>>,
+    /// The door of a session's line ([`DuckdbAdapter::door`]): the
+    /// specs are the ones the session read at the mount, these are
+    /// the unique keys it read, and everything the door asks of the
+    /// catalog is answered from the two. None for a one-shot run's
+    /// door, which asks the database.
+    held: Option<std::rc::Rc<Uniques>>,
 }
 
 impl PlanDoor {
@@ -716,6 +852,7 @@ impl PlanDoor {
         Ok(PlanDoor {
             conn: connection(path, schema)?,
             specs: std::cell::OnceCell::new(),
+            held: None,
         })
     }
 
@@ -724,17 +861,209 @@ impl PlanDoor {
     fn specs(&self) -> Result<&[TableSpec], DuckdbError> {
         if self.specs.get().is_none() {
             let read = introspect(&self.conn)?;
-            let _ = self.specs.set(read);
+            let _ = self.specs.set(std::rc::Rc::new(read));
         }
-        Ok(self.specs.get().expect("the specs were just read"))
+        Ok(self
+            .specs
+            .get()
+            .expect("the specs were just read")
+            .as_slice())
+    }
+
+    /// The columns of `table` as the door's catalog lists them, in
+    /// the catalog's order; none where it lists no such table. Read
+    /// as the adapter reads its own, so that a session holds the two
+    /// lists against each other.
+    pub fn columns_listed(&self, table: &str) -> Result<Vec<String>, DuckdbError> {
+        Ok(self
+            .specs()?
+            .iter()
+            .find(|s| s.name == table)
+            .map(|s| s.columns.clone())
+            .unwrap_or_default())
+    }
+
+    /// The columns of `table` as the database lists them now,
+    /// whatever catalog the door holds: asked of the database, in the
+    /// statement the adapter reads a table's columns by
+    /// ([`introspect`]), where a session asks whether the catalog it
+    /// holds is stale. None where the database lists no such table.
+    pub fn columns_now(&self, table: &str) -> Result<Vec<String>, DuckdbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_schema = current_schema() AND table_name = ? \
+             ORDER BY ordinal_position",
+        )?;
+        let mut rows = stmt.query([table])?;
+        let mut columns = Vec::new();
+        while let Some(r) = rows.next()? {
+            columns.push(r.get::<_, String>(0)?);
+        }
+        Ok(columns)
+    }
+
+    /// For the prefilter of a `top` or `bottom` that answers rows
+    /// (`quarb_sql::top_rows_where`): the key column of `table` as
+    /// the door's statements write it, quoted, where a single column
+    /// is its key and the scan reads `column` as a number, with the
+    /// database's test that such a number is nan where the column
+    /// may hold one (`{}` for the column). The database's order of
+    /// the column is then the engine's. A
+    /// decimal is read as a float: one of more than fifteen digits
+    /// may lose its last ones there, and no key is answered for it.
+    /// With no column, for a cut of the first or the last rows
+    /// (`quarb_sql::head_rows_where`): the key alone, whose order is
+    /// the table's whatever its type.
+    pub fn top_rows_key(
+        &self,
+        table: &str,
+        column: Option<&str>,
+    ) -> Result<Option<(String, Option<&'static str>)>, DuckdbError> {
+        let Some(spec) = self.specs()?.iter().find(|s| s.name == table) else {
+            return Ok(None);
+        };
+        let key = spec
+            .pk
+            .map(|pk| quarb_relational::quote_double(&spec.columns[pk]));
+        let Some(column) = column else {
+            return Ok(key.map(|key| (key, None)));
+        };
+        let declared = spec
+            .columns
+            .iter()
+            .position(|c| c == column)
+            .and_then(|i| spec.column_types.get(i))
+            .map(|d| d.to_ascii_uppercase())
+            .unwrap_or_default();
+        let (base, rest) = declared.split_once('(').unwrap_or((declared.as_str(), ""));
+        let is_nan = match base.trim() {
+            "TINYINT" | "SMALLINT" | "INTEGER" | "BIGINT" | "UTINYINT" | "USMALLINT"
+            | "UINTEGER" => None,
+            "FLOAT" | "DOUBLE" => Some("isnan({})"),
+            "DECIMAL" => {
+                let digits = rest.split([',', ')']).next().unwrap_or("").trim();
+                match digits.parse::<u32>() {
+                    Ok(p) if p <= 15 => None,
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(key.map(|key| (key, is_nan)))
     }
 
     /// The catalog for a plan's column types: see [`column_catalog`].
+    /// Of the specs a session read at the mount, for the door of one
+    /// of its lines: the same columns under the same declared types
+    /// as the database answered then.
     pub fn column_catalog(
         &self,
         tables: &[&str],
     ) -> Result<Vec<(String, bool, bool, bool)>, DuckdbError> {
-        column_catalog_on(&self.conn, tables)
+        if self.held.is_none() {
+            return column_catalog_on(&self.conn, tables);
+        }
+        let specs = self.specs()?;
+        Ok(tables
+            .iter()
+            .filter_map(|table| specs.iter().find(|s| s.name == *table))
+            .flat_map(|spec| {
+                spec.columns
+                    .iter()
+                    .zip(&spec.column_types)
+                    .map(|(name, declared)| column_fact(name.clone(), declared))
+            })
+            .collect())
+    }
+
+    /// A column's type as the door's catalog declares it.
+    fn type_of(&self, table: &str, column: &str) -> Option<String> {
+        if self.held.is_none() {
+            return self
+                .conn
+                .query_row(
+                    "SELECT data_type FROM information_schema.columns \
+                     WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
+                    [table, column],
+                    |r| r.get(0),
+                )
+                .ok();
+        }
+        let spec = self.specs().ok()?.iter().find(|s| s.name == table)?;
+        let i = spec.columns.iter().position(|c| c == column)?;
+        spec.column_types.get(i).cloned()
+    }
+
+    /// The table and the key column `column` of `table` refers to,
+    /// by the one foreign key the catalog declares for it
+    /// (`quarb_relational::reference_target`): for a plan that
+    /// follows the reference in its statement.
+    pub fn reference_target(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Result<Option<(String, String)>, DuckdbError> {
+        Ok(quarb_relational::reference_target(
+            self.specs()?,
+            table,
+            column,
+        ))
+    }
+
+    /// [`column_catalog`](Self::column_catalog) for a plan that takes
+    /// the columns `numeric` for numbers. A float is no number where
+    /// it is nan, and the database orders one above every number:
+    /// its `>` holds of it, its descending order begins with it, its
+    /// MAX answers it, where the engine's comparison is false, its
+    /// order ends with it and its reducers pass over it. A column of
+    /// a type that keeps one is numeric here only where the table
+    /// holds none in it, asked of each such column once, as SQLite's
+    /// door asks whether a numeric column holds a text. (The type
+    /// was taken at its word: on a column holding a nan
+    /// `/t/*[::f > 1] | ::f` answered the nan, `@| top(4; ::f) |
+    /// ::f` began with it, and `| ::f @| max` answered it.)
+    /// DuckDB keeps a nan in `FLOAT` and `DOUBLE`.
+    pub fn column_catalog_asked(
+        &self,
+        tables: &[&str],
+        numeric: &[String],
+    ) -> Result<Vec<(String, bool, bool, bool)>, DuckdbError> {
+        let mut out = Vec::new();
+        for table in tables {
+            let declared: Vec<String> = self
+                .specs()?
+                .iter()
+                .find(|s| s.name == *table)
+                .map(|s| s.column_types.clone())
+                .unwrap_or_default();
+            let columns: Vec<String> = self
+                .specs()?
+                .iter()
+                .find(|s| s.name == *table)
+                .map(|s| s.columns.clone())
+                .unwrap_or_default();
+            for mut fact in self.column_catalog(&[*table])? {
+                let keeps_nan = columns
+                    .iter()
+                    .position(|c| *c == fact.0)
+                    .and_then(|i| declared.get(i))
+                    .is_some_and(|d| matches!(d.to_ascii_uppercase().as_str(), "FLOAT" | "DOUBLE"));
+                if fact.1 && keeps_nan && numeric.contains(&fact.0) {
+                    let found: bool = self.conn.query_row(
+                        &format!(
+                            "SELECT EXISTS (SELECT 1 FROM {} WHERE isnan({}))",
+                            quarb_relational::quote_double(table),
+                            quarb_relational::quote_double(&fact.0)
+                        ),
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    fact.1 = !found;
+                }
+                out.push(fact);
+            }
+        }
+        Ok(out)
     }
 
     /// A plan's float sums in the form that adds in key order: see
@@ -743,7 +1072,11 @@ impl PlanDoor {
         &self,
         sums: &[quarb_relational::FloatSum<'_>],
     ) -> Result<Vec<Option<String>>, DuckdbError> {
-        float_sum_forms_on(&self.conn, self.specs()?, sums)
+        float_sum_forms_on(
+            &|table, column| self.type_of(table, column),
+            self.specs()?,
+            sums,
+        )
     }
 
     /// Run a plan's statement: see [`raw_query`].
@@ -757,8 +1090,8 @@ impl PlanDoor {
     }
 }
 
-impl AstAdapter for DuckdbAdapter {
+impl ArborAdapter for DuckdbAdapter {
     // Every trait method, through the relational model: the search
     // fast paths, the plan and its estimate included.
-    quarb::forward_ast_adapter!(model);
+    quarb::forward_arbor_adapter!(model);
 }

@@ -67,26 +67,39 @@ pub fn tabulate_in(
     delimiter: u8,
     cell: &dyn Fn(&Value) -> String,
 ) -> String {
-    grid(values, named, csv, delimiter, cell, None)
+    grid(values, named, csv, delimiter, cell, None, None, None)
 }
 
 /// The digits after the point `pretty` draws a float with: six, or
 /// what `-p=n` / `--precision=n` says.
 pub fn pretty_precision(call: &FnCall) -> usize {
-    call.args
-        .iter()
-        .find_map(|a| match a {
-            Arg::Opt {
-                name,
-                value: Some(crate::syntax::ast::Operand::Lit(Value::Int(n))),
-            } if name == "--precision" || name == "-p" => Some((*n).max(0) as usize),
-            _ => None,
-        })
-        .unwrap_or_else(|| {
-            // the session's digits (`session(--precision=n)`, draft 166), else six
-            crate::pipeline::run_option(|o| o.session.as_ref().map(|s| s.borrow().precision))
-                .unwrap_or(6)
-        })
+    written_precision(call).unwrap_or_else(|| {
+        // the session's digits (`session(--precision=n)`, draft 166), else six
+        crate::pipeline::run_option(|o| o.session.as_ref().map(|s| s.borrow().precision))
+            .unwrap_or(6)
+    })
+}
+
+/// The digits a `pretty` call writes, `-p=n` / `--precision=n`;
+/// `None` where it writes none.
+pub(crate) fn written_precision(call: &FnCall) -> Option<usize> {
+    call.args.iter().find_map(|a| match a {
+        Arg::Opt {
+            name,
+            value: Some(crate::syntax::ast::Operand::Lit(Value::Int(n))),
+        } if name == "--precision" || name == "-p" => Some((*n).max(0) as usize),
+        _ => None,
+    })
+}
+
+/// A cell of a grid drawn with no locale: null empty, a text bare,
+/// anything else in its Quarb form.
+pub(crate) fn plain_cell(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Str(s) => s.clone(),
+        other => other.display_form(),
+    }
 }
 
 /// `@| pretty` / `| pretty` as the grid (spec: Output Commands, draft
@@ -101,7 +114,148 @@ pub fn tabulate_pretty(
     cell: &dyn Fn(&Value) -> String,
     precision: usize,
 ) -> String {
-    grid(values, named, false, delimiter, cell, Some(precision))
+    grid(
+        values,
+        named,
+        false,
+        delimiter,
+        cell,
+        Some(precision),
+        None,
+        None,
+    )
+}
+
+/// [`tabulate_pretty`] under the run's locale: a number is written
+/// in the locale's form, no text is taken for a number (that is the
+/// command's own locale's, [`tabulate_pretty_under`]), and a column
+/// of instants is set field under field, as under the command's own
+/// (the user's ruling of 2026-12-24).
+pub fn tabulate_pretty_in(
+    values: &[Value],
+    named: Option<&[String]>,
+    locale: &crate::value::locale::OutputLocale,
+    precision: usize,
+) -> String {
+    grid(
+        values,
+        named,
+        false,
+        locale.csv_delimiter,
+        &|v| locale.cell(v),
+        Some(precision),
+        None,
+        Some(locale),
+    )
+}
+
+/// [`tabulate_pretty`] under the grid's own locale, the one
+/// `pretty(--locale=tag)` names (the user's ruling of 2026-12-23,
+/// L117: "(d)"; spec: Output Commands, "Under the grid's own locale
+/// a text that writes a number in that form stands as a number
+/// does, to the right and on the decimal mark, so that an amount
+/// that nfmt wrote lines up"). The cells are the locale's
+/// ([`OutputLocale::cell`]), the digits grouped where the locale
+/// groups, and a column whose present cells are all numbers or such
+/// texts is a numeric column. A text cell prints as written.
+///
+/// The grid reads a text there, and a command that reads text takes
+/// its locale from its operand alone: under the run's locale with
+/// no option of the grid's, and with no locale, the grid is
+/// [`tabulate_pretty`]'s, the run's locale in its cell renderer,
+/// where a number is written in the locale's form and no text is
+/// taken for a number.
+///
+/// [`OutputLocale::cell`]: crate::value::locale::OutputLocale::cell
+pub fn tabulate_pretty_under(
+    values: &[Value],
+    named: Option<&[String]>,
+    locale: &crate::value::locale::OutputLocale,
+    precision: usize,
+) -> String {
+    grid(
+        values,
+        named,
+        false,
+        locale.csv_delimiter,
+        &|v| locale.cell(v),
+        Some(precision),
+        Some(locale),
+        Some(locale),
+    )
+}
+
+/// The locale a `pretty` call names for its grid, `--locale=tag`,
+/// grouping its digits where `--grouping` stands beside it: `None`
+/// where the call names none, and where it names the canonical form
+/// (`C`, `POSIX`), which is no locale. A tag no table covers is the
+/// refusal's words, as `clean(--locale=tag)` and `#(--locale=tag)`
+/// refuse one, and so is a tag that is not written in the query.
+/// `--grouping` with no `--locale=` beside it is refused too (the
+/// user's ruling of 2026-12-23): the option has one meaning,
+/// grouping asked beside the grid's own locale, and an option that
+/// does nothing and says nothing is not wanted.
+pub(crate) fn pretty_locale(
+    call: &FnCall,
+) -> Result<Option<crate::value::locale::OutputLocale>, String> {
+    use crate::syntax::ast::Operand;
+    let grouping = call
+        .args
+        .iter()
+        .any(|a| matches!(a, Arg::Opt { name, .. } if name == "--grouping"));
+    let Some(value) = call.args.iter().find_map(|a| match a {
+        Arg::Opt { name, value } if name == "--locale" => Some(value),
+        _ => None,
+    }) else {
+        if grouping {
+            return Err(
+                "pretty(--grouping): grouping is asked beside the command's own locale, \
+                 'pretty(--locale=tag --grouping)'"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    };
+    let tag = match value {
+        Some(Operand::Lit(tag)) => tag.to_string(),
+        _ => {
+            return Err(
+                "pretty(--locale=…): the locale is a tag written in the query, \
+                 'pretty(--locale=de-DE)'"
+                    .to_string(),
+            );
+        }
+    };
+    if crate::value::locale::is_canonical(&tag) {
+        return Ok(None);
+    }
+    let Some(mut locale) = crate::value::locale::for_tag(&tag) else {
+        return Err(format!(
+            "pretty(--locale={tag}): no number format for that locale (shipped: {})",
+            crate::value::locale::SHIPPED.join(", ")
+        ));
+    };
+    locale.grouping = grouping;
+    Ok(Some(locale))
+}
+
+/// The tag of the locale a closing `@| pretty(--locale=tag)` names
+/// for its grid, for the tool that draws it
+/// ([`ClosingTable::locale`](crate::ClosingTable::locale)).
+pub(crate) fn closing_locale(call: &FnCall) -> Option<String> {
+    (call.name == "pretty")
+        .then(|| locale_option(call))
+        .flatten()
+}
+
+/// Whether a closing `@| pretty` asks its grid's digits grouped,
+/// `--grouping` ([`ClosingTable::grouping`](crate::ClosingTable::grouping)).
+pub(crate) fn closing_grouping(call: &FnCall) -> bool {
+    call.name == "pretty"
+        && call
+            .args
+            .iter()
+            .any(|a| matches!(a, Arg::Opt { name, .. } if name == "--grouping"))
 }
 
 fn grid(
@@ -111,6 +265,8 @@ fn grid(
     delimiter: u8,
     cell: &dyn Fn(&Value) -> String,
     pretty: Option<usize>,
+    locale: Option<&crate::value::locale::OutputLocale>,
+    dates: Option<&crate::value::locale::OutputLocale>,
 ) -> String {
     let columns = crate::value::table::table_columns(values, named);
     // Under `pretty` a float is written to the digits, in the
@@ -125,15 +281,63 @@ fn grid(
             .map(str::to_string)
             .unwrap_or_default()
     });
+    // And in the grouping the cell renderer writes (`--grouping`):
+    // the separator is read off a whole number of seven digits as
+    // the renderer writes it, and the least count of digits that
+    // are grouped off one of four (Spanish and Italian leave `1234`
+    // whole, as the renderer itself shows). A float in a grid stood
+    // ungrouped beside the whole
+    // numbers of its column, `98765,5` under `1.234.567`, where the
+    // record form and `csv` group it (lang's use case, 2026-12-23;
+    // spec: "It then takes the locale's separator and its minimum
+    // number of grouping digits (1 234 567,5)").
+    let grouping: Option<(String, usize)> = pretty.and_then(|_| {
+        let written = cell(&Value::Int(1_234_567));
+        let separator: String = written
+            .chars()
+            .skip_while(char::is_ascii_digit)
+            .take_while(|c| !c.is_ascii_digit())
+            .collect();
+        if separator.is_empty() || separator.chars().any(char::is_alphanumeric) {
+            return None;
+        }
+        let four = cell(&Value::Int(1234));
+        let least = if four.chars().all(|c| c.is_ascii_digit()) {
+            2
+        } else {
+            1
+        };
+        Some((separator, least))
+    });
     let draw = |v: &Value| -> String {
         match (v, pretty) {
             (Value::Float(f), Some(p)) => {
                 let text = crate::value::pretty_float(*f, p);
-                match mark.as_deref() {
-                    Some(m) if !m.is_empty() => text.replacen('.', m, 1),
+                let decimal = mark.as_deref().and_then(|m| m.chars().next());
+                match (&grouping, decimal) {
+                    (Some((separator, least)), _) if f.is_finite() => {
+                        crate::value::locale::regroup(
+                            &text,
+                            Some(separator),
+                            decimal.unwrap_or('.'),
+                            *least,
+                        )
+                    }
+                    (_, Some(m)) => text.replacen('.', &m.to_string(), 1),
                     _ => text,
                 }
             }
+            // a built-in currency with the decimals of its minor
+            // unit (the user's ruling of 2026-12-24; spec: Output
+            // Commands): zeros filled after the mark the renderer
+            // writes, no digit dropped
+            (Value::Quantity { .. }, Some(_)) => crate::value::quantity::currency_filled(
+                v,
+                cell(v),
+                mark.as_deref()
+                    .and_then(|m| m.chars().next())
+                    .unwrap_or('.'),
+            ),
             _ => cell(v),
         }
     };
@@ -144,7 +348,7 @@ fn grid(
             _ => None,
         }
     };
-    let rows: Vec<Vec<String>> = values
+    let mut rows: Vec<Vec<String>> = values
         .iter()
         .map(|v| {
             columns
@@ -153,8 +357,34 @@ fn grid(
                 .collect()
         })
         .collect();
+    // A column of instants under a locale is set field under field
+    // (the user's ruling of 2026-12-24, "date alignment in this
+    // gate"; spec: Output Commands): each field of the locale's
+    // pattern padded to the widest that the column has, a number on
+    // its left and a name on its right, the pattern's own characters
+    // as they are. It stood flush left as a text does, `2. stu 2026.`
+    // over `10. pro 2026.`. The text grid alone: a CSV cell is the
+    // value as written.
+    if let Some(l) = dates.filter(|_| !csv) {
+        for (i, column) in columns.iter().enumerate() {
+            let cells: Vec<Option<Value>> = values.iter().map(|v| field_of(v, column)).collect();
+            if let Some(set) = crate::value::table::instants_field_under_field(&cells, l) {
+                for (row, text) in rows.iter_mut().zip(set) {
+                    if let Some(text) = text {
+                        row[i] = text;
+                    }
+                }
+            }
+        }
+    }
     // under `pretty` a column whose every present value is a number
-    // is right-aligned on its decimal point
+    // is right-aligned on its decimal point; under the grid's own
+    // locale (`locale`, the one `pretty(--locale=tag)` names) a text
+    // that writes a number in the locale's form stands as a number
+    // does (the user's ruling of 2026-12-23, L117), so an amount
+    // `nfmt` wrote lines up with the numbers and with its like.
+    // Under the run's locale alone, and with no locale, no text is
+    // taken for a number.
     let numeric: Vec<bool> = columns
         .iter()
         .map(|c| {
@@ -166,11 +396,61 @@ fn grid(
                         any = true;
                         true
                     }
+                    Some(Value::Str(text)) if locale.is_some_and(|l| l.writes_number(&text)) => {
+                        any = true;
+                        true
+                    }
                     Some(_) => false,
                 });
                 all && any
             }
         })
+        .collect();
+    // A column whose present cells are quantities of one unit is
+    // aligned as a numeric column is, on the decimal mark of its
+    // magnitudes, the unit after the magnitude (the user's ruling
+    // of 2026-12-24; spec: Output Commands). It stood to the left
+    // as a text does, `12400_EUR` over `137250.5_EUR`. A column that
+    // mixes units stays there, and so does a span of time, which
+    // prints no unit after an underscore.
+    let quantities: Vec<bool> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            pretty.is_some() && {
+                let mut unit: Option<&str> = None;
+                let mut one = true;
+                for (v, row) in values.iter().zip(&rows) {
+                    let quantity = match field_of(v, c) {
+                        None | Some(Value::Null) => continue,
+                        Some(Value::Quantity { .. }) => true,
+                        // under the command's own locale a text that
+                        // writes a quantity in the locale's form, a
+                        // magnitude and its unit, stands as a quantity
+                        // does, so that an amount `nfmt` wrote lines
+                        // up with its unit (spec: Output Commands)
+                        Some(Value::Str(text)) => locale.is_some_and(|l| {
+                            text.split_once('_').is_some_and(|(magnitude, unit)| {
+                                !unit.is_empty() && l.writes_number(magnitude)
+                            })
+                        }),
+                        Some(_) => false,
+                    };
+                    match row[i].split_once('_') {
+                        Some((_, u)) if quantity && unit.is_none_or(|held| held == u) => {
+                            unit = Some(u)
+                        }
+                        _ => one = false,
+                    }
+                }
+                one && unit.is_some()
+            }
+        })
+        .collect();
+    let numeric: Vec<bool> = numeric
+        .iter()
+        .zip(&quantities)
+        .map(|(number, quantity)| *number || *quantity)
         .collect();
     let mut lines: Vec<String> = Vec::with_capacity(rows.len() + 2);
     if csv {
@@ -202,10 +482,16 @@ fn grid(
     // split was on the point always, so such a column stood
     // right-aligned as text, or broke at the thousands).
     let point = mark.as_deref().filter(|m| !m.is_empty()).unwrap_or(".");
-    let parts = |s: &str| -> (usize, usize) {
-        match s.rfind(point) {
+    // (a quantity's second part takes its unit: the magnitude is
+    // split on its mark, or where the unit begins)
+    let parts = |s: &str, quantity: bool| -> (usize, usize) {
+        let magnitude = match quantity {
+            true => s.find('_').unwrap_or(s.len()),
+            false => s.len(),
+        };
+        match s[..magnitude].rfind(point) {
             Some(i) => (width(&s[..i]), width(&s[i..])),
-            None => (width(s), 0),
+            None => (width(&s[..magnitude]), width(&s[magnitude..])),
         }
     };
     let mut whole: Vec<usize> = vec![0; columns.len()];
@@ -213,7 +499,7 @@ fn grid(
     for row in &rows {
         for (i, c) in row.iter().enumerate() {
             if numeric[i] && !c.is_empty() {
-                let (w, f) = parts(c);
+                let (w, f) = parts(c, quantities[i]);
                 whole[i] = whole[i].max(w);
                 frac[i] = frac[i].max(f);
             }
@@ -240,7 +526,7 @@ fn grid(
                         // the header and a missing value right-aligned to the column
                         return format!("{}{c}", " ".repeat(widths[i].saturating_sub(width(c))));
                     }
-                    let (w, f) = parts(c);
+                    let (w, f) = parts(c, quantities[i]);
                     let lead =
                         widths[i].saturating_sub(whole[i] + frac[i]) + whole[i].saturating_sub(w);
                     return format!(
@@ -973,7 +1259,24 @@ pub fn apply_scalar(
             Value::List(items) => {
                 return vec![Value::list(items.iter().cloned().map(one).collect())];
             }
-            Value::Record(r) => return vec![Value::Record(r.map_values(one))],
+            // A declared field casts the result into its type or the
+            // command is refused naming the field, as a declared
+            // column does below and as `map` does (spec: Record, a
+            // declared field "casts its value on build and keeps the
+            // type"). (The result stood as it was under a header that
+            // still said the type: `%(a<int> = 2) | sqrt` answered
+            // `%(a = 1.4142135623730951)`, `:a<int>`. The review of
+            // 2026-12-17, values W2, read by lang on 2026-12-18.)
+            Value::Record(r) => {
+                let values = r.iter().map(|(_, v)| one(v.clone())).collect();
+                return vec![match r.with_values_cast(values) {
+                    Ok(cast) => Value::Record(cast),
+                    Err(e) => {
+                        crate::value::ambient::record_refusal(format!("{}: {e}", call.name));
+                        Value::Null
+                    }
+                }];
+            }
             Value::Table(t) => {
                 let rows: Vec<Vec<Value>> = t
                     .rows()
@@ -1179,6 +1482,14 @@ fn apply_scalar_inner(
             // `| pretty(year; title)` after a table selects and
             // orders the columns as the stream form does.
             let precision = pretty_precision(call);
+            // the grid's own locale, `pretty(--locale=tag)`
+            let locale = match pretty_locale(call) {
+                Ok(locale) => locale,
+                Err(why) => {
+                    crate::value::ambient::record_refusal(why);
+                    return vec![Value::Null];
+                }
+            };
             if let Value::Table(t) = &topic {
                 let (delimiter, args) = split_csv_delimiter(call);
                 let columns = column_names(args);
@@ -1187,9 +1498,14 @@ fn apply_scalar_inner(
                     columns.as_deref(),
                     delimiter.unwrap_or(b','),
                     precision,
+                    locale.as_ref(),
                 ))];
             }
-            return vec![Value::Str(pretty_value(&topic, precision))];
+            return vec![Value::Str(pretty_value_under(
+                &topic,
+                precision,
+                locale.as_ref(),
+            ))];
         }
         "csv" => {
             let (delimiter, args) = split_csv_delimiter(call);
@@ -1959,6 +2275,8 @@ fn encoding_scalars(
                 "toml" => crate::value::encoding::toml_to_value(&text).unwrap_or(Value::Null),
                 #[cfg(feature = "decode-formats")]
                 "xml" => crate::value::encoding::xml_to_value(&text).unwrap_or(Value::Null),
+                // a provenance string, into the list of its entries
+                "provenance" => crate::graph::provenance_read(&text),
                 #[cfg(not(feature = "decode-formats"))]
                 "json" | "yaml" | "toml" | "xml" => {
                     crate::value::ambient::record_refusal(format!(
@@ -2292,11 +2610,15 @@ fn temporal_scalars(
                     let secs = Value::wall_secs(secs, offset);
                     let (y, mo, d, ..) = crate::temporal::components(secs);
                     Value::Str(match call.name.as_str() {
-                        "isodate" => format!("{y:04}-{mo:02}-{d:02}"),
-                        "isomonth" => format!("{y:04}-{mo:02}"),
+                        // (a year before the year 0 with its sign
+                        // and four digits: `iso_year`)
+                        "isodate" => {
+                            format!("{}-{mo:02}-{d:02}", crate::temporal::iso_year(y))
+                        }
+                        "isomonth" => format!("{}-{mo:02}", crate::temporal::iso_year(y)),
                         _ => {
                             let (gy, gw) = crate::temporal::iso_week(secs);
-                            format!("{gy:04}-W{gw:02}")
+                            format!("{}-W{gw:02}", crate::temporal::iso_year(gy))
                         }
                     })
                 })
@@ -2526,7 +2848,19 @@ fn temporal_scalars(
         // written, and an exponent form stays as it is. A locale no
         // table covers is refused, as `dfmt` refuses one.
         "nfmt" => {
-            let tag = arg_str(call, 0, "");
+            // (the locale is the first operand, wherever an option
+            // stands: `nfmt(--decimals=2)` names none)
+            let tag = match call.args.iter().find(|a| !matches!(a, Arg::Opt { .. })) {
+                Some(Arg::Lit(Value::Str(s))) => s.as_str(),
+                Some(Arg::Lit(Value::Null)) | None => "",
+                Some(other) => {
+                    crate::value::ambient::record_refusal(format!(
+                        "nfmt: operand 1 must be text, not {}",
+                        arg_kind(other)
+                    ));
+                    ""
+                }
+            };
             // (group mark, decimal mark, CLDR's minimum)
             let marks: (Option<&str>, char, usize) = if tag.is_empty() {
                 (Some("_"), '.', 1)
@@ -2554,18 +2888,50 @@ fn temporal_scalars(
             };
             let printed = number.to_string();
             // a quantity prints its number, an underscore and its
-            // unit; one that prints otherwise (a span, 1h 30min)
-            // stays as it prints
-            let (digits, unit) = match &number {
+            // unit; a glued one its number and its unit with nothing
+            // between (spec: Glued literals, its "text is the glued
+            // spelling", and `nfmt`: "a quantity keeps its unit as
+            // written"); one that prints otherwise (a span, 1h
+            // 30min) stays as it prints. (The glued one has no
+            // underscore to cut at and fell to the span's arm: `=
+            // 1234567km | nfmt` grouped no digit. The review of
+            // 2026-12-17, values B11.)
+            let magnitude;
+            let (digits, unit, joint) = match &number {
+                Value::Quantity {
+                    written: Some((v, u)),
+                    glued: true,
+                    ..
+                } => {
+                    magnitude = crate::value::format_magnitude(*v);
+                    (magnitude.as_str(), Some(&**u), "")
+                }
                 Value::Quantity { .. } => match printed.split_once('_') {
-                    Some((d, u)) => (d, Some(u)),
+                    Some((d, u)) => (d, Some(u), "_"),
                     None => return vec![Value::Str(printed)],
                 },
-                _ => (printed.as_str(), None),
+                _ => (printed.as_str(), None, ""),
+            };
+            // `--decimals=n`: the fraction written to n places,
+            // rounded as `round` rounds and filled with zeros (the
+            // user's ruling of 2026-12-22, L111: `12400 | nfmt(de;
+            // --decimals=2)` is "12.400,00"). No form wrote an amount
+            // with a fixed count of decimals.
+            let fixed;
+            let digits = match nfmt_decimals(call) {
+                Ok(None) => digits,
+                Ok(Some(places)) => {
+                    fixed = fixed_decimals(digits, places);
+                    fixed.as_str()
+                }
+                Err(why) => {
+                    crate::value::ambient::record_refusal(why);
+                    return vec![Value::Null];
+                }
             };
             let grouped = crate::value::locale::regroup(digits, marks.0, marks.1, marks.2);
             vec![Value::Str(match unit {
-                Some(u) => format!("{grouped}_{u}"),
+                Some(u) => format!("{grouped}{joint}{u}"),
                 None => grouped,
             })]
         }
@@ -3390,6 +3756,7 @@ fn decode_octets(call: &FnCall, octets: &[u8]) -> Value {
     let name = arg_str(call, 0, "");
     if crate::value::encoding::is_decodable(name)
         || crate::value::encoding::is_structured_format(name)
+        || name == "provenance"
     {
         return match std::str::from_utf8(octets) {
             Ok(text) => apply_scalar_inner(call, Value::Str(text.to_string()), &|_| None)
@@ -3704,6 +4071,51 @@ fn numeric_or_same(topic: Value, f: impl Fn(f64) -> Value) -> Value {
 
 /// The digits argument of `round(d)`, when one was given. A
 /// non-integer argument reads as absent, like `arg_str`'s fallback.
+/// `nfmt`'s `--decimals=n`: the count of places, where the option
+/// is written; a value that is no whole number from zero up is
+/// refused in words.
+fn nfmt_decimals(call: &FnCall) -> Result<Option<usize>, String> {
+    let Some(value) = call.args.iter().find_map(|a| match a {
+        Arg::Opt { name, value } if name == "--decimals" => Some(value),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    match value {
+        Some(crate::syntax::ast::Operand::Lit(Value::Int(n))) if (0..=30).contains(n) => {
+            Ok(Some(*n as usize))
+        }
+        _ => Err(
+            "nfmt: --decimals takes the count of places after the decimal mark, a whole number \
+             from 0 to 30: nfmt(--decimals=2)"
+                .to_string(),
+        ),
+    }
+}
+
+/// A canonical number's text with its fraction written to `places`
+/// places: rounded as `round` rounds ([`round_to`]) and filled with
+/// zeros. A whole number keeps every digit it has, whatever its
+/// size; a text that is no finite number (an exponent form past a
+/// double's reach, `inf`, `nan`) is left as it is.
+fn fixed_decimals(canonical: &str, places: usize) -> String {
+    if let Ok(whole) = canonical.parse::<i64>() {
+        return match places {
+            0 => whole.to_string(),
+            n => format!("{whole}.{}", "0".repeat(n)),
+        };
+    }
+    match canonical.parse::<f64>() {
+        Ok(f) if f.is_finite() => {
+            let rounded = round_to(f, places as i64);
+            // (a negative zero is zero: `-0.004` to two places)
+            let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+            format!("{rounded:.places$}")
+        }
+        _ => canonical.to_string(),
+    }
+}
+
 fn round_digits(call: &FnCall) -> Option<i64> {
     match call.args.first() {
         Some(Arg::Lit(Value::Int(d))) => Some(*d),
@@ -3873,6 +4285,14 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
         "csv" | "pretty" if drawn_by_the_tool(call) => {
             if call.name == "pretty" {
                 crate::value::ambient::note_closing_precision(pretty_precision(call));
+                // (the locale the tool draws under, and a grouping
+                // asked beside none, are refused here, where the
+                // command runs, as the engine's own drawing refuses
+                // them)
+                if let Err(why) = pretty_locale(call) {
+                    crate::value::ambient::record_refusal(why);
+                    return vec![Value::Null];
+                }
             }
             // (the one table's own columns, for a drawing that names
             // none: with no rows they stand nowhere else)
@@ -3909,8 +4329,10 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
                 }
                 // `| [n]` indexes the one topic as it stands (a list,
                 // a table, or a scalar that refuses); `| type` names
-                // the one value in front of it; `| flatten` opens the
-                // one value, a scalar passing through.
+                // the one value in front of it (after the aggregation
+                // pipe that value is the list of the peers' topics,
+                // which the executor hands here whole); `| flatten`
+                // opens the one value, a scalar passing through.
                 [_] if matches!(call.name.as_str(), "[]" | "type" | "flatten" | "header") => {
                     input.into_iter().next().expect("one")
                 }
@@ -4297,6 +4719,24 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
                 .then_some(columns.as_slice())
                 .or(lone_header.as_deref());
             if call.name == "pretty" {
+                // The grid's own locale, `pretty(--locale=tag)`, is
+                // the query's to name: the value depends on what the
+                // query writes and never on where it ran.
+                let locale = match pretty_locale(call) {
+                    Ok(locale) => locale,
+                    Err(why) => {
+                        crate::value::ambient::record_refusal(why);
+                        return vec![Value::Null];
+                    }
+                };
+                if let Some(locale) = &locale {
+                    return vec![Value::Str(tabulate_pretty_under(
+                        &input,
+                        columns,
+                        locale,
+                        pretty_precision(call),
+                    ))];
+                }
                 return vec![Value::Str(tabulate_pretty(
                     &input,
                     columns,
@@ -5247,7 +5687,7 @@ fn autocast(call: &FnCall, topic: Value) -> Result<Value, String> {
                     }
                     _ => {
                         return Err(
-                            "autocast names its columns bare: autocast(:a; :b), or alone for every undeclared column"
+                            "autocast names its columns by projector: autocast(:a; :b), or alone for every undeclared column"
                                 .into(),
                         );
                     }
@@ -5386,7 +5826,7 @@ fn clean(call: &FnCall, topic: Value) -> Result<Value, String> {
                     }
                     _ => {
                         return Err(
-                            "clean names its columns bare: clean(:a; :b), or alone for every text column"
+                            "clean names its columns by projector: clean(:a; :b), or alone for every text column"
                                 .into(),
                         );
                     }
@@ -7568,15 +8008,21 @@ pub fn table_keys(t: &crate::Table) -> Option<Vec<String>> {
 }
 
 /// A table drawn by `pretty`: [`tabulate_table`] with the floats
-/// rounded for the drawing and the numeric columns right-aligned.
+/// rounded for the drawing and the numeric columns right-aligned;
+/// under `locale`, the grid's own, as [`tabulate_pretty_under`]
+/// draws it.
 pub(crate) fn tabulate_table_pretty(
     t: &crate::Table,
     columns: Option<&[String]>,
     delimiter: u8,
     precision: usize,
+    locale: Option<&crate::value::locale::OutputLocale>,
 ) -> String {
     let rows = table_records(t);
     let own = table_keys(t);
+    if let Some(locale) = locale {
+        return tabulate_pretty_under(&rows, columns.or(own.as_deref()), locale, precision);
+    }
     tabulate_pretty(
         &rows,
         columns.or(own.as_deref()),
@@ -7615,17 +8061,78 @@ fn table_records(t: &crate::Table) -> Vec<Value> {
 /// when it fits and holds no record, else one item per line, a
 /// scalar as it is.
 pub fn pretty_value(v: &Value, precision: usize) -> String {
+    pretty_value_under(v, precision, None)
+}
+
+/// [`pretty_value`] under `locale`, the one `pretty(--locale=tag)`
+/// names: a table, and a list of records of one shape, are drawn as
+/// [`tabulate_pretty_under`] draws them, and every number and
+/// instant that any other value draws takes the locale's form too,
+/// a lone value, a record's field and a list's item as a grid's
+/// cell ([`pretty_leaf`]). (The locale was the grid's alone, and the
+/// option on a value that draws no grid did nothing and said
+/// nothing: `= 1234567.5 | pretty(-gl=hr-HR)` printed `1234567.5`.)
+fn pretty_value_under(
+    v: &Value,
+    precision: usize,
+    locale: Option<&crate::value::locale::OutputLocale>,
+) -> String {
     match v {
-        Value::Table(t) => tabulate_table_pretty(t, None, b',', precision),
+        Value::Table(t) => tabulate_table_pretty(t, None, b',', precision, locale),
         // records of one shape print as the grid the output form
         // tabulates them to (draft 166)
-        Value::List(items) if one_shape(items, 2) => match table_reading(v.clone()) {
-            Ok(Value::Table(t)) => tabulate_table_pretty(&t, None, b',', precision),
-            _ => pretty_at(v, 0, precision),
+        // Handed to the grid as they are, as `@| pretty` over the
+        // stream and `--pretty` hand them (the user's ruling of
+        // 2026-12-24 on L135, "(a)"): a text stays the text. They
+        // went through the table reading first, which types its
+        // cells: "01234" was drawn 1234, and an amount that `nfmt`
+        // wrote without cents, "12.400" under hr-HR, was drawn 12,4.
+        // A table value is typed as before.
+        Value::List(items) if one_shape(items, 2) => match locale {
+            Some(l) => tabulate_pretty_under(items, None, l, precision),
+            None => tabulate_pretty(items, None, b',', &plain_cell, precision),
         },
-        Value::Record(_) | Value::List(_) => pretty_at(v, 0, precision),
-        Value::Float(f) => crate::value::pretty_float(*f, precision),
-        other => other.display_form(),
+        Value::Record(_) | Value::List(_) => pretty_at(v, 0, precision, locale),
+        Value::Float(f) => match locale {
+            Some(l) => l.number(&crate::value::pretty_float(*f, precision)),
+            None => crate::value::pretty_float(*f, precision),
+        },
+        // (a built-in currency with the decimals of its minor unit,
+        // as in a cell of the grid)
+        Value::Quantity { .. } => match locale {
+            Some(l) => crate::value::quantity::currency_filled(v, l.display(v), l.decimal),
+            None => crate::value::quantity::currency_filled(v, v.display_form(), '.'),
+        },
+        other => match locale {
+            Some(l) => l.display(other),
+            None => other.display_form(),
+        },
+    }
+}
+
+/// A scalar inside a record or a list as `pretty` writes it: the
+/// Quarb form, a float rounded for the drawing, and under `locale`
+/// a number, an instant and a quantity's magnitude in the locale's
+/// form ([`OutputLocale::quarb`]). A text keeps its quotes.
+///
+/// [`OutputLocale::quarb`]: crate::value::locale::OutputLocale::quarb
+fn pretty_leaf(
+    v: &Value,
+    precision: usize,
+    locale: Option<&crate::value::locale::OutputLocale>,
+) -> String {
+    match (v, locale) {
+        (Value::Float(f), Some(l)) => l.number(&crate::value::pretty_float(*f, precision)),
+        (Value::Float(f), None) => crate::value::pretty_float(*f, precision),
+        // (a built-in currency with the decimals of its minor unit)
+        (Value::Quantity { .. }, Some(l)) => {
+            crate::value::quantity::currency_filled(v, l.quarb(v), l.decimal)
+        }
+        (Value::Quantity { .. }, None) => {
+            crate::value::quantity::currency_filled(v, v.to_quarb(), '.')
+        }
+        (other, Some(l)) => l.quarb(other),
+        (other, None) => other.to_quarb(),
     }
 }
 
@@ -7637,7 +8144,12 @@ const PRETTY_WIDTH: usize = 72;
 /// under the first (two past the sigil), so a nested record's keys
 /// align under its first key wherever the field began; the closing
 /// parenthesis after the last item.
-fn pretty_at(v: &Value, col: usize, precision: usize) -> String {
+fn pretty_at(
+    v: &Value,
+    col: usize,
+    precision: usize,
+    locale: Option<&crate::value::locale::OutputLocale>,
+) -> String {
     let pad = " ".repeat(col + 2);
     match v {
         Value::Record(fields) => {
@@ -7651,13 +8163,13 @@ fn pretty_at(v: &Value, col: usize, precision: usize) -> String {
                     let key = fields.key_quarb(i);
                     // the value's sigil stands after `key = `
                     let at = col + 2 + key.chars().count() + 3;
-                    format!("{key} = {}", pretty_at(v, at, precision))
+                    format!("{key} = {}", pretty_at(v, at, precision, locale))
                 })
                 .collect();
             format!("%({})", inner.join(&format!(";\n{pad}")))
         }
         Value::List(items) => {
-            let line = pretty_line(v, precision);
+            let line = pretty_line(v, precision, locale);
             let opens = items
                 .iter()
                 .any(|i| matches!(i, Value::Record(f) if !f.is_empty()))
@@ -7667,29 +8179,31 @@ fn pretty_at(v: &Value, col: usize, precision: usize) -> String {
             }
             let inner: Vec<String> = items
                 .iter()
-                .map(|i| pretty_at(i, col + 2, precision))
+                .map(|i| pretty_at(i, col + 2, precision, locale))
                 .collect();
             format!("@({})", inner.join(&format!(";\n{pad}")))
         }
-        Value::Float(f) => crate::value::pretty_float(*f, precision),
-        other => other.to_quarb(),
+        other => pretty_leaf(other, precision, locale),
     }
 }
 
 /// A list on one line as `pretty` draws it: the quarb form with the
 /// floats rounded for the drawing.
-fn pretty_line(v: &Value, precision: usize) -> String {
+fn pretty_line(
+    v: &Value,
+    precision: usize,
+    locale: Option<&crate::value::locale::OutputLocale>,
+) -> String {
     match v {
         Value::List(items) => format!(
             "@({})",
             items
                 .iter()
-                .map(|i| pretty_line(i, precision))
+                .map(|i| pretty_line(i, precision, locale))
                 .collect::<Vec<_>>()
                 .join("; ")
         ),
-        Value::Float(f) => crate::value::pretty_float(*f, precision),
-        other => other.to_quarb(),
+        other => pretty_leaf(other, precision, locale),
     }
 }
 
@@ -7698,12 +8212,12 @@ fn pretty_line(v: &Value, precision: usize) -> String {
 fn table_refusal(t: &crate::Table, command: &str) -> String {
     if command == "sort" {
         return format!(
-            "sort: {} is a table and sorts by a column: '@| sort_by(:col)', '@| sort_by(:col; --desc)'",
+            "sort: the topic is {}, which sorts by a column: '@| sort_by(:col)', '@| sort_by(:col; --desc)'",
             t.kind()
         );
     }
     format!(
-        "{command}: {} is a table; '| @' reads its rows, '| %' its columns",
+        "{command}: the topic is {}; '| @' reads its rows, '| %' its columns",
         t.kind()
     )
 }
@@ -8002,7 +8516,7 @@ pub(crate) fn table_reading(v: Value) -> Result<Value, String> {
             if items.iter().all(|v| matches!(v, Value::Table(_))) {
                 return bind_tables(&items);
             }
-            Err("a table reads a list of records (a frame), a list of lists (an array) or a list of values (a sample); the rows here are of mixed kinds".into())
+            Err("a table reads a list of records, a list of lists (a headerless table) or a list of values (a sample); the rows here are of mixed kinds".into())
         }
         other => Err(format!(
             "a table reads a list of records, a list of lists or a record of lists, not {}",
@@ -8333,10 +8847,10 @@ fn table_concat(t: &crate::Table, right: Value, clash: Clash) -> Result<Value, S
                 }
             }
             (Some(_), None) => {
-                return Err("a frame takes rows by column name; the array appended has none (give it a header)".into());
+                return Err("a table with a header takes rows by column name; the headerless table appended has none (give it a header)".into());
             }
             (None, Some(_)) => {
-                return Err("an array takes rows by ordinal; the frame appended names its columns (take its rows with '| @' first)".into());
+                return Err("a headerless table takes rows by ordinal; the table appended names its columns (take its rows with '| @' first)".into());
             }
         },
         other => {
@@ -10706,13 +11220,32 @@ pub(crate) fn header_shift(call: &FnCall, v: Value) -> Result<Value, String> {
     Ok(Value::table(match call.name.as_str() {
         "row-to-header" => {
             let Some(first) = t.row_at(0) else {
-                return Err("row-to-header: the table has no row to lift".into());
+                // (the caller puts the command's name in front: it
+                // was written here too, "row-to-header:
+                // row-to-header: …". The review of 2026-12-17,
+                // commands-stdlib B11.)
+                return Err("the table has no row to lift".into());
             };
             let names: Vec<String> = first.iter().map(|v| v.to_string()).collect();
             one_name_each("the row lifted", &names)?;
             crate::Table::new(Some(names), t.rows().skip(1).map(|r| r.cells()).collect())
         }
         _ => {
+            // A list column has no place under its own name: the
+            // name is a text, and a column holds lists or single
+            // values (spec: The Table, "List columns": "refused by
+            // name by a consumer that needs scalars"). The build
+            // coerced the column to text and a list to its items
+            // in a row, `"3, 5"`, in silence (the review of
+            // 2026-12-17, commands B6).
+            if t.header.is_some()
+                && let Some(j) = (0..t.width()).find(|&j| t.list_column(j) == Some(true))
+            {
+                return Err(list_column_among_singles(
+                    &t.column_name(j),
+                    "its name goes into the column as a single value",
+                ));
+            }
             let mut rows = Vec::with_capacity(t.n_rows() + 1);
             if let Some(h) = &t.header {
                 rows.push(h.iter().cloned().map(Value::Str).collect());
@@ -10871,6 +11404,12 @@ fn rename_reading(call: &FnCall, whole: Value) -> Result<Value, String> {
             .find(|(k, n)| names[..*k].contains(n))
             .map(|(_, n)| n.clone())
     };
+    // One new name given to two columns or fields of the call,
+    // `rename(x = :a; x = :b)`: nothing bears `x` "already", which
+    // is what the refusal of a name another column bears said of it.
+    // (The pairs of a call are applied together. The review of
+    // 2026-12-17, commands-stdlib B11.)
+    let given_twice = |name: &str| pairs.iter().filter(|(new, _, _)| new == name).count() > 1;
     let record = |fields: &crate::value::Record, at: Option<usize>| -> Result<Value, String> {
         let keys: Vec<String> = fields.iter().map(|(k, _)| k.clone()).collect();
         let mut names = keys.clone();
@@ -10892,6 +11431,12 @@ fn rename_reading(call: &FnCall, whole: Value) -> Result<Value, String> {
             names[k] = new.clone();
         }
         if let Some(name) = first_twice(&names) {
+            if given_twice(&name) {
+                return Err(format!(
+                    "the call gives the name '{name}' to two fields; a name stands once in a \
+                     record"
+                ));
+            }
             return Err(match at {
                 Some(n) => format!(
                     "record {n} has the field '{name}' already; a name stands once in a record"
@@ -10936,6 +11481,12 @@ fn rename_reading(call: &FnCall, whole: Value) -> Result<Value, String> {
                 names[j] = new.clone();
             }
             if let Some(name) = first_twice(&names) {
+                if given_twice(&name) {
+                    return Err(format!(
+                        "the call gives the name '{name}' to two columns; a name stands once \
+                         in a header"
+                    ));
+                }
                 return Err(format!(
                     "'{name}' is already a column of the table; a name stands once in a header"
                 ));
@@ -11328,11 +11879,9 @@ pub(crate) fn transpose_reading(v: Value) -> Result<Value, String> {
     if let Value::Table(t) = &v
         && let Some(j) = (0..t.width()).find(|&j| t.list_column(j) == Some(true))
     {
-        let name = t.column_name(j);
-        return Err(format!(
-            "column '{name}' is a list column, and a transpose's cells are single values: \
-             explode(:@{}) gives a row for each item, and a projector leaves the column out",
-            crate::syntax::unparse::list_name_text(&name)
+        return Err(list_column_among_singles(
+            &t.column_name(j),
+            "a transpose's cells are single values",
         ));
     }
     // The rows of one width, from an array or a list of lists.
@@ -11382,7 +11931,7 @@ pub(crate) fn transpose_reading(v: Value) -> Result<Value, String> {
                     Value::List(l) => rows.push(l.to_vec()),
                     other => {
                         return Err(format!(
-                            "row {} is {}, not a list; transpose takes an array or a list of lists",
+                            "row {} is {} and no list; transpose takes a table or a list of lists",
                             i + 1,
                             kind_of(other)
                         ));
@@ -11414,7 +11963,7 @@ pub(crate) fn transpose_reading(v: Value) -> Result<Value, String> {
         }
         other => {
             return Err(format!(
-                "transpose takes an array or a list of lists, not {}",
+                "transpose takes a table or a list of lists, and the topic is {}",
                 kind_of(&other)
             ));
         }
@@ -11467,6 +12016,40 @@ fn sigiled_name(o: &crate::syntax::ast::Operand) -> Option<&str> {
     }
 }
 
+/// The column an operand names by a projector on the topic, and
+/// whether the projector is written with the list sigil: `:title`
+/// (`false`), `:@marks` (`true`). `None` for an operand that is no
+/// such projector: a name in quotes, a computed list of names. The
+/// one reader of the spelling that [`named_column_kind_at`] judges
+/// (spec: The Table, "List columns").
+pub(crate) fn column_projector(o: &crate::syntax::ast::Operand) -> Option<(&str, bool)> {
+    use crate::syntax::ast::Operand;
+    match o {
+        Operand::Field { base, name, .. } if matches!(**base, Operand::Topic) => {
+            Some((name.as_str(), false))
+        }
+        Operand::ValueMeta { .. } => sigiled_name(o).map(|name| (name, true)),
+        Operand::Lit(v) => projector_literal(v),
+        _ => None,
+    }
+}
+
+/// [`column_projector`] of a projector held as a value, `:title`,
+/// `:@marks`.
+fn projector_literal(v: &Value) -> Option<(&str, bool)> {
+    match v {
+        Value::Projection {
+            ladder: 1,
+            key,
+            typing,
+        } => Some((
+            key.as_str(),
+            typing.as_ref().is_some_and(crate::value::Typing::is_list),
+        )),
+        _ => None,
+    }
+}
+
 /// The columns a call's operands name with the list sigil, alone or
 /// in a list, by their plain names.
 fn sigiled_args(call: &FnCall) -> Vec<&str> {
@@ -11490,19 +12073,50 @@ fn sigiled_args(call: &FnCall) -> Vec<&str> {
 /// name columns bare). `kind` is the column's
 /// ([`crate::Table::list_column`]).
 fn named_column_kind(name: &str, sigil: bool, kind: Option<bool>) -> Option<String> {
+    named_column_kind_at("", name, sigil, kind)
+}
+
+/// [`named_column_kind`] for a column that an option names: `lead`
+/// is the option up to its projector, `--to=`, `--by=`, and the
+/// refusal quotes both spellings behind it. One sentence for every
+/// command that names a column, an operand's or an option's. (`map`
+/// wrote the sentence a second time for its `--to`, and `--by` and
+/// `pivot` held no rule at all: `count(--by=:marks)` grouped by a
+/// list column under the spelling of a column of single values, and
+/// `count(--by=:@marks)` read the first row's list for a column's
+/// name. The review of 2026-12-17, commands B5.)
+pub(crate) fn named_column_kind_at(
+    lead: &str,
+    name: &str,
+    sigil: bool,
+    kind: Option<bool>,
+) -> Option<String> {
     let n = crate::syntax::unparse::name_text(name);
     let l = crate::syntax::unparse::list_name_text(name);
     match (kind, sigil) {
         (Some(true), false) => Some(format!(
-            "':{n}' names a column of single values, and '{name}' is a list column: it is \
-             written with the list sigil, ':@{l}'"
+            "'{lead}:{n}' names a column of single values, and '{name}' is a list column: it is \
+             written with the list sigil, '{lead}:@{l}'"
         )),
         (Some(false), true) => Some(format!(
-            "':@{l}' names a list column, and '{name}' holds single values: it is written \
-             ':{n}'"
+            "'{lead}:@{l}' names a list column, and '{name}' holds single values: it is written \
+             '{lead}:{n}'"
         )),
         _ => None,
     }
+}
+
+/// The refusal of a table that holds a list column by a reshape
+/// whose cells are single values (spec: The Table, "List columns":
+/// a list column "is refused by name by a consumer that needs
+/// scalars"). It names the column and the two ways out. `why` says
+/// what the command would have made of the column.
+pub(crate) fn list_column_among_singles(name: &str, why: &str) -> String {
+    format!(
+        "column '{name}' is a list column, and {why}: explode(:@{}) gives a row for each item, \
+         and a projector leaves the column out",
+        crate::syntax::unparse::list_name_text(name)
+    )
 }
 
 /// The named fields of a call's bare-word operands.
@@ -11634,24 +12248,36 @@ fn pivot(call: &FnCall, input: Vec<Value>) -> Result<Vec<Value>, String> {
                     _ => None,
                 })
                 .collect(),
-            Arg::Expr(crate::syntax::ast::Operand::Field { base, name, .. })
-                if matches!(**base, crate::syntax::ast::Operand::Topic) =>
-            {
-                Some(vec![name.clone()])
-            }
             Arg::Expr(crate::syntax::ast::Operand::List(items)) => items
                 .iter()
                 .map(|i| match i {
-                    crate::syntax::ast::Operand::Field { base, name, .. }
-                        if matches!(**base, crate::syntax::ast::Operand::Topic) =>
-                    {
-                        Some(name.clone())
-                    }
                     crate::syntax::ast::Operand::Lit(Value::Str(s)) => Some(s.clone()),
-                    _ => None,
+                    // `:title`, and a list column by its own
+                    // projector, `:@marks`
+                    other => column_projector(other).map(|(name, _)| name.to_string()),
                 })
                 .collect(),
+            Arg::Expr(e) => column_projector(e).map(|(name, _)| vec![name.to_string()]),
             _ => None,
+        }
+    };
+    // the columns the operands name by a projector, each with its
+    // spelling: over a table the spelling is held to the column's
+    // kind, as wherever a projector names a column
+    let projectors = |a: &Arg| -> Vec<(String, bool)> {
+        let own = |(name, sigil): (&str, bool)| (name.to_string(), sigil);
+        match a {
+            Arg::Lit(Value::List(items)) => items
+                .iter()
+                .filter_map(projector_literal)
+                .map(own)
+                .collect(),
+            Arg::Lit(v) => projector_literal(v).map(own).into_iter().collect(),
+            Arg::Expr(crate::syntax::ast::Operand::List(items)) => {
+                items.iter().filter_map(column_projector).map(own).collect()
+            }
+            Arg::Expr(e) => column_projector(e).map(own).into_iter().collect(),
+            _ => Vec::new(),
         }
     };
     let operands: Vec<&Arg> = call
@@ -11681,6 +12307,20 @@ fn pivot(call: &FnCall, input: Vec<Value>) -> Result<Vec<Value>, String> {
     // a table pivots its rows; a stream of records the records: both
     // answer ONE table indexed by the row key (composite when the key
     // is several fields), as the spec says (draft 166)
+    if let [Value::Table(t)] = input.as_slice() {
+        for (name, sigil) in operands.iter().flat_map(|a| projectors(a)) {
+            if let Some(j) = t.column_position(&name)
+                && let Some(why) = named_column_kind(&name, sigil, t.list_column(j))
+            {
+                return Err(format!("pivot: {why}"));
+            }
+        }
+    }
+    // A table with no header gives its rows as lists: where it has
+    // two columns they are read by their places, the column key and
+    // the value ([`pivot_records`]).
+    let positional = named.is_none()
+        && matches!(input.as_slice(), [Value::Table(t)] if t.header.is_none() && t.width() == 2);
     let input: Vec<Value> = match input.as_slice() {
         [Value::Table(t)] => match rows_reading(Value::table(t.as_ref().clone().drop_index()))? {
             Value::List(l) => l.to_vec(),
@@ -11688,9 +12328,13 @@ fn pivot(call: &FnCall, input: Vec<Value>) -> Result<Vec<Value>, String> {
         },
         _ => input,
     };
-    let wide = pivot_records(&named, input)?;
+    let keyless = named.is_none()
+        && (positional || matches!(input.first(), Some(Value::Record(f)) if f.len() == 2));
+    let wide = pivot_records(&named, input, keyless, positional)?;
     let row_names: Vec<String> = match (&named, wide.first()) {
         (Some((row, _, _)), _) => row.clone(),
+        // (no row key: the table of the one row has no index)
+        (None, _) if keyless => Vec::new(),
         (None, Some(Value::Record(r))) => {
             vec![r.first().map(|(k, _)| k.clone()).unwrap_or_default()]
         }
@@ -11711,9 +12355,20 @@ fn pivot(call: &FnCall, input: Vec<Value>) -> Result<Vec<Value>, String> {
 
 /// The wide records of a pivot: one per row key, in first
 /// appearance, the row fields then one field per column key.
+///
+/// `keyless`: the records have two fields and no row key, so the
+/// input is one row, the first field the column key and the second
+/// the value (the user's ruling of 2026-12-22, L101: "pivot
+/// currently works on indexed tables ... but it needs to work on
+/// unindexed ones as well"; a form is such a table, a field's name
+/// and its value). It was refused, "three are needed". `positional`:
+/// the rows of a table with no header, lists of two items read by
+/// their places.
 fn pivot_records(
     named: &Option<(Vec<String>, String, String)>,
     input: Vec<Value>,
+    keyless: bool,
+    positional: bool,
 ) -> Result<Vec<Value>, String> {
     let mut row_names: Vec<String> = Vec::new();
     // the row keys become the result's index: one row per label,
@@ -11730,25 +12385,32 @@ fn pivot_records(
     let mut cells: std::collections::HashMap<(usize, usize), Value> =
         std::collections::HashMap::new();
     for (i, v) in input.iter().enumerate() {
-        let Value::Record(fields) = v else {
-            return Err(format!(
-                "pivot: value {} is {}, not a record",
-                i + 1,
-                kind_of(v)
-            ));
-        };
-        let (rows, col, val): (Vec<(String, Value)>, &Value, &Value) = match named {
-            None => {
+        let not_a_record = || format!("pivot: value {} is {}, not a record", i + 1, kind_of(v));
+        let (rows, col, val): (Vec<(String, Value)>, &Value, &Value) = match (named, v) {
+            (None, Value::Record(f)) if keyless && f.len() == 2 => (Vec::new(), &f[0].1, &f[1].1),
+            (None, Value::List(l)) if keyless && positional && l.len() == 2 => {
+                (Vec::new(), &l[0], &l[1])
+            }
+            (None, Value::Record(f)) if keyless => {
+                return Err(format!(
+                    "pivot: record {} has {} field(s), where the first has two: a pivot of two \
+                     fields has no row key, each record a column key and its value",
+                    i + 1,
+                    f.len()
+                ));
+            }
+            (None, Value::Record(fields)) => {
                 if fields.len() < 3 {
                     return Err(format!(
-                        "pivot: record {} has {} field(s); three are needed (row, column, value)",
+                        "pivot: record {} has {} field(s); three are needed (row, column, \
+                         value), or two in every record (column, value)",
                         i + 1,
                         fields.len()
                     ));
                 }
                 (vec![fields[0].clone()], &fields[1].1, &fields[2].1)
             }
-            Some((row, col, val)) => {
+            (Some((row, col, val)), Value::Record(fields)) => {
                 let get = |n: &str| {
                     field_of(fields, n)
                         .ok_or_else(|| format!("pivot: record {} has no field '{n}'", i + 1))
@@ -11759,6 +12421,7 @@ fn pivot_records(
                     .collect::<Result<Vec<_>, _>>()?;
                 (rows, get(col)?, get(val)?)
             }
+            _ => return Err(not_a_record()),
         };
         if row_names.is_empty() {
             row_names = rows.iter().map(|(k, _)| k.clone()).collect();
@@ -11796,13 +12459,19 @@ fn pivot_records(
                 Value::Null => "null".to_string(),
                 v => v.to_string(),
             };
+            // (no row to name where the records have no row key)
+            let row = match row_keys[r].as_slice() {
+                [] => String::new(),
+                key => format!(
+                    "row '{}', ",
+                    key.iter()
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            };
             return Err(format!(
-                "pivot: two values for row '{}', column '{}' ({} and {}); aggregate before the pivot",
-                row_keys[r]
-                    .iter()
-                    .map(|v| v.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                "pivot: two values for {row}column '{}' ({} and {}); aggregate before the pivot",
                 col_keys[c],
                 shown(prev),
                 shown(val)

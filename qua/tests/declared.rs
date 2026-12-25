@@ -132,3 +132,49 @@ fn stdin_is_json_unless_a_flag_says() {
     let (_, err, good) = qua(&dir, &["--yaml", "--xml", "/a::"], "a: 1");
     assert!(!good, "{err}");
 }
+
+/// A text's walk is the same whether its sentences are computed or
+/// one of them is declared (Readings, The Corpus Reading: `:::n` is
+/// "counted through the document in reading order"). The sentence of
+/// an item's own text stands before the blocks the item holds, as
+/// the text reads. Once a sentence of the text was declared the
+/// tier is stored, and there the item's sentence stood after its
+/// blocks: a gloss came after its definition in `//sentence` and
+/// `//token`, where `:::n` counted it first. (The review of
+/// 2026-12-17, text W5.)
+#[test]
+fn a_declared_sentence_does_not_reorder_the_walk() {
+    let dir = fixture("sentence-order");
+    let tei = |first: &str| {
+        format!(
+            "<TEI xmlns=\"http://www.tei-c.org/ns/1.0\">\n<text><body>\n<list type=\"gloss\">\n\
+             <label>ὅρος</label><item><p>{first}</p></item>\n\
+             <label>ἄλλος</label><item><p>θεὸς ἦν.</p></item>\n\
+             </list>\n</body></text></TEI>\n"
+        )
+    };
+    std::fs::write(dir.join("computed.xml"), tei("λόγος ἐν ἀρχῇ.")).unwrap();
+    std::fs::write(
+        dir.join("declared.xml"),
+        tei("<s xml:id=\"s1\"><w lemma=\"λόγος\">λόγος</w> ἐν ἀρχῇ.</s>"),
+    )
+    .unwrap();
+    for file in ["corpus:computed.xml", "corpus:declared.xml"] {
+        assert_eq!(
+            ok(&dir, &["//sentence | %(t = ::; :::n)", file], "").replace('\n', " "),
+            "%(t = \"ὅρος\"; n = 1) %(t = \"λόγος ἐν ἀρχῇ.\"; n = 2) \
+             %(t = \"ἄλλος\"; n = 3) %(t = \"θεὸς ἦν.\"; n = 4)",
+            "{file}"
+        );
+        assert_eq!(
+            ok(&dir, &["//token::", file], "").replace('\n', " "),
+            "ὅρος λόγος ἐν ἀρχῇ . ἄλλος θεὸς ἦν .",
+            "{file}"
+        );
+        assert_eq!(
+            ok(&dir, &["//unordered-item[1]/* | :name", file], "").replace('\n', " "),
+            "sentence paragraph",
+            "{file}"
+        );
+    }
+}

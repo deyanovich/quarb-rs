@@ -5,7 +5,10 @@ pub mod autounits;
 pub mod complete;
 pub mod conformance;
 pub(crate) mod correlate;
+pub(crate) mod digest;
 pub(crate) mod edges;
+#[cfg(test)]
+mod elevated;
 pub(crate) mod host;
 pub(crate) mod identity;
 pub mod koine;
@@ -37,7 +40,7 @@ pub(crate) mod tree;
 // The graph's namespace: the pipeline's, and every module of its own,
 // so a module of the layer writes `use super::*;` and sees both.
 pub(crate) use crate::pipeline::*;
-pub(crate) use adapter::{AstAdapter, InstantFrom, NodeId, Provenance, ProvenanceList};
+pub(crate) use adapter::{ArborAdapter, InstantFrom, NodeId, Provenance, ProvenanceList};
 pub(crate) use correlate::*;
 pub(crate) use host::*;
 pub(crate) use identity::*;

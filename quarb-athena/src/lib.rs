@@ -28,7 +28,7 @@
 //! — credentials and region from the standard chain
 //! (see `quarb-aws`).
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_relational::{RelationalModel, RowSpec, TableSpec};
 
 /// An error connecting to or querying Athena.
@@ -474,6 +474,7 @@ fn introspect(client: &Client) -> Result<Vec<TableSpec>, AthenaError> {
             fks: Vec::new(),
             json_columns: Vec::new(),
             column_types: Vec::new(),
+            stored: None,
         });
     }
     Ok(out)
@@ -558,8 +559,8 @@ pub fn raw_query(
     Ok((schema.into_iter().map(|(n, _)| n).collect(), rows))
 }
 
-impl AstAdapter for AthenaAdapter {
+impl ArborAdapter for AthenaAdapter {
     // Every trait method, through the relational model: the search
     // fast paths, the plan and its estimate included.
-    quarb::forward_ast_adapter!(model);
+    quarb::forward_arbor_adapter!(model);
 }

@@ -1,4 +1,4 @@
-//! Executor: evaluate a [`Query`] against an [`AstAdapter`].
+//! Executor: evaluate a [`Query`] against an [`ArborAdapter`].
 //!
 //! Navigation maps a node context step by step. Once a projection
 //! runs, the context becomes a list of *threads* — each a node with a
@@ -81,6 +81,11 @@ pub(crate) struct Peers<X: Attachment> {
     /// What the threads are of the context a count is asked of
     /// ([`Peers::counted`]).
     of: PeersOf,
+    /// Where the command runs on some of these threads and not on
+    /// all of them, the places of those it runs on, counted from one
+    /// and in their order ([`Peers::among`]): the command numbers the
+    /// threads it is handed, and a thread's number is its place here.
+    places: Option<Vec<usize>>,
 }
 
 /// What a snapshot's threads are, for the counts `$NTHREADS` and
@@ -125,6 +130,7 @@ impl<X: Attachment> Peers<X> {
             columns: Default::default(),
             reductions: Default::default(),
             of: PeersOf::Context,
+            places: None,
         }
     }
 
@@ -144,6 +150,33 @@ impl<X: Attachment> Peers<X> {
             of,
             ..Peers::new(caps)
         }
+    }
+
+    /// The snapshot of a context for a command that runs on some of
+    /// its threads, those at `places` (counted from one, in their
+    /// order): a command after the plain pipe whose threads with a
+    /// null topic pass as they are (`commands::apply_command_inner`).
+    /// The context is all of them, to `@_` and to the counts, and a
+    /// thread the command numbers reads its place among them
+    /// ([`Peers::place`]). (The command was run on the others as a
+    /// context of their own: `$THREAD` read 1 on the first thread
+    /// that held no null, and `@_` listed no null; the review of
+    /// 2026-12-17, commands B1.)
+    pub(crate) fn among(caps: Vec<Thread<X>>, places: Vec<usize>) -> Peers<X> {
+        Peers {
+            places: Some(places),
+            ..Peers::snapshot(caps)
+        }
+    }
+
+    /// The place in the context of the thread a command numbers
+    /// `ordinal` among those it runs on: the number itself where it
+    /// runs on all of them.
+    pub(crate) fn place(&self, ordinal: usize) -> usize {
+        self.places
+            .as_ref()
+            .and_then(|places| places.get(ordinal.wrapping_sub(1)).copied())
+            .unwrap_or(ordinal)
     }
 
     /// How many threads the context holds that these peers belong
@@ -350,6 +383,10 @@ impl<X: Attachment> Thread<X> {
         // `$THREAD` stays the ordinal of the thread that holds the list
         // (a run of commands handed one thread of a context counts
         // from that thread's place: `run::ordinal_base`)
+        // (and a command that runs on some threads of its context
+        // numbers those: the thread's place is its number,
+        // `Peers::place`)
+        let ordinal = ordinal.map(|o| peers.map_or(o, |p| p.place(o)));
         let (ordinal, ord) = match crate::pipeline::run::items_of() {
             Some(thread) => (Some(thread), ordinal),
             None => (
@@ -732,6 +769,12 @@ pub(crate) trait Host {
     /// navigated: it stands on no node, by the head and by no
     /// reduction (spec: Expression Head).
     fn at_head(&self, ext: &Self::Ext) -> bool;
+    /// What a thread that stands on no node stands after, for a read
+    /// of its node, which is null and told (NOT_A_NODE): an
+    /// expression head or a reduction. `None` for a thread that
+    /// stands on a node, and for a neighbour that is not there,
+    /// whose reads are null with no word.
+    fn off_node(&self, ext: &Self::Ext) -> Option<crate::value::ambient::OffNode>;
     /// A unit's scale, for quantities.
     fn scale_of(&self, expr: &str) -> Option<(f64, String)>;
     fn property_of(&self, ext: &Self::Ext, name: &str) -> Option<Value>;

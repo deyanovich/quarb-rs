@@ -423,3 +423,138 @@ fn each_client_of_a_session_has_a_session_of_its_own() {
         "{refused}"
     );
 }
+
+/// A session is keyed by the grouping in force, which the environment
+/// sets as the switch does: a session started under `QUARB_GROUPING=1`
+/// answered every client of its locale with grouped digits, and a
+/// client that set the variable was answered ungrouped by a session
+/// started without it. The key held the switch `--grouping` alone
+/// (the review of 2026-12-17, frontends B11). The offline switch is in
+/// the key for the same reason, beside `--allow-shell`.
+#[test]
+fn a_session_is_keyed_by_the_grouping_in_force() {
+    let dir = fixture("grouping");
+    let a = dir.join("a");
+    let runtime = std::env::temp_dir().join(format!("quarb-resident-run-{}", std::process::id()));
+    std::fs::create_dir_all(&runtime).unwrap();
+    let asked = |grouping: Option<&str>| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_qua"));
+        c.env_remove("QUARB_GROUPING")
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .current_dir(&a)
+            .args(["--resident", "--resident-ttl", "2", "--locale", "de"])
+            .args(["= 1234567.5", "f.json"])
+            .stdin(std::process::Stdio::null());
+        if let Some(g) = grouping {
+            c.env("QUARB_GROUPING", g);
+        }
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    assert_eq!(asked(Some("1")), "1.234.567,5");
+    assert_eq!(asked(None), "1234567,5");
+    assert_eq!(asked(Some("1")), "1.234.567,5");
+}
+
+/// A layer written through a session has its table of mounts (spec:
+/// The Provenance Layer, "The table of mounts gives, for each name a
+/// source is mounted under, its mount string", "the table is what
+/// lets the layer be read apart from the run"). The session ran every
+/// query with no source text, so the table was empty beside entries
+/// that name a mount: `"source": "x"` and `"mounts": {}`. And the
+/// refusal of an output encoding is the coded line of the one-off run
+/// (the review of 2026-12-17, frontends B10).
+#[test]
+fn a_sessions_layer_has_its_table_of_mounts() {
+    let dir = fixture("mounts");
+    std::fs::write(dir.join("a/g.json"), r#"{"n": 8}"#).unwrap();
+    let args = ["--json", "--prov", "/x/n::", "x=f.json", "y=g.json"];
+    let through = qua(&dir.join("a"), &args);
+    assert!(
+        through.contains(r#""mounts": {"x": "f.json", "y": "g.json"}"#),
+        "{through}"
+    );
+    assert!(through.contains(r#""source": "x""#), "{through}");
+    // a source mounted alone stands under the name its provenance
+    // writes
+    let apex = qua(&dir.join("a"), &["--json", "--prov", "/n::", "f.json"]);
+    assert!(apex.contains(r#""mounts": {"f": "f.json"}"#), "{apex}");
+    assert!(apex.contains(r#""source": "f""#), "{apex}");
+    // an output encoding no label names
+    let refused = qua_refused(&dir.join("a"), &["/n:: @| encoding(nosuch)", "f.json"]);
+    assert!(
+        refused.contains("error SYNTAX (query): parse error: encoding: unknown label"),
+        "{refused}"
+    );
+    assert!(!refused.contains("Error: parse error"), "{refused}");
+}
+
+/// The file a layer is written to, and its sidecar's, are the
+/// client's and no part of what a session is: "Whether a layer is
+/// asked changes the run; where it is written does not" (the review
+/// of 2026-12-17, frontends W6). The names were in the session's
+/// key, so `--prov=a.csv` and `--prov=b.csv` over one tree started
+/// two sessions and read the inputs twice. One session answers
+/// them, and each client's layer goes to the file it named: the
+/// names are sent with the query.
+#[test]
+fn clients_that_name_other_files_for_the_layer_share_a_session() {
+    let dir = fixture("layer-files");
+    let a = dir.join("a");
+    std::fs::write(
+        a.join("w.json"),
+        r#"{"w": [{"t": "Faust"}, {"t": "Emma"}]}"#,
+    )
+    .unwrap();
+    let (first, said) = qua_said(
+        &a,
+        "20",
+        &[
+            "--csv",
+            "--prov=pa.csv",
+            "--prov-meta=ma.json",
+            "/w/*[1] | %(::t)",
+            "w.json",
+        ],
+    );
+    assert_eq!(first, "t\nFaust");
+    assert!(said.contains("resident session starting"), "{said}");
+    // another file for the layer, and no name for the sidecar: the
+    // session that stands answers, and starts no second
+    let (second, said) = qua_said(
+        &a,
+        "20",
+        &["--csv", "--prov=pb.csv", "/w/*[2] | %(::t)", "w.json"],
+    );
+    assert_eq!(second, "t\nEmma");
+    assert!(!said.contains("resident session"), "{said}");
+    let read = |name: &str| std::fs::read_to_string(a.join(name)).unwrap();
+    assert!(
+        read("pa.csv").starts_with("t\n?w:/w/1::t@"),
+        "{}",
+        read("pa.csv")
+    );
+    assert!(
+        read("pb.csv").starts_with("t\n?w:/w/2::t@"),
+        "{}",
+        read("pb.csv")
+    );
+    // each sidecar where its client put it, with its client's query
+    assert!(read("ma.json").contains(r#""query": "/w/*[1] | %(::t)""#));
+    assert!(read("pb.csv.meta.json").contains(r#""query": "/w/*[2] | %(::t)""#));
+    // a client that asks no layer, or the layer in the answer, is
+    // another session's: the asking is in the key
+    let (plain, said) = qua_said(&a, "2", &["--csv", "/w/*[1] | %(::t)", "w.json"]);
+    assert_eq!(plain, "t\nFaust");
+    assert!(said.contains("resident session starting"), "{said}");
+    // (which names the first, and the first is ended by it)
+    assert_eq!(said_pids(&said).len(), 1, "{said}");
+    for pid in said_pids(&said) {
+        end_session(pid);
+    }
+}

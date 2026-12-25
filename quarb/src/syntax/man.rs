@@ -1106,6 +1106,15 @@ pub fn line(line: &str) -> Option<Result<String, String>> {
 /// The message of a word neither table has: the nearest command
 /// names, and the glyphs that carry the word's marks.
 fn unknown(name: &str, ru: bool) -> String {
+    // A name the parser calls retired and the inventory has no row
+    // for (`pagerank`, `types`, `project`): the pointer the parser's
+    // own refusal gives. It was "no command 'pagerank'; the nearest:
+    // era, graph:pagerank, rank" of a name whose refusal says where
+    // it went. (The review of 2026-12-17, syntax W3; whether the
+    // five such names get rows is the inventory's.)
+    if let Some(pointer) = crate::syntax::registry::retired(name) {
+        return pointer.to_string();
+    }
     // a word in capitals is asked for as a diagnostic code: the
     // codes that share a part with it
     if name.len() > 3
@@ -1886,6 +1895,29 @@ mod tests {
         assert!(!aggs.lines().any(|l| l.starts_with("upper ")), "{aggs}");
         let e = man(&["uper"]).unwrap_err();
         assert!(e.contains("no command 'uper'"), "{e}");
+        // a written form answers the page of its own construct (the
+        // language side's rows of 2026-12-18: two `see:` rows, and
+        // four glyphs whose variable parts were read as counts)
+        for (written, name) in [
+            (r"^\footnote", "metadata step"),
+            ("&::n", "dereferenced projection"),
+            (":price@{:ticker}", "windowed read over a partition"),
+            (r#"(x ?= "k" ? "a" : "b")"#, "switch"),
+            ("s/a/b/", "substitution"),
+            ("s/a/b/g", "substitution"),
+            ("(a ?? b)", "null default"),
+        ] {
+            let page = man(&[written]).unwrap_or_else(|e| panic!("{written}: {e}"));
+            let first = page.lines().next().unwrap_or_default();
+            assert!(first.ends_with(&format!("— {name}")), "{written}: {first}");
+        }
+        // a retired name with no row of its own: the parser's pointer
+        for name in ["pagerank", "types", "project"] {
+            let e = man(&[name]).unwrap_err();
+            assert!(e.contains("is retired"), "{name}: {e}");
+            assert!(!e.contains("no command"), "{name}: {e}");
+            assert_eq!(Some(e.as_str()), crate::syntax::registry::retired(name));
+        }
         assert!(
             registry_tsv()
                 .lines()

@@ -12,19 +12,13 @@
 
 use anyhow::Context;
 use clap::Parser;
-use quarb::{AstAdapter, NodeId, QueryResult, Value};
-#[cfg(feature = "adapters")]
-use quarb_athena::AthenaAdapter;
+use quarb::{ArborAdapter, NodeId, QueryResult, Value};
 #[cfg(feature = "adapters")]
 use quarb_atrep::AtrepAdapter;
-#[cfg(feature = "adapters")]
-use quarb_bigquery::BigqueryAdapter;
 #[cfg(feature = "adapters")]
 use quarb_compose::ComposeAdapter;
 #[cfg(feature = "adapters")]
 use quarb_csv::CsvAdapter;
-#[cfg(feature = "adapters")]
-use quarb_duckdb::DuckdbAdapter;
 #[cfg(feature = "adapters")]
 use quarb_html::HtmlAdapter;
 #[cfg(feature = "adapters")]
@@ -32,22 +26,17 @@ use quarb_json::JsonAdapter;
 #[cfg(feature = "adapters")]
 use quarb_mount::{Latent, Mount, MountAdapter};
 #[cfg(feature = "adapters")]
-use quarb_mssql::MssqlAdapter;
-#[cfg(feature = "adapters")]
-use quarb_mysql::MysqlAdapter;
+use quarb_open::ladder::{
+    AthenaSource, BigquerySource, Climbed, DuckdbSource, MssqlSource, MysqlSource, OracleSource,
+    PostgresSource, SqlSource, SqliteSource,
+};
 #[cfg(feature = "adapters")]
 use quarb_open::*;
 #[cfg(feature = "adapters")]
 pub use quarb_open::{
-    Mounted, OPENER_WORDS, OpenOpts, SourceCtx, default_mount_name, open_target, read_mount_string,
-    split_database_url, target_options, target_under_options,
+    Mounted, OPENER_WORDS, OpenOpts, SourceCtx, default_mount_name, file_not_opened, load_bonds,
+    open_target, read_mount_string, split_database_url, target_options, target_under_options,
 };
-#[cfg(feature = "adapters")]
-use quarb_oracle::OracleAdapter;
-#[cfg(feature = "adapters")]
-use quarb_postgres::PostgresAdapter;
-#[cfg(feature = "adapters")]
-use quarb_sqlite::SqliteAdapter;
 #[cfg(feature = "adapters")]
 use quarb_xml::XmlAdapter;
 #[cfg(feature = "adapters")]
@@ -103,8 +92,10 @@ struct Cli {
 
     /// The calculator's: one thread per line of the input, the line
     /// as its topic (`seq 5 | qc -l '$_ * 2'`); sugar for
-    /// `$_ | lines |` at the head.
-    #[arg(short = 'l', long = "lines", hide = true)]
+    /// `$_ | lines |` at the head. Its `-l` is the calculator's
+    /// alone, given where the calculator's command line is built:
+    /// on this tool's the letter is `--locale`.
+    #[arg(long = "lines", hide = true)]
     lines: bool,
 
     /// Mount the subtree at PATH as the tree (`?root=PATH` on the
@@ -138,7 +129,7 @@ struct Cli {
 
     /// With --jq, --xpath or --sql: translate a construct that has
     /// no exact Quarb counterpart to the nearest one, and warn of
-    /// each place the answer can differ from the source language's
+    /// each place the result can differ from the source language's
     /// (LENIENT_TRANSLATION). Without it such a construct is
     /// refused, and the refusal names this flag. The lenient forms
     /// today: in jq, sort_by, min_by, max_by, unique_by, and
@@ -155,29 +146,31 @@ struct Cli {
     #[arg(long)]
     kaiv: bool,
 
-    /// The provenance layer of the run beside its answer: where each
-    /// value of each result was read. Under each result a line a
+    /// The provenance layer of the run beside its result: where each
+    /// value of the result was read. Under each value a line a
     /// field with the locators it was read from; with --json, one
-    /// document of four members, `results` (the answer as --json
+    /// document of four members, `results` (the result as --json
     /// prints it), `provenance` (the lists of entries in the
-    /// answer's shape), `mounts` (what each source's name stands
-    /// for) and `diagnostics`. The answer itself is the same with
+    /// result's shape), `mounts` (what each source's name stands
+    /// for) and `diagnostics`. The result itself is the same with
     /// the switch and without it.
     ///
-    /// With a file, `--prov=FILE`, the answer is printed as without
-    /// the switch, in whatever output form is asked, and the layer is
-    /// written to FILE in the answer's own format and shape, each
-    /// value replaced by its provenance: the list of its entries
-    /// where the format holds structure, its line where a cell is a
-    /// text (`--csv`, `--pretty`). A query that reads a datum in the
-    /// answer reads its provenance in FILE. FILE may be a
-    /// descriptor's path: `--prov=/dev/fd/3 … 3> prov.csv`.
+    /// With a file, `--prov=FILE`, the result is printed as without
+    /// the switch, in whatever output form is asked, and the
+    /// provenance layer is written to FILE in the result's own
+    /// format and shape, each value replaced by its provenance: the
+    /// list of its entries where the format holds structure, its
+    /// line where a cell is a text (`--csv`, `--pretty`). A query
+    /// that reads a datum in the result reads its provenance in
+    /// FILE. FILE may be a descriptor's path:
+    /// `--prov=/dev/fd/3 … 3> prov.csv`.
     ///
-    /// Beside `--save` the layer is saved beside the answer, in the
-    /// form the answer is saved in, under the saved file's name with
-    /// `.prov` before its extension: `--save out.json --prov` writes
-    /// `out.prov.json` beside `out.json`. `--prov=FILE` names the
-    /// layer's file there.
+    /// Beside `--save` the provenance layer is saved beside the
+    /// result, in the form the result is saved in, under the saved
+    /// file's name with `.prov` before its extension:
+    /// `--save out.json --prov` writes `out.prov.json` beside
+    /// `out.json`. `--prov=FILE` names the provenance layer's file
+    /// there.
     #[arg(
         long,
         value_name = "FILE",
@@ -187,24 +180,34 @@ struct Cli {
     )]
     prov: Option<Option<PathBuf>>,
 
+    // (The user's rulings of 2026-12-07, AS131 and AS134. A doc
+    // comment here is the switch's help, which says what the switch
+    // does: a ruling's date and number stand in a comment like this
+    // one. The review of 2026-12-17, frontends T1.)
     /// Where the table of mounts and the run's settings are written
-    /// for a layer written apart (the user's rulings of 2026-12-07,
-    /// AS131 and AS134): a small JSON file of what the layer stands
-    /// on, `mounts` (what each source's name stands for), `query`,
-    /// `engine`, `instant`, `origins`, `reproducible`, and `model`
-    /// and `seed` where one is set. Beside `--prov=FILE` it is
+    /// for a provenance layer written apart: a small JSON file of
+    /// what it stands on, `mounts` (what each source's name stands
+    /// for), `query`,
+    /// `engine`, `instant`, `origins`, `reproducible`, `model`
+    /// and `seed` where one is set, and the digests: `file-digests`
+    /// (the SHA-256 of the bytes of each source that is a file),
+    /// `model-digest`, `tree-digests` under `--tree-digest`,
+    /// and the digests of the files the run wrote:
+    /// `provenance-digest`, and `result-digest` where the result was
+    /// saved to a file.
+    /// Beside `--prov=FILE` it is
     /// written as FILE.meta.json without being asked; this switch
     /// names it elsewhere, and is the only way to have it where the
-    /// layer goes to a descriptor (`--prov=/dev/fd/3`).
+    /// provenance layer goes to a descriptor (`--prov=/dev/fd/3`).
     #[arg(long, value_name = "FILE")]
     prov_meta: Option<PathBuf>,
 
+    // (The user's ruling of 2026-12-07, AS130.)
     /// The provenance layer written to a descriptor that the caller
-    /// opened, in the answer's own format and shape: the third
-    /// channel of a run, beside its answer and its diagnostics (the
-    /// user's ruling of 2026-12-07, AS130).
+    /// opened, in the result's own format and shape: the third
+    /// channel of a run, beside its result and its diagnostics.
     /// `qua --csv --prov-fd=3 QUERY … > data.csv 3> prov.csv`. It is
-    /// `--prov=FILE` with a descriptor for the file: the answer is
+    /// `--prov=FILE` with a descriptor for the file: the result is
     /// printed as without the switch. A descriptor has no name for a
     /// second file to stand beside, so the table of mounts is written
     /// where `--prov-meta=FILE` names a file for it.
@@ -214,6 +217,53 @@ struct Cli {
         conflicts_with_all = ["prov", "kaiv", "save", "resident"]
     )]
     prov_fd: Option<u32>,
+
+    // (The user's rulings of 2026-12-23: "Yes, the full digest gets
+    // --source-digest.", and then, of the name: "I would propose a
+    // fourth option: --tree-digest - the subtree of root is the whole
+    // tree.", "yes, tree digest is ruled". Through the working pins
+    // of 0.80 the switch was --subtree-digest, his word of
+    // 2026-12-22, which now asks for an entry's own.)
+    /// Beside a provenance layer written apart or saved: the tree
+    /// digest of each source, the subtree digest of its root, written
+    /// with the table of mounts as `tree-digests`, a digest under
+    /// each source's name. It is taken over every node of the
+    /// source, so it is written where this switch asks for it. The file digest of each
+    /// source that is a file is written there without being asked,
+    /// as `file-digests`, and the model's as `model-digest`. The
+    /// switch goes where that file is written: beside `--prov=FILE`,
+    /// beside `--save FILE` with a provenance layer, and beside
+    /// `--prov-fd=N` with `--prov-meta=FILE`.
+    #[arg(long, conflicts_with = "kaiv")]
+    tree_digest: bool,
+
+    // (The user's ruling of 2026-12-23: "--prov writes no digest; we
+    // should have separate --ancestor-digest, --node-digest, and
+    // --subtree-digest", and "ancestry-digest everywhere". And: "So
+    // whether it's digest-only or not, it goes in the same layer".)
+    /// Each entry of the provenance layer bears the node digest of
+    /// the node it names, after `*`: the digest of the node's own
+    /// record. Alone, with no `--prov`, the run has a provenance
+    /// layer of digests: each entry is its instant and the digests
+    /// asked for, shown where the provenance layer is shown, under
+    /// each result, in the `--json` document, or beside a saved
+    /// result, and written to the descriptor that `--prov-fd=N`
+    /// names. With `--kaiv` each line of the export bears it.
+    #[arg(long)]
+    node_digest: bool,
+
+    /// As `--node-digest`, for the ancestry digest, after `**`: the
+    /// digest of the records of the node and of every node above
+    /// it.
+    #[arg(long)]
+    ancestry_digest: bool,
+
+    /// As `--node-digest`, for the subtree digest, after `***`: the
+    /// digest of the node and every node below it, so it is taken
+    /// over each of them. (The digest of each source's whole is
+    /// `--tree-digest`.)
+    #[arg(long)]
+    subtree_digest: bool,
 
     /// The notation of the document on standard input, which is
     /// read as JSON by default and never sniffed: one of json jsonl
@@ -256,7 +306,8 @@ struct Cli {
     /// Eight where the switch is not given. Past the bound a value
     /// keeps, for each source it was read from, the count of its
     /// data points there, and its provenance names the source and
-    /// the count (`?/big×10000`).
+    /// the count, with the path its data points share
+    /// (`?big:/row×10000`).
     #[arg(long, value_name = "N|all", value_parser = parse_origins)]
     origins: Option<usize>,
 
@@ -324,7 +375,7 @@ struct Cli {
     #[arg(long = "stream")]
     stream: bool,
 
-    /// The diagnostics shown on stderr beside a query's answer:
+    /// The diagnostics shown on stderr beside a query's result:
     /// error (the refusals and syntax errors alone), warning (the
     /// default), info (every note the run raised: what was pushed
     /// to a source, what was delegated, the locale in force), or
@@ -347,9 +398,9 @@ struct Cli {
     debug: bool,
 
     /// End with status 3 where the run answered and raised a
-    /// warning. The answer is printed whole and the warnings beside
+    /// warning. The result is printed whole and the warnings beside
     /// it, as ever: the status alone says there were some, where 0
-    /// is an answer with none and 1 an error. A warning counts as
+    /// is a result with none and 1 an error. A warning counts as
     /// raised whatever `--diagnostics` shows.
     #[arg(long)]
     fail_on_warning: bool,
@@ -366,7 +417,9 @@ struct Cli {
     /// Print the static plan (what the query will touch, step by
     /// step, with each adapter's estimate) as a kaiv document and
     /// stop, running nothing.
-    #[arg(long)]
+    // (nothing is run, so no layer is written: `--plan --prov=FILE`
+    // printed the plan and wrote no file)
+    #[arg(long, conflicts_with_all = ["prov", "prov_fd", "prov_meta"])]
     plan: bool,
 
     /// Hold the run to a budget, refusing before running when the
@@ -383,14 +436,19 @@ struct Cli {
     /// ([output] locale = "…"), the system locale (LC_ALL, LANG),
     /// else the canonical form (C). A tag no table covers is
     /// reported and renders canonically.
-    #[arg(long, value_name = "TAG")]
+    // (`-l`, bundled as the shell bundles, `-gl hr-HR`: the user's
+    // words of 2026-12-23, "Make sure --grouping and --locale have
+    // short opts -g and -l", as the documents read them for the run.
+    // The calculator keeps its `-l` for `--lines` and has this one
+    // long.)
+    #[arg(short = 'l', long, value_name = "TAG")]
     locale: Option<String>,
 
     /// Group digits as the output locale does (1 234 567,5). Off by
     /// default: a locale sets the decimal mark, and a year or an id
     /// prints as written. Also QUARB_GROUPING=1, or `grouping =
     /// true` under [output] in the config file.
-    #[arg(long)]
+    #[arg(short = 'g', long)]
     grouping: bool,
 
     /// Hidden: read query lines on stdin and write each back as
@@ -399,16 +457,39 @@ struct Cli {
     #[arg(long = "highlight-html", hide = true)]
     highlight_html: bool,
 
-    /// Save the result instead of printing it: `.json` writes a
-    /// JSON array, any other extension a SQLite table (each record
-    /// a row, its fields the columns) — both first-class inputs for
-    /// later queries.
-    #[arg(long, value_name = "FILE")]
+    /// Save the result instead of printing it, in the form the name
+    /// asks for: `.json` writes a JSON array, `.csv` a delimited
+    /// file in the canonical form (`.tsv` the same with a tab), an
+    /// archive's name (`.tar`, `.tar.gz`, `.tgz`, `.zip`) or a
+    /// directory's (one that ends in a slash) the result's files,
+    /// and a name whose extension belongs to no format, or that has
+    /// none, a SQLite table (each record a row, its fields the
+    /// columns) — first-class inputs for later queries. A name whose
+    /// extension belongs to a format that is read and not written,
+    /// a workbook's among them, is refused. So is a name that
+    /// stands, unless `--overwrite` is given.
+    // (not beside a switch that prints something else and stops, or
+    // prints the export: the file asked for by name was not written
+    // and the run ended with status 0. The review of 2026-12-17,
+    // frontends B15.)
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["kaiv", "plan", "expand", "expand_1"]
+    )]
     save: Option<PathBuf>,
 
     /// The table name for --save into SQLite (default: result).
     #[arg(long = "as", value_name = "NAME", default_value = "result")]
     save_as: String,
+
+    /// Replace what stands under the name `--save` is given: the
+    /// file or the archive, and in a SQLite file the table that
+    /// `--as` names, the rest of the database standing. A directory
+    /// is never replaced: take it away to save there. Without the
+    /// option a save to a name that stands is refused.
+    #[arg(long, requires = "save")]
+    overwrite: bool,
 
     /// Opt a directory mount into grafting (composition): a
     /// parseable leaf's — .json/.xml/.html/.csv/source — parsed
@@ -458,9 +539,9 @@ struct Cli {
     desm: Vec<PathBuf>,
 
     /// Override the quantifier bound N_max: the depth to which the
-    /// open-ended path quantifiers (+, *, {m,}) expand, and the
-    /// ceiling of any explicit {m,n}. Default: adapter-provided
-    /// (typically 32).
+    /// open-ended path quantifiers (+, *, {m;}) expand. A ceiling
+    /// that the query writes, {m;n}, stands as written, above the
+    /// bound too. Default: adapter-provided (typically 32).
     #[arg(long, value_name = "N")]
     quantifier_bound: Option<usize>,
 
@@ -592,8 +673,23 @@ struct OutputCtx {
     prov_out: Option<std::sync::Arc<std::fs::File>>,
     /// --model, as the switch names the file: the sidecar says it.
     model_name: Option<String>,
+    /// --tree-digest: the sidecar holds the subtree digest of
+    /// each source's root.
+    tree_digest: bool,
+    /// --node-digest, --ancestry-digest, --subtree-digest, as the
+    /// command line gave them: the export's lines bear them. (A
+    /// layer's entries bear what the session asks as the run starts,
+    /// which these opened.)
+    digests: quarb::EntryDigests,
+    /// No source was named, on the command line or by the model:
+    /// what the run reads is standard input, which is no file and
+    /// has no file digest, whatever stands in the working directory
+    /// under the word the table of mounts has for it.
+    no_inputs: bool,
     /// --save: (file, table name).
     save: Option<(PathBuf, String)>,
+    /// --overwrite: the save replaces what stands under its name.
+    overwrite: bool,
     /// --quantifier-bound.
     quant_bound: Option<usize>,
     /// --frontier-bound.
@@ -618,6 +714,9 @@ struct OutputCtx {
     /// one source where it is a file and has no name
     /// (`quarb::Run::apex_modified`).
     apex_modified: Option<(i64, u32)>,
+    /// The name a provenance gives the run's one source where it is
+    /// mounted alone (`quarb::Run::apex_source`).
+    apex_source: Option<String>,
     /// The invocation instant now() denotes: --now, or the clock
     /// read once at startup (per query in an unpinned resident
     /// session), so evaluation never reads a clock.
@@ -781,11 +880,16 @@ pub fn cli_main_hosted(invocation: Invocation) -> i32 {
 /// remedy where it has one (`Give a bound: qua man
 /// QUANTIFIER_BOUND`). Until 0.72 it was the bare `Error: MESSAGE`.
 /// Under a host's context (a definitions file, the expansion) the
-/// context stays the `Error:` line and the engine's line stands
-/// under `Caused by:`. A failure that is no engine error (a file
-/// that is missing, input that does not parse, a database that does
-/// not answer) has no code and prints as the runtime would,
-/// `Error: …` with its causes.
+/// context opens the message. A source that does not open (a file
+/// that is missing, one that does not parse, a database that does
+/// not answer, a document on standard input that is not what it is
+/// read as) is told under its code since 0.80, `error
+/// SOURCE_NOT_OPENED (mount): mount '…': …` with the reader's own
+/// words (the user's ruling of 2026-12-22, L110), and what the
+/// mount string alone shows wrong under `SYNTAX` at the mount. A
+/// failure that is no engine error (a model or a definitions file
+/// that is missing, the offline switch's refusal) has no code and
+/// prints as the runtime would, `Error: …` with its causes.
 fn report_top_error(r: anyhow::Result<()>) -> anyhow::Result<()> {
     let Err(e) = r else {
         return Ok(());
@@ -795,14 +899,20 @@ fn report_top_error(r: anyhow::Result<()>) -> anyhow::Result<()> {
         let rest = line.strip_prefix("error").unwrap_or(line);
         format!("{pre}error{post}{rest}")
     };
+    // Whatever is told passes through the mask once more here, each
+    // of the three ways alike: an engine's error is masked where it
+    // is made, and the context a host lays in front of it, a line a
+    // host told itself and the words of an adapter's driver are not.
+    // (The mask stood on the third way alone, and a coded line with
+    // a target in its context printed the password.)
     if let Some(Told(line)) = e.downcast_ref::<Told>() {
         // a translator's refusal is told the same way
-        eprintln!("{}", coded(line));
+        eprintln!("{}", coded(&quarb::target::masked(line)));
     } else if let Some(line) = engine_told(&e) {
         // the engine's error, alone or under a host's context: its
         // one line, the context in front of the message (it was laid
         // out as `Error: CONTEXT` with the line under `Caused by:`)
-        eprintln!("{}", coded(&line));
+        eprintln!("{}", coded(&quarb::target::masked(&line)));
         // the stack, when it was asked for by name
         // (RUST_LIB_BACKTRACE): after the refusal, as the runtime
         // lays it out
@@ -814,10 +924,7 @@ fn report_top_error(r: anyhow::Result<()>) -> anyhow::Result<()> {
         // (a target quoted by an error that did not know it for
         // one keeps no password)
         let said = format!("{e:?}");
-        eprintln!(
-            "{pre}Error{post}: {}",
-            quarb::target::passwords_masked(&said)
-        );
+        eprintln!("{pre}Error{post}: {}", quarb::target::masked(&said));
     }
     std::process::exit(1)
 }
@@ -859,11 +966,19 @@ pub struct ModelInput {
 /// that holds a `?`, is named by the path inside them.
 #[cfg(feature = "adapters")]
 fn input_name(p: &Path, i: usize) -> String {
-    if let Some(name) = p
-        .to_str()
-        .filter(|s| s.starts_with('"'))
-        .and_then(quarb_open::default_mount_name)
-    {
+    // The opener's one rule: the file's stem, the readings in front
+    // and the options set aside, a path in its quotes named by the
+    // path inside them (spec: Mounting, "a default the tool takes
+    // from its reference syntax (a file's name without its
+    // extension)"; "the place a source is mounted at is a name").
+    // The stem was taken of the whole mount string unless it opened
+    // with a quote, so `text:proem.txt` was mounted at `/text:proem`,
+    // a name no bare step spells, and `t.csv?null=N.A` at
+    // `/t.csv?null=N`, where a session's mount line names them
+    // `/proem` and `/t`. (The review of 2026-12-17, frontends B6.)
+    // A URL and a source's own scheme give no file's name by that
+    // rule and keep the name they had here.
+    if let Some(name) = p.to_str().and_then(quarb_open::default_mount_name) {
         return name;
     }
     p.file_stem()
@@ -903,7 +1018,7 @@ pub fn model_inputs(
     }
     let mut inputs = Vec::new();
     for m in &model.mounts {
-        let target = quarb_model::resolve_mount_target(&m.target, base_dir);
+        let target = quarb_model::resolve_mount_target(m.target.raw(), base_dir);
         let target = quarb_model::resolve_option_files(&target, base_dir);
         if quarb::Environment::is_environment_target(&target) {
             anyhow::bail!(
@@ -911,9 +1026,9 @@ pub fn model_inputs(
                  mounted from the command line only",
                 model_path.display(),
                 if m.name.is_empty() {
-                    &m.target
+                    m.target.masked()
                 } else {
-                    &m.name
+                    m.name.clone()
                 }
             );
         }
@@ -950,6 +1065,9 @@ pub fn model_inputs(
 pub fn model_refusal(context: impl Into<String>, e: quarb_model::Refusal) -> anyhow::Error {
     let context = context.into();
     match e.code() {
+        // (a model that cannot be opened names itself: the line is
+        // the code's own, with nothing in front of it)
+        Some(quarb::diagnostic::SOURCE_NOT_OPENED) => anyhow::Error::new(e.into_error()),
         Some(_) => anyhow::Error::new(e.into_error()).context(context),
         None => anyhow::anyhow!("{context}: {e}"),
     }
@@ -1000,9 +1118,20 @@ fn engine_told(e: &anyhow::Error) -> Option<String> {
 /// a lenient translation were lost exactly where a reader looks at
 /// the translation.
 fn tell_notes_early(cli: &Cli) {
+    // A warning told here counts as one raised, as a run's does:
+    // "End with status 3 where the run answered and raised a
+    // warning", "whatever `--diagnostics` shows" (the switch's
+    // help). The tool answers here before the switch is stored for
+    // a run, and the notes were printed uncounted, so one command
+    // line ended with 0 or with 3 by whether a file it does not read
+    // was named after the query: `--jq --lenient --fail-on-warning
+    // --expand '.works | sort_by(.books)'` printed its warning and
+    // ended with 0. (The review of 2026-12-17, frontends W4.)
+    FAIL_ON_WARNING.store(cli.fail_on_warning, std::sync::atomic::Ordering::Relaxed);
     let level =
         level_asked(&cli.diagnostics, cli.info, cli.debug).unwrap_or(quarb::Severity::Warning);
     for d in quarb::take_at_mount().into_iter().chain(take_notes()) {
+        raised(&d);
         if d.severity.shown_at(level) {
             eprintln!("{}", painted_line(&d));
         }
@@ -1407,7 +1536,12 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
                         .allow_negative_numbers(true)
                         .help("The rest of the expression: the arguments are joined with spaces, so quotes are needed only around what the shell would take (| * ; ( ) $ \")")
                 })
-                .mut_arg("lines", |a| a.hide(false));
+                // (the calculator's `-l` is its lines, as the
+                // specification has it, "A lines option, spelled -l
+                // or --lines": the letter is the locale's on qua's
+                // command line, and here the locale stays long)
+                .mut_arg("lines", |a| a.short('l').hide(false))
+                .mut_arg("locale", |a| a.short(None::<char>));
             Cli::from_arg_matches(&cmd.get_matches_from(invocation::args_os()))?
         }
     };
@@ -1435,6 +1569,72 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
     // run code outside the query.
     if cli.retired_table {
         anyhow::bail!("'--table' is retired: the aligned text table is '--pretty'");
+    }
+    // `--prov-meta` names the sidecar of a layer written apart, and
+    // is refused where the command line asks for none: it was passed
+    // over in silence unless the query itself asked the layer. Nor
+    // does it name the provenance layer's own file or the saved result's: the
+    // sidecar was written last, over the layer (`--prov=d.txt
+    // --prov-meta d.txt`) and over the answer the same run had saved
+    // (`--save d.json --prov --prov-meta d.json`), where a save
+    // refuses to write over a file that stands. (The review of
+    // 2026-12-17, frontends B15.)
+    if let Some(meta) = &cli.prov_meta {
+        let apart = matches!(cli.prov, Some(Some(_)))
+            || cli.prov_fd.is_some()
+            || (cli.save.is_some() && layer_switch(&cli));
+        anyhow::ensure!(
+            apart,
+            "--prov-meta names the file of the table of mounts and the run's settings, which \
+             are written beside a provenance layer written apart: give the provenance layer \
+             its file or its descriptor too, --prov=FILE or --prov-fd=N (the --json document \
+             of the bare --prov holds the table of mounts itself)"
+        );
+        let layer = match (&cli.prov, &cli.save) {
+            (Some(Some(file)), _) => Some(file.clone()),
+            (_, Some(saved)) if layer_switch(&cli) => prov_beside(saved).ok(),
+            _ => None,
+        };
+        for (taken, what) in [
+            (layer.as_ref(), "the provenance layer's own"),
+            (cli.save.as_ref(), "the saved result's"),
+        ] {
+            anyhow::ensure!(
+                taken != Some(meta),
+                "--prov-meta={}: the file is {what}: name another for the table of mounts",
+                meta.display()
+            );
+        }
+    }
+    // `--tree-digest` goes where the layer's meta is written, the
+    // file of the table of mounts, and is refused where none is (the
+    // user's ruling of 2026-12-22, AT3, of the switch under its
+    // first name: "goes where a meta is written and is refused where
+    // none is"): a layer shown under the results has none, and a
+    // layer that goes to a descriptor has one where `--prov-meta`
+    // names it.
+    if cli.tree_digest {
+        let named = matches!(&cli.prov, Some(Some(file)) if !names_a_descriptor(file));
+        let saved = cli.save.is_some() && layer_switch(&cli);
+        anyhow::ensure!(
+            named || saved || (layer_switch(&cli) && cli.prov_meta.is_some()),
+            "--tree-digest writes the tree digest of each source into the file of \
+             the table of mounts, which stands beside a provenance layer written apart, and \
+             this run writes none: give the provenance layer a file, --prov=FILE, or save \
+             the result with it, --save FILE --prov (beside --prov-fd=N, or --prov with a \
+             descriptor's path, name the file itself, --prov-meta=FILE)"
+        );
+    }
+    // The form a save writes is its name's (spec: Adapters, the
+    // paragraph on materialization). A name of a format that is read
+    // and not written is refused here, before a source is opened and
+    // the query run, and so is such a name given to the layer beside
+    // a save.
+    if let Some(saved) = &cli.save {
+        save_form(saved, "--save ")?;
+        if let Some(Some(layer)) = &cli.prov {
+            save_form(layer, "--prov=")?;
+        }
     }
     let (environments, mounted) = take_environments(&mut cli)?;
     let locale = set_output_locale(&cli)?;
@@ -1478,6 +1678,8 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         cli.paths.push(PathBuf::from(scheme));
         cli.query = query.to_string();
     }
+    #[cfg(feature = "adapters")]
+    format_flag_to_readings(&mut cli)?;
 
     // `--lenient` is the translators' switch (the ruling of
     // 2026-11-17): alone it has nothing to be lenient about.
@@ -1556,8 +1758,18 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
     // (and duplicate detection) already work. Prepended stripped of
     // `#` comment lines — the query lexer has no comment syntax.
     if let Some(defs_path) = &cli.defs {
-        let text = std::fs::read_to_string(defs_path)
-            .with_context(|| format!("reading {}", defs_path.display()))?;
+        // A definitions file that cannot be opened or read is told
+        // as a model's is, at its own site (L114, "(a)"). It printed
+        // "Error: reading nosuch.quarb" and the cause under it.
+        // (in the engine's own call: the tool is built without its
+        // adapters too, where the opener's wrapper is not)
+        let text = std::fs::read_to_string(defs_path).map_err(|e| {
+            quarb::QuarbError::told(
+                quarb::diagnostic::SOURCE_NOT_OPENED,
+                "defs",
+                format!("definitions '{}': {e}", defs_path.display()),
+            )
+        })?;
         // Strip a leading UTF-8 BOM, as the document readers do.
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
         quarb::parse_defs(&text)
@@ -1627,19 +1839,28 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
     // same instant, so a mount is as reproducible as the query.
     quarb::set_invocation_instant(now.0, now.1);
 
+    // A references document that cannot be opened is told whatever
+    // answers the query. It is read where a source is scanned, so a
+    // query that a statement answered whole read none: `--refs
+    // nosuch.json '/works/* @| count' works.db` answered 6 and said
+    // nothing of the file, since 0.79.0 at the least.
+    #[cfg(feature = "adapters")]
+    if let Some(f) = &cli.refs {
+        std::fs::File::open(f).map_err(|e| file_not_opened("refs", "references document", f, e))?;
+    }
     // The session's sentence bonds, from every --desm file.
     #[cfg(feature = "adapters")]
     if !cli.desm.is_empty() {
         let mut bonds = syndesmos::Syndesmos::empty();
         for f in &cli.desm {
-            bonds.extend(
-                syndesmos::Syndesmos::load(f)
-                    .map_err(|e| anyhow::anyhow!("reading {}: {e}", f.display()))?,
-            );
+            bonds.extend(load_bonds(f)?);
         }
         quarb::set_sentence_bonds(Some(Rc::new(bonds)));
     }
 
+    // The sources the command line names, before a model adds its
+    // own: what a query that reads no source is told of below.
+    let typed: Vec<String> = cli.paths.iter().map(|p| p.display().to_string()).collect();
     // A --model file declares derived arbor structure; parse it once
     // and `run` wraps every mounted source in the enrichment layer.
     let mut parsed_model: Option<quarb_model::Model> = None;
@@ -1687,6 +1908,12 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         // --defs file (prepended after it, so they read first).
         if !model.defs_text.trim().is_empty() {
             quarb::parse_defs(&model.defs_text)
+                // (the model's text as it was written: its comment
+                // lines are gone from the definitions it handed on)
+                .map_err(|e| match std::fs::read_to_string(model_path) {
+                    Ok(written) => quarb::sigil_advised(e, &written),
+                    Err(_) => e,
+                })
                 .with_context(|| format!("parsing definitions in {}", model_path.display()))?;
             put_before_query(&model.defs_text);
             cli.query = format!("{}\n{}", model.defs_text, cli.query);
@@ -1756,7 +1983,7 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         anyhow::bail!(
             "--prov with a descriptor's path beside --resident: a resident session runs \
              the query in a process of its own, where that path names another descriptor; \
-             give the layer a file's name"
+             give the provenance layer a file's name"
         );
     }
     let mut oc = OutputCtx {
@@ -1774,7 +2001,11 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         prov_fd: cli.prov_fd,
         prov_out,
         model_name: cli.model.as_ref().map(|m| m.display().to_string()),
+        tree_digest: cli.tree_digest,
+        digests: digest_switches(&cli),
+        no_inputs: cli.paths.is_empty(),
         save: cli.save.as_ref().map(|p| (p.clone(), cli.save_as.clone())),
+        overwrite: cli.overwrite,
         quant_bound: cli.quantifier_bound,
         front_bound: cli.frontier_bound,
         graph_bound: cli.graph_bound,
@@ -1801,7 +2032,14 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
             // 2026-12-07).
             {
                 let mut opening = memory.borrow_mut();
-                opening.prov = layer_switch(&cli);
+                // (the place by `--prov` in each of its forms, and by
+                // a descriptor that no digest's switch stands
+                // beside; a digest by its own switch. The export
+                // writes its digests on its lines, and has no layer.)
+                opening.prov = place_switch(&cli);
+                if !cli.kaiv {
+                    opening.digests = digest_switches(&cli);
+                }
                 opening.origins = cli.origins;
                 opening.reproducible = cli.reproducible;
             }
@@ -1821,6 +2059,7 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         // under a name, are named mounts, and the mount layer
         // supplies each its own file's time)
         apex_modified: apex_modified(&cli),
+        apex_source: apex_source(&cli),
         now,
         plan: cli.plan,
         calc: profile == Profile::Calc,
@@ -1862,6 +2101,31 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
     }
     #[cfg(feature = "adapters")]
     {
+        // A query that opens with an expression head reads no source
+        // (the user's ruling of 2026-12-22: "If qua sees a query
+        // starting with = and a source provided, it should raise a
+        // warning that the source is ignored"). Told once for the
+        // run, of the sources the command line names: a model's own
+        // mounts and a document on the pipe were named by no one,
+        // and an environment is no source.
+        if !typed.is_empty() && quarb::opens_with_head(&cli.query) {
+            let names: Vec<String> = typed
+                .iter()
+                .map(|t| format!("'{}'", quarb::target::masked(t)))
+                .collect();
+            let (names, are) = match names.as_slice() {
+                [one] => (one.clone(), "is"),
+                many => (many.join(", "), "are"),
+            };
+            note_warning(
+                quarb::diagnostic::SOURCE_UNREAD,
+                "source",
+                format!(
+                    "{names} {are} ignored: a query that opens with an expression head, \
+                     '= ...', reads no source"
+                ),
+            );
+        }
         // a run the engine never saw (a plan answered by the source)
         // reports the notes the tool raised around it
         let r = execute(&cli, &cli.query, &oc);
@@ -1896,6 +2160,37 @@ fn calc_check_options(cli: &mut Cli) -> anyhow::Result<Option<String>> {
         if on {
             anyhow::bail!(
                 "qc is the calculator: {flag} opens or translates a source — run it with qua"
+            );
+        }
+    }
+    // The switches that say how a source is read, which the
+    // calculator has none of: each was taken and did nothing (`qc
+    // --yaml '1 + 2'`, `qc --refs nosuch.json '1 + 2'` with no such
+    // file, `qc --root /a --hidden --graft '1 + 2'` each answered 3).
+    // (The review of 2026-12-17, frontends B15.)
+    for (on, flag) in [
+        (cli.root.is_some(), "--root"),
+        (cli.hidden, "--hidden"),
+        (cli.no_ignore, "--no-ignore"),
+        (cli.graft, "--graft"),
+        (cli.no_graft, "--no-graft"),
+        (cli.no_pushdown, "--no-pushdown"),
+        (cli.stream, "--stream"),
+        (cli.no_stream, "--no-stream"),
+        (cli.refs.is_some(), "--refs"),
+        (cli.stdin_format.is_some(), "--format"),
+        (cli.in_yaml, "--yaml"),
+        (cli.in_toml, "--toml"),
+        (cli.in_xml, "--xml"),
+        (cli.in_html, "--html"),
+        (cli.in_markdown, "--markdown"),
+        (cli.in_text, "--text"),
+        (cli.in_fb2, "--fb2"),
+    ] {
+        if on {
+            anyhow::bail!(
+                "qc is the calculator: {flag} says how a source is read, and qc opens none — \
+                 run it with qua"
             );
         }
     }
@@ -1945,6 +2240,39 @@ fn calc_check_options(cli: &mut Cli) -> anyhow::Result<Option<String>> {
     Ok(piped)
 }
 
+/// A word that is no command, refused where the calculator was given
+/// `-l` and the word is a locale's tag: `qc -gl hr-HR 1234567.5`. On
+/// qua's command line `-l` is `--locale`, and on the calculator's it
+/// is the lines option, so the tag is the first word of the
+/// expression and the line said "'hr-HR' is not a command", which
+/// tells nothing of what went wrong. The line keeps its code and its
+/// words, and says after them what the letter is here and how a
+/// locale is given. Nothing is guessed: `--lines` is set, no
+/// `--locale` is, the word refused is the one the expression opens
+/// with, and the locale's own tables take it for a tag.
+fn lines_before_a_locale(cli: &Cli, e: quarb::QuarbError) -> quarb::QuarbError {
+    if !cli.lines || cli.locale.is_some() {
+        return e;
+    }
+    let written = cli.written_query.trim_start();
+    let body = written.strip_prefix('=').unwrap_or(written);
+    let Some(word) = body.split_whitespace().next() else {
+        return e;
+    };
+    if !e
+        .message()
+        .starts_with(&format!("'{word}' is not a command"))
+        || quarb::locale::for_tag(word).is_none()
+    {
+        return e;
+    }
+    let said = e.hint().unwrap_or_default().to_string();
+    e.with_hint(format!(
+        "{said}; on the calculator '-l' is '--lines', one thread per line of the input: a locale \
+         is given there as '--locale {word}'"
+    ))
+}
+
 /// The calculator's check on the query, its definitions in front:
 /// one that navigates, or whose operand reads a document, is
 /// refused by name.
@@ -1961,7 +2289,7 @@ fn calc_check_query(cli: &Cli) -> anyhow::Result<()> {
                     p.display()
                 );
             }
-            return Err(e.into());
+            return Err(lines_before_a_locale(cli, e).into());
         }
         anyhow::bail!(
             "qc is the calculator: this query navigates (a path from a node, or a mount) — run it with qua"
@@ -1978,6 +2306,33 @@ fn calc_check_query(cli: &Cli) -> anyhow::Result<()> {
 /// A calculator query, run against the bare root: what `qua` runs
 /// for an expression head without an input, and what `qc` runs for
 /// everything — one path, so the two print the same bytes.
+/// The parse of a query that is given no source, for what it has to
+/// say before the tool says that an input is missing: a fault with
+/// its place, as beside a source (the parse under the bare root says
+/// it), and a data-aware macro by name, having no dataset (the parse
+/// without data says that). Under the bare root alone such a macro
+/// expanded over nothing, and the line read "macro '&m' expanded to
+/// nothing. Correct the definition", the remedy for a definition
+/// that was right (lang's finding of 2026-12-22; 0.79 said "it
+/// needs an input").
+fn parse_with_no_source(query: &str) -> anyhow::Result<()> {
+    let without_data = quarb::expand(query, &quarb::Defs::default());
+    match (
+        quarb::Query::parse(query, &quarb::adapter::Bare),
+        without_data,
+    ) {
+        (Ok(_), Ok(_)) => Ok(()),
+        (Err(placed), Err(plain))
+            if placed.code() == quarb::diagnostic::EXPANSION
+                && plain.code() != quarb::diagnostic::EXPANSION =>
+        {
+            Err(plain.into())
+        }
+        (Err(placed), _) => Err(placed.into()),
+        (Ok(_), Err(plain)) => Err(plain.into()),
+    }
+}
+
 fn calc_execute(query: &str, kaiv: bool, oc: &OutputCtx) -> anyhow::Result<()> {
     // The bare root carries the composing layer too where the
     // readers are linked, so `= "…" | graft(json) | /a/*::` grafts a
@@ -2084,13 +2439,17 @@ fn resident_socket(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<PathBuf> {
         kaiv_origins: _,
         // the layer is asked of the run before it starts: a
         // session's client that asks is not answered by one that
-        // does not
+        // does not (the key takes the asking, below)
         prov,
-        // (and where its sidecar goes is the run's own)
+        // (where its sidecar goes is the client's, sent with the
+        // query as the provenance layer's own file is)
         prov_meta,
         // refused beside `--resident`: a descriptor is the client's,
         // and the session that runs the query has its own
         prov_fd: _,
+        // (what a session's layer holds is asked as its run starts)
+        node_digest,
+        ancestry_digest,
         stdin_format: _,
         in_yaml: _,
         in_toml: _,
@@ -2109,6 +2468,7 @@ fn resident_socket(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<PathBuf> {
         highlight_html: _,
         save: _,
         save_as: _,
+        overwrite: _,
         // how a session is kept and how its rows are read, not what
         // it answers
         resident: _,
@@ -2145,6 +2505,8 @@ fn resident_socket(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<PathBuf> {
         budget,
         reproducible,
         origins,
+        subtree_digest,
+        tree_digest,
         diagnostics,
         info,
         debug,
@@ -2184,7 +2546,19 @@ fn resident_socket(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<PathBuf> {
     // is how its provenance reads.
     // `--origins` is how much of a value's provenance it keeps by
     // name.
-    (seed, plan, budget, reproducible, origins, prov, prov_meta).hash(&mut h);
+    // The layer: whether one is asked, and whether it is written
+    // apart. The files' names are no part of what a session is, the
+    // layer's or its sidecar's: a client sends them with its query
+    // ([`resident_client`]). They were hashed, so `--prov=a.csv` and
+    // `--prov=b.csv` over one tree started two sessions and read the
+    // inputs twice. (The review of 2026-12-17, frontends W6.)
+    let layer_apart = prov.as_ref().map(|file| file.is_some());
+    let _ = prov_meta;
+    (seed, plan, budget, reproducible, origins, layer_apart).hash(&mut h);
+    // What a session's layer holds and what it writes beside one: a
+    // client that asks for a digest is answered by a session that
+    // takes it.
+    (node_digest, ancestry_digest, subtree_digest, tree_digest).hash(&mut h);
     // What a session tells beside its rows: the level of its
     // diagnostics is decided where the session runs, so a client
     // that asked for `--debug` was answered at the level of whoever
@@ -2196,7 +2570,20 @@ fn resident_socket(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<PathBuf> {
     // (`t.txt`, `text:t.txt`) names a different file from each
     // directory.
     (json, jsonl, csv, table, kaiv, grouping).hash(&mut h);
-    oc.locale.map(|(l, _)| l).map(|l| l.tag).hash(&mut h);
+    // The grouping IN FORCE beside the locale's tag: the switch, or
+    // `QUARB_GROUPING`, or the configuration's word, as the locale
+    // resolved it. (The switch alone was hashed, and what the
+    // environment sets is no option of the command line: a session
+    // started under `QUARB_GROUPING=1` answered every client with
+    // grouped digits, and a client that set it was answered
+    // ungrouped by a session started without it. The review of
+    // 2026-12-17, frontends B11.)
+    oc.locale.map(|(l, _)| (l.tag, l.grouping)).hash(&mut h);
+    // The offline switch, for the reason `allow_shell` is hashed: a
+    // client that set `QUARB_OFFLINE` must not be answered by a
+    // session started without it, which reaches the network for it.
+    #[cfg(feature = "adapters")]
+    quarb_open::offline::word().hash(&mut h);
     std::env::current_dir().ok().hash(&mut h);
     // The engine that answers. A session is a process of one build,
     // and its key named the inputs and the options only: a client of
@@ -2297,13 +2684,18 @@ fn resident_inputs_key(cli: &Cli) -> u64 {
 #[cfg(feature = "adapters")]
 fn resident_note(cli: &Cli) -> String {
     let quoted = |arg: &std::ffi::OsStr| -> String {
-        let arg = arg.to_string_lossy();
+        // (a word of the command line may be a target: the note
+        // says how the inputs are read, and what is secret in a
+        // target is no part of that. The note is a file, and it is
+        // printed to the next client that finds the session
+        // standing.)
+        let arg = quarb::target::redact(&arg.to_string_lossy());
         let plain = !arg.is_empty()
             && arg
                 .chars()
                 .all(|c| c.is_alphanumeric() || "-_./=:,+@%".contains(c));
         if plain {
-            arg.into_owned()
+            arg
         } else {
             format!("'{}'", arg.replace('\'', "'\\''"))
         }
@@ -2443,6 +2835,19 @@ fn resident_client(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<()> {
         .filter(|n| !n.is_empty() && n.len() <= 64 && !n.contains('\n'))
     {
         stream.write_all(format!("S {name}\n").as_bytes())?;
+    }
+    // Where this client's layer and its sidecar go: the files are
+    // the client's, and the session it shares with another client
+    // was started with that one's names, or with none.
+    for (frame, file) in [
+        ("P", cli.prov.as_ref().and_then(|file| file.as_deref())),
+        ("M", cli.prov_meta.as_deref()),
+    ] {
+        if let Some(file) = file {
+            let name = std::os::unix::ffi::OsStrExt::as_bytes(file.as_os_str());
+            stream.write_all(format!("{frame} {}\n", name.len()).as_bytes())?;
+            stream.write_all(name)?;
+        }
     }
     let q = cli.query.as_bytes();
     stream.write_all(format!("Q {}\n", q.len()).as_bytes())?;
@@ -2636,18 +3041,25 @@ fn wait_for_client(listener: &std::os::unix::net::UnixListener, at_most: std::ti
 #[cfg(feature = "adapters")]
 const RESIDENT_MAX_QUERY: usize = 1 << 20;
 
+/// The longest name of a file a client sends a session (a layer's,
+/// a sidecar's): the longest path the system takes, and room beside.
+#[cfg(unix)]
+#[cfg(feature = "adapters")]
+const RESIDENT_MAX_NAME: usize = 1 << 16;
+
 /// Server side: bind the socket and answer queries against the
 /// standing adapter until the idle TTL expires. Queries run
 /// serially; each failure answers that client and the session
 /// lives on.
 #[cfg(unix)]
 #[cfg(feature = "adapters")]
-fn resident_serve_loop<A: AstAdapter>(
+fn resident_serve_loop<A: ArborAdapter>(
     adapter: &A,
     render: impl Fn(NodeId) -> String,
     sock: &std::path::Path,
     ttl: u64,
     now_pinned: bool,
+    sources: Option<&str>,
     oc: &OutputCtx,
 ) -> anyhow::Result<()> {
     use std::io::Write as _;
@@ -2742,6 +3154,44 @@ fn resident_serve_loop<A: AstAdapter>(
                         .clone(),
                     None => std::rc::Rc::new(std::cell::RefCell::new(started.clone())),
                 };
+                // `P LEN` and `M LEN`, each with a name of that
+                // many bytes after its line: the files this client's
+                // layer and its sidecar are written to.
+                let mut files: [Option<PathBuf>; 2] = [None, None];
+                let mut framed = true;
+                loop {
+                    let line = header.trim_end();
+                    let (slot, len) = match (line.strip_prefix("P "), line.strip_prefix("M ")) {
+                        (Some(len), _) => (0, len),
+                        (_, Some(len)) => (1, len),
+                        _ => break,
+                    };
+                    let Some(len) = len
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| *n <= RESIDENT_MAX_NAME)
+                    else {
+                        framed = false;
+                        break;
+                    };
+                    let mut name = vec![0u8; len];
+                    if std::io::Read::read_exact(&mut reader, &mut name).is_err() {
+                        framed = false;
+                        break;
+                    }
+                    files[slot] = Some(PathBuf::from(
+                        <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(name),
+                    ));
+                    header.clear();
+                    if std::io::BufRead::read_line(&mut reader, &mut header).is_err() {
+                        framed = false;
+                        break;
+                    }
+                }
+                if !framed {
+                    continue;
+                }
+                let [prov_file, prov_meta] = files;
                 let len: usize = match header
                     .trim_end()
                     .strip_prefix("Q ")
@@ -2767,7 +3217,15 @@ fn resident_serve_loop<A: AstAdapter>(
                 let (query, encoding) = match take_output_encoding(&query) {
                     Ok(q) => q,
                     Err(e) => {
-                        let body = format!("{e:#}").into_bytes();
+                        // (as the line the one-off run prints for
+                        // it, the refusal below: this return sent
+                        // the bare message, and the client printed
+                        // `Error: parse error: encoding: …` with no
+                        // code. The review of 2026-12-17, frontends
+                        // B10.)
+                        let body = told_line(&e)
+                            .unwrap_or_else(|| format!("{e:#}"))
+                            .into_bytes();
                         let _ = conn.write_all(format!("R {} 1\n", body.len()).as_bytes());
                         let _ = conn.write_all(&body);
                         continue;
@@ -2792,11 +3250,22 @@ fn resident_serve_loop<A: AstAdapter>(
                     copy,
                     now,
                     session,
+                    // the files this client named, and none where
+                    // it named none: the session's own are those of
+                    // the client that started it
+                    prov_file,
+                    prov_meta,
                     ..oc.clone()
                 };
                 DIAG_SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
                 let (result, output) = with_stdout_capture(|| {
-                    let r = run_wrapped(&query, adapter, &render, None, &per_query);
+                    // (with the sources' text, as the one-off run
+                    // is handed it: every query ran with none, so a
+                    // layer written through a session had an empty
+                    // table of mounts beside entries that name a
+                    // mount, `"source": "x"` and `"mounts": {}`. The
+                    // review of 2026-12-17, frontends B10.)
+                    let r = run_wrapped(&query, adapter, &render, sources, &per_query);
                     per_query.flush_notes();
                     r
                 });
@@ -3252,7 +3721,7 @@ fn take_environments(cli: &mut Cli) -> anyhow::Result<(Vec<quarb::Environment>, 
                 // no opener to ask what stands before a colon)
                 #[cfg(feature = "adapters")]
                 kept.push(PathBuf::from(
-                    quarb_open::read_mount_string(written)?.text(),
+                    quarb_open::read_mount_string(written)?.raw_text(),
                 ));
                 #[cfg(not(feature = "adapters"))]
                 kept.push(PathBuf::from(written));
@@ -3312,6 +3781,30 @@ fn python_environment(
         e.alias,
         e.target
     )
+}
+
+/// What an opener answered for a source of the command line or of a
+/// model. Here the opener's error meets the tool: a source that
+/// could not be opened, or could not be read as what its name or its
+/// reading says, is told under its code, the mount named as it is
+/// written, `error SOURCE_NOT_OPENED (mount): mount 'lib=nosuch.xlsx':
+/// opening workbook nosuch.xlsx: …` ([`quarb_open::not_opened`]; the
+/// user's ruling of 2026-12-22, L110: "agreed, (a)"). No query runs.
+#[cfg(feature = "adapters")]
+fn opened<T>(written: &Path, answered: anyhow::Result<T>) -> anyhow::Result<T> {
+    answered.map_err(|e| quarb_open::not_opened(&written.display().to_string(), e))
+}
+
+/// What a reader answered for the document on standard input: one
+/// that could not be read, or is not what it is read as, is a source
+/// that could not be read, told under the same code, `error
+/// SOURCE_NOT_OPENED (mount): standard input: parsing YAML: …`
+/// ([`quarb_open::stdin_not_read`]; the documents' session's ruling
+/// of 2026-12-23, the row naming standard input). It printed as the
+/// plain `Error:` with its causes.
+#[cfg(feature = "adapters")]
+fn from_stdin<T>(answered: anyhow::Result<T>) -> anyhow::Result<T> {
+    answered.map_err(quarb_open::stdin_not_read)
 }
 
 /// Run one query text against the CLI's inputs, printing results —
@@ -3407,7 +3900,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
             }
             let Mounted {
                 adapter, render, ..
-            } = open_mount(&target, &OpenOpts::from(cli))?;
+            } = opened(p, open_mount(&target, &OpenOpts::from(cli)))?;
             mounts.push(Mount {
                 name,
                 target: Some(target.display().to_string()),
@@ -3446,7 +3939,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         && let Some(target) = rooted_target(p, cli.root.as_deref()).or_else(|| units_target(p))
     {
         let src = target.display().to_string();
-        let m = open_mount(&target, &OpenOpts::from(cli))?;
+        let m = opened(p, open_mount(&target, &OpenOpts::from(cli)))?;
         return run(
             query,
             &m.adapter,
@@ -3457,7 +3950,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         );
     }
     let path = match cli.paths.first() {
-        Some(p) => Some(take_encoding_option(p, ctx)?),
+        Some(p) => Some(opened(p, take_encoding_option(p, ctx))?),
         None => None,
     };
 
@@ -3469,8 +3962,9 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         && !is_relational_target(s)
         && !s.starts_with("web:")
     {
-        let src = s.to_string();
-        let m = open_mount(cli.paths.first().expect("a target"), &OpenOpts::from(cli))?;
+        let src = written_source(cli);
+        let p = cli.paths.first().expect("a target");
+        let m = opened(p, open_mount(p, &OpenOpts::from(cli)))?;
         return run(
             query,
             &m.adapter,
@@ -3488,8 +3982,9 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         && let Some(rest) = p.to_str().and_then(|s| s.strip_prefix("web:"))
         && !rest.is_empty()
     {
-        let src = rest.to_string();
-        return match web_level(rest, ctx)? {
+        let src = written_source(cli);
+        let written = cli.paths.first().expect("a target");
+        return match opened(written, web_level(rest, ctx))? {
             WebSite::Memory(adapter) => run(
                 query,
                 &adapter,
@@ -3559,6 +4054,12 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("duckdb") || e.eq_ignore_ascii_case("ddb"))
     {
+        // (a database has no header's row: see the next door)
+        if ctx.header_row_untaken() {
+            return Err(SourceCtx::refuse_untaken_header_row(
+                &p.display().to_string(),
+            ));
+        }
         let source = DuckdbSource {
             path: p,
             schema: ctx.schema(),
@@ -3574,6 +4075,18 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         // (a SQLite file is one schema)
         if ctx.schema_untaken() {
             return Err(SourceCtx::refuse_untaken_schema(&p.display().to_string()));
+        }
+        // A database has no header's row, and `?headerrow=` on its
+        // file is refused here as the opener refuses it for a source
+        // under a name. The tool's own doors for a database's file
+        // asked nothing of the option, so `fk.db?headerrow=2` was
+        // answered and the option passed over, where `erp=fk.db?
+        // headerrow=2` was refused (the tabular round's finding of
+        // 2026-12-23).
+        if ctx.header_row_untaken() {
+            return Err(SourceCtx::refuse_untaken_header_row(
+                &p.display().to_string(),
+            ));
         }
         return run_sql_source(
             &SqliteSource {
@@ -3591,9 +4104,10 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
     // content, an archive, a workbook, source code, a kaiv file —
     // opens through quarb-open, the same door every front-end
     // mounts through.
-    if let Some(p) = &path {
-        let src = p.display().to_string();
-        let m = open_mount(cli.paths.first().expect("a target"), &OpenOpts::from(cli))?;
+    if path.is_some() {
+        let src = written_source(cli);
+        let p = cli.paths.first().expect("a target");
+        let m = opened(p, open_mount(p, &OpenOpts::from(cli)))?;
         return run(
             query,
             &m.adapter,
@@ -3614,8 +4128,13 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         None if std::io::stdin().is_terminal() => {
             if !quarb::is_calculator(&cli.query) {
                 // A query that fails to parse should say so — not
-                // masquerade as a missing target.
-                quarb::expand(&cli.query, &quarb::Defs::default())?;
+                // masquerade as a missing target — and say where, as
+                // it does beside a source. (The place was dropped
+                // here: `qua '= 3.7 | round >3'` ended at "unexpected
+                // trailing input at '>'" with no source named and at
+                // "(at character 15)" with one, and a query that
+                // opens with an expression head is run with none.)
+                parse_with_no_source(&cli.query)?;
                 anyhow::bail!(
                     "no input: give a directory, a file, or pipe a document to \
                      stdin — an expression head '= expr' runs without one; a \
@@ -3625,7 +4144,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
             // The calculator: the bare root, the path `qc` runs.
             return calc_execute(query, cli.kaiv, oc);
         }
-        None => read_prose(Path::new("-"), ctx)?,
+        None => from_stdin(read_prose(Path::new("-"), ctx))?,
     };
     // Strip a leading UTF-8 BOM (RFC 8259 permits ignoring it): it
     // otherwise breaks JSON parsing, since U+FEFF is not whitespace
@@ -3642,7 +4161,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         if quarb::is_calculator(&cli.query) {
             return calc_execute(query, cli.kaiv, oc);
         }
-        quarb::expand(&cli.query, &quarb::Defs::default())?;
+        parse_with_no_source(&cli.query)?;
         anyhow::bail!(
             "no input: standard input is empty — give a directory, a file, or pipe a document; \
              an expression head '= expr' runs without one"
@@ -3653,6 +4172,69 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
     // anything else.
     let notation = stdin_notation(cli)?;
     stdin_dispatch(&notation, &text, query, kaiv, ctx, oc)
+}
+
+/// `--format NAME`, or a flag that names a notation, beside a text
+/// reading of standard input, `text:-` or `koine:-`: the flag says
+/// what the document on standard input is, and the reading takes it
+/// as its target's `?format=` where the mount string names none.
+/// (`--markdown` beside `text:-` changed nothing, and the document
+/// was read as plain prose.) `corpus:` and `lit:` take `format=` for
+/// what they read alone and are handed none.
+#[cfg(feature = "adapters")]
+fn format_flag_to_readings(cli: &mut Cli) -> anyhow::Result<()> {
+    let flagged = cli.stdin_format.is_some()
+        || cli.in_yaml
+        || cli.in_toml
+        || cli.in_xml
+        || cli.in_html
+        || cli.in_markdown
+        || cli.in_text
+        || cli.in_fb2;
+    if !flagged {
+        return Ok(());
+    }
+    let notation = stdin_notation(cli)?;
+    for p in &mut cli.paths {
+        if let Some(with) = p
+            .to_str()
+            .and_then(|written| reading_of_stdin_with_format(written, &notation))
+        {
+            *p = PathBuf::from(with);
+        }
+    }
+    Ok(())
+}
+
+/// A mount string that reads standard input under a text reading,
+/// `text:-` or `t=koine:-?notes=mounted`, with `format=NOTATION`
+/// among its options. `None` for a string that names a format
+/// itself, and for any other target.
+#[cfg(feature = "adapters")]
+fn reading_of_stdin_with_format(written: &str, notation: &str) -> Option<String> {
+    let (opening, rest) = written.split_once(':')?;
+    let reading = opening.rsplit('=').next()?;
+    if !matches!(reading, "text" | "koine") {
+        return None;
+    }
+    let (target, options) = match rest.split_once('?') {
+        Some((target, options)) => (target, Some(options)),
+        None => (rest, None),
+    };
+    if target != "-" {
+        return None;
+    }
+    let names_one = |options: &str| {
+        options
+            .split('&')
+            .any(|pair| pair == "format" || pair.starts_with("format="))
+    };
+    Some(match options {
+        Some(options) if names_one(options) => return None,
+        Some("") => format!("{written}format={notation}"),
+        Some(_) => format!("{written}&format={notation}"),
+        None => format!("{written}?format={notation}"),
+    })
 }
 
 /// The notation the flags name for standard input: `--format NAME`
@@ -3711,26 +4293,26 @@ fn stdin_dispatch(
 ) -> anyhow::Result<()> {
     match notation {
         "json" => {
-            let adapter = JsonAdapter::parse(text).with_context(|| {
+            let adapter = from_stdin(JsonAdapter::parse(text).with_context(|| {
                 "parsing standard input as JSON (its default notation; --format NAME or \
                  --yaml, --xml, --html, --text … name another)"
-            })?;
+            }))?;
             run(query, &adapter, |n| adapter.pointer(n), kaiv, ctx, oc)
         }
         "jsonl" => {
-            let adapter = JsonAdapter::parse_lines(text).context("parsing JSON Lines")?;
+            let adapter = from_stdin(JsonAdapter::parse_lines(text).context("parsing JSON Lines"))?;
             run(query, &adapter, |n| adapter.pointer(n), kaiv, ctx, oc)
         }
         "yaml" => {
-            let adapter = quarb_yaml::parse(text).context("parsing YAML")?;
+            let adapter = from_stdin(quarb_yaml::parse(text).context("parsing YAML"))?;
             run(query, &adapter, |n| adapter.pointer(n), kaiv, ctx, oc)
         }
         "toml" => {
-            let adapter = quarb_toml::parse(text).context("parsing TOML")?;
+            let adapter = from_stdin(quarb_toml::parse(text).context("parsing TOML"))?;
             run(query, &adapter, |n| adapter.pointer(n), kaiv, ctx, oc)
         }
         "xml" => {
-            let adapter = XmlAdapter::parse(text).context("parsing XML")?;
+            let adapter = from_stdin(XmlAdapter::parse(text).context("parsing XML"))?;
             run(query, &adapter, |n| adapter.locator(n), kaiv, ctx, oc)
         }
         "html" => {
@@ -3747,18 +4329,23 @@ fn stdin_dispatch(
         }
         "csv" | "tsv" => {
             let delim = if notation == "csv" { b',' } else { b'\t' };
-            let adapter =
-                CsvAdapter::parse_declared(text, delim, ctx.csv()).context("parsing CSV")?;
+            let adapter = from_stdin(
+                CsvAdapter::parse_declared(text, delim, ctx.csv()).context("parsing CSV"),
+            )?;
             run(query, &adapter, |n| adapter.locator(n), kaiv, ctx, oc)
         }
         "fb2" => {
-            let adapter = quarb_text_koine::parse_xml_as(text, "fb2")
-                .map_err(|e| anyhow::anyhow!("reading FictionBook: {e}"))?;
+            let adapter = from_stdin(
+                quarb_text_koine::parse_xml_as(text, "fb2")
+                    .map_err(|e| anyhow::anyhow!("reading FictionBook: {e}")),
+            )?;
             run(query, &adapter, |n| adapter.locator(n), kaiv, ctx, oc)
         }
         "conllu" | "conllup" => {
-            let adapter = quarb_text::TextModel::parse_conllu_text(text)
-                .map_err(|e| anyhow::anyhow!("reading CoNLL-U: {e}"))?;
+            let adapter = from_stdin(
+                quarb_text::TextModel::parse_conllu_text(text)
+                    .map_err(|e| anyhow::anyhow!("reading CoNLL-U: {e}")),
+            )?;
             run(query, &adapter, |n| adapter.locator(n), kaiv, ctx, oc)
         }
         "quarb" => {
@@ -3766,22 +4353,28 @@ fn stdin_dispatch(
             run(query, &adapter, |n| adapter.locator(n), kaiv, ctx, oc)
         }
         "kaiv" | "daiv" | "raiv" => {
-            let adapter = parse_kaiv_ext(notation, text, None)?;
+            let adapter = from_stdin(parse_kaiv_ext(notation, text, None))?;
             run(query, &adapter, |n| adapter.locator(n), kaiv, ctx, oc)
         }
         "atd" | "atk" | "usfm" | "sfm" | "atrep" => {
             // (USFM text here met the native atrep parser and was
             // told of a dialektos declaration in `<memory>.atd`)
+            // (pointed at the reading that reads it, as a file is)
             if matches!(notation, "usfm" | "sfm") && !quarb_open::is_atrep(text) {
-                anyhow::bail!(quarb_open::usfm_stdin_wants_a_reading(notation));
+                return from_stdin(Err(anyhow::anyhow!(
+                    quarb_open::usfm_stdin_wants_a_reading(notation)
+                )));
             }
-            let adapter =
-                AtrepAdapter::parse_str(text, Path::new(".")).context("parsing atrep document")?;
+            let adapter = from_stdin(
+                AtrepAdapter::parse_str(text, Path::new(".")).context("parsing atrep document"),
+            )?;
             run(query, &adapter, |n| adapter.locator(n), kaiv, ctx, oc)
         }
         ext if quarb_tree_sitter::supported(ext) => {
-            let adapter = quarb_tree_sitter::TreeSitterAdapter::parse(text, ext)
-                .map_err(|e| anyhow::anyhow!("parsing {ext} source: {e}"))?;
+            let adapter = from_stdin(
+                quarb_tree_sitter::TreeSitterAdapter::parse(text, ext)
+                    .map_err(|e| anyhow::anyhow!("parsing {ext} source: {e}")),
+            )?;
             run(query, &adapter, |n| adapter.locator(n), kaiv, ctx, oc)
         }
         other => anyhow::bail!(
@@ -3823,7 +4416,7 @@ fn pushdown_off(cli: &Cli) -> Option<&'static str> {
     } else if cli.kaiv {
         Some("--kaiv")
     } else if layer_switch(cli) {
-        Some("--prov")
+        Some(layer_option(cli))
     } else if cli.expand || cli.expand_1 {
         Some("--expand")
     } else if cli.save.is_some() {
@@ -3832,372 +4425,6 @@ fn pushdown_off(cli: &Cli) -> Option<&'static str> {
         Some("--resident")
     } else {
         None
-    }
-}
-
-/// Whether a plan's column-type assumptions hold in the driver's
-/// catalog. SQLite and MySQL coerce a mixed comparison by rules of
-/// their own, Quarb compares by value: a plan that compares a
-/// column with a number is the scan's only on a numeric column,
-/// and one that compares it with text only on a column that is
-/// not. A catalog that cannot be read answers no, and the query
-/// scans.
-#[cfg(feature = "adapters")]
-fn column_types_hold(
-    site: &str,
-    types: &quarb_sql::ColumnTypes,
-    keyed_by: Option<&(quarb_sql::Refusal, String)>,
-    catalog: impl FnOnce() -> anyhow::Result<Vec<quarb_sql::ColumnFact>>,
-) -> bool {
-    if types.is_empty() {
-        return true;
-    }
-    let read = catalog();
-    let unmet = match &read {
-        Ok(c) => types.unmet(c),
-        Err(_) => types
-            .asked()
-            .iter()
-            .chain(&types.text)
-            .chain(&types.json)
-            .chain(&types.unread)
-            .cloned()
-            .collect(),
-    };
-    // A column the query names and no table read has, under a count
-    // whose statement reads no column: the database would answer
-    // the count and say nothing of the name, where the scan tells
-    // of it (`/employees/*::nosuch @| count` was `SELECT COUNT(*)
-    // FROM employees`, 7 and no word).
-    if let Ok(c) = &read {
-        let unlisted = types.unlisted(c);
-        if !unlisted.is_empty() {
-            note_info(
-                quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                site,
-                format!(
-                    "the query names {}, which the catalog does not list and the count's \
-                     statement would not read; scanning",
-                    unlisted.join(", ")
-                ),
-            );
-            return false;
-        }
-    }
-    if !unmet.is_empty() {
-        // a prefilter the types decline is not used: the note that
-        // told of it is taken back, so the account says one thing
-        if site == "prefilter" {
-            NOTES.with(|n| {
-                let mut n = n.borrow_mut();
-                if n.last()
-                    .is_some_and(|d| d.code == PUSHED && d.site == "prefilter")
-                {
-                    n.pop();
-                }
-            });
-        }
-        // A catalog that could not be read is told as that. It was
-        // told as a type that does not hold, "the comparison on a
-        // would follow the column's type", of a server that had
-        // refused the connection.
-        if let Err(e) = &read {
-            note_info(
-                quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                site,
-                format!("the column types could not be read ({e:#}); scanning"),
-            );
-            return false;
-        }
-        // A sort, a fold or a distinct count by a column that is not
-        // numeric is told under its own word: the database would run
-        // it, by its collation. To the engine a text keys as it is
-        // written (the rule of 2026-11-29), so what differs is the
-        // collation alone. (The lines said that two texts that read
-        // as one number are one key to the engine, which they were
-        // until that rule.)
-        match keyed_by.filter(|(_, column)| unmet.contains(column)) {
-            Some((word, column)) => {
-                let reason = match word {
-                    quarb_sql::Refusal::Sort => "ORDER BY collations differ per engine".to_string(),
-                    quarb_sql::Refusal::Fold => format!(
-                        "a fold by {column}, which is no numeric column: GROUP BY keys a \
-                         text by the column's collation, the engine by the text as it is \
-                         written"
-                    ),
-                    _ => format!(
-                        "a count of the distinct values of {column}, which is no numeric \
-                         column: DISTINCT tells two texts apart by the column's collation, \
-                         the engine by the texts as they are written"
-                    ),
-                };
-                if let Some(code) = word.code() {
-                    note_info(code, site, format!("{reason}; scanning"));
-                }
-            }
-            None => {
-                // Two text columns compared where the database would
-                // compare them under their collation are told as
-                // that. (They were told as "would follow the column's
-                // type where the scan follows the value", which is
-                // said of a number read from a text column.)
-                let collated = match &read {
-                    Ok(catalog) => types.collated_texts(catalog),
-                    Err(_) => Vec::new(),
-                };
-                for (a, b) in &collated {
-                    note_info(
-                        quarb::diagnostic::TYPE_NOT_PUSHED,
-                        site,
-                        format!(
-                            "a comparison of {a} with {b}, two text columns: the database \
-                             compares them by their collation, which has its own order and \
-                             may fold case and accents, the engine by the texts as they are \
-                             written; scanning"
-                        ),
-                    );
-                }
-                let unmet: Vec<String> = unmet
-                    .iter()
-                    .filter(|c| !collated.iter().any(|(a, b)| a == *c || b == *c))
-                    .cloned()
-                    .collect();
-                if unmet.is_empty() {
-                    return false;
-                }
-                // named by what the query holds: a column no
-                // computation and no reducer assumed was compared
-                let among = |list: &[String]| unmet.iter().any(|c| list.contains(c));
-                let (computed, reduced) = (among(&types.computed), among(&types.reduced));
-                let compared = unmet
-                    .iter()
-                    .any(|c| !types.computed.contains(c) && !types.reduced.contains(c));
-                let mut words: Vec<&str> = Vec::new();
-                if compared || !(computed || reduced) {
-                    words.push("comparison");
-                }
-                if computed {
-                    words.push("computation");
-                }
-                if reduced {
-                    words.push("reducer");
-                }
-                let constructs = match words.as_slice() {
-                    [a] => a.to_string(),
-                    [a, b] => format!("{a} or {b}"),
-                    _ => "comparison, computation or reducer".to_string(),
-                };
-                note_info(
-                    quarb::diagnostic::TYPE_NOT_PUSHED,
-                    site,
-                    format!(
-                        "the {constructs} on {} would follow the column's type where the \
-                         scan follows the value; scanning",
-                        unmet.join(", ")
-                    ),
-                )
-            }
-        }
-    }
-    unmet.is_empty()
-}
-
-/// A mount's `crosslinks=` names references by their labels, and a
-/// label no reference carries is refused where the adapter holds
-/// them. A query pushed whole opens no adapter, so its labels were
-/// not looked at and a misspelled one passed in silence
-/// (`shop.db?crosslinks=ordr` with a count answered the count).
-/// Where the option is given and a whole plan is about to answer,
-/// the labels are held against the catalog first: `hold` opens the
-/// source and holds them, and its refusal ends the run as the
-/// scan's would.
-#[cfg(feature = "adapters")]
-fn crosslinks_named(
-    ctx: &SourceCtx,
-    shown: &str,
-    hold: impl FnOnce() -> anyhow::Result<Result<(), String>>,
-) -> anyhow::Result<()> {
-    if ctx.crosslinks().is_empty() {
-        return Ok(());
-    }
-    hold()?.map_err(|e| anyhow::anyhow!("{shown}: {e}"))
-}
-
-/// Whether a plan compares two columns for a source whose catalog is
-/// not asked, and so cannot be used; told once, under
-/// TYPE_NOT_PUSHED. The engine compares two values by what they
-/// read as and SQL by their types, which agree where both columns
-/// are numeric: a typed database runs two text columns against each
-/// other without complaint, so nothing but the catalog can say.
-#[cfg(feature = "adapters")]
-fn columns_compared_unchecked(site: &str, types: &quarb_sql::ColumnTypes) -> bool {
-    if !types.columns_compared {
-        return false;
-    }
-    if site == "prefilter" {
-        NOTES.with(|n| {
-            let mut n = n.borrow_mut();
-            if n.last()
-                .is_some_and(|d| d.code == PUSHED && d.site == "prefilter")
-            {
-                n.pop();
-            }
-        });
-    }
-    note_info(
-        quarb::diagnostic::TYPE_NOT_PUSHED,
-        site,
-        "a comparison of two columns is pushed where both are numeric, and this source's \
-         column types are not checked before a plan runs (SQLite's, MySQL's, PostgreSQL's \
-         and DuckDB's are); scanning"
-            .to_string(),
-    );
-    true
-}
-
-/// The partial-pushdown plan (a WHERE for one table's fetch), with
-/// --diagnostics=info commentary. Tried only after full pushdown
-/// refused. `keyed_steps` for an adapter that reads steps by key,
-/// where crosslinks and resolutions keep the prefilter.
-#[cfg(feature = "adapters")]
-fn partial_plan_with(
-    cli: &Cli,
-    query: &str,
-    dialect: Option<quarb_sql::Dialect>,
-    keyed_steps: bool,
-) -> Option<quarb_sql::Partial> {
-    // Where provenance is asked (`--kaiv`, `--prov`) the whole plan
-    // does not run: its rows come back with no node behind them. The
-    // prefilter does, on every store: its rows come back as nodes,
-    // and every value read from them keeps its origin (the user's
-    // ruling D17: "a pushed filter needs no sentence"). An entry
-    // names a row as the plain run names it. On a store that reads
-    // steps by key that is the scan's name: SQLite names a row by
-    // its own row id, and the stores built on
-    // `RelationalModel::lazy_where` (DuckDB, PostgreSQL, MySQL, SQL
-    // Server, Oracle) filter the listing of a table whose rows a
-    // single-column key names and read any other table whole
-    // (`note_read_whole`). On BigQuery and Athena, whose one fetch
-    // of a table is the filtered one, a row of a table with no
-    // single key column is named by its place among the rows the
-    // filter kept, under the layer as in the plain run (the user's
-    // rulings AS120 (a) and AS137: the layer keeps the plan and
-    // prints the name the plain run prints, and nothing is read
-    // that the plain run does not read). Until 0.78 `--kaiv` turned
-    // the prefilter off with the plan, and the export read the
-    // whole table; the two warehouses read the whole table under
-    // the layer until AS137.
-    if !matches!(pushdown_off(cli), None | Some("--kaiv" | "--prov")) {
-        return None;
-    }
-    let plan = if keyed_steps {
-        quarb_sql::partial_pushdown_keyed(query, dialect)
-    } else {
-        quarb_sql::partial_pushdown_explained(query, dialect)
-    };
-    match plan {
-        Ok(p) => {
-            note_info(
-                PUSHED,
-                "prefilter",
-                format!(
-                    "partial pushdown: WHERE {} on {}; the rest scans the filtered set",
-                    p.where_sql, p.table
-                ),
-            );
-            Some(p)
-        }
-        Err(e) => {
-            note_not_pushed("prefilter", &e, None);
-            None
-        }
-    }
-}
-
-/// The account of a prefilter the adapter declined: a table whose
-/// rows are named by their place in the whole table (it declares no
-/// key, or a key of several columns) is read whole on a store whose
-/// filtered listing would number the rows it kept, so that a row has
-/// one name whichever way it was fetched. The note that told of the
-/// prefilter is taken back, and the reason stands under the code of
-/// a condition whose filtering what follows would see, in a plain
-/// run and where provenance is asked alike. Until 0.78 the account
-/// said "partial pushdown: WHERE …; the rest scans the filtered set"
-/// of such a table.
-#[cfg(feature = "adapters")]
-fn note_read_whole(table: &str, key_columns: usize) {
-    NOTES.with(|n| {
-        let mut n = n.borrow_mut();
-        if let Some(i) = n
-            .iter()
-            .rposition(|d| d.code == PUSHED && d.site == "prefilter")
-        {
-            n.remove(i);
-        }
-    });
-    let key = if key_columns == 0 {
-        format!("{table} has no key")
-    } else {
-        format!("the key of {table} has {key_columns} columns")
-    };
-    note_info(
-        quarb::diagnostic::CONDITION_NOT_PUSHED,
-        "prefilter",
-        format!(
-            "the condition on {table} is not sent ahead: {key}, so its rows are named by \
-             their place in the whole table; scanning"
-        ),
-    );
-}
-
-/// The planner's account of a part it did not hand to the source:
-/// the reason under its word's code (`SORT_NOT_PUSHED`; ruling
-/// 2026-11-17, one word per reason). Three refusals tell nothing: a
-/// partial plan with no leading condition (nothing was there to
-/// push), a partial plan refused for the reason the whole plan was
-/// just told under, and a query the planner could not parse (it
-/// reads with the engine's own parser, and the engine's error says
-/// it once).
-///
-/// A line closes on what the run does instead. Where the query keeps
-/// a head of the context right after its last step (`head`, the
-/// engine's own account: [`quarb::kept_prefix`]) the engine answers
-/// it and asks the source for that many rows with the step, and the
-/// line says so: it said "scanning" of `/rows/* @| [..3]`, which
-/// reads three rows of the table and no more (lang's finding, the
-/// manual's review).
-#[cfg(feature = "adapters")]
-fn note_not_pushed(site: &str, e: &quarb_sql::SqlError, head: Option<usize>) {
-    let closing = match head {
-        Some(1) => "the engine answers it, asking the source for the first row".to_string(),
-        Some(n) => format!("the engine answers it, asking the source for the first {n} rows"),
-        None => "scanning".to_string(),
-    };
-    match e.not_pushed() {
-        Some((word, reason)) => {
-            if let Some(code) = word.code() {
-                let message = format!("{reason}; {closing}");
-                // the partial plan refused for the whole plan's own
-                // reason says nothing new
-                let said = NOTES.with(|n| {
-                    n.borrow()
-                        .last()
-                        .is_some_and(|d| d.code == code && d.message == message)
-                });
-                if !said {
-                    note_info(code, site, message);
-                }
-            }
-        }
-        None if matches!(
-            e,
-            quarb_sql::SqlError::Syntax(_) | quarb_sql::SqlError::Query(_)
-        ) => {}
-        None => note_info(
-            quarb::diagnostic::OPERATOR_NOT_PUSHED,
-            site,
-            format!("{e}; {closing}"),
-        ),
     }
 }
 
@@ -4218,308 +4445,15 @@ fn target_grafts_json2(cli: &Cli) -> bool {
         })
 }
 
-/// One relational source as `execute` drives it (the review of
-/// 2026-11-23, front ends R5: the eight doors were written out one
-/// after another, some seventy lines each and alike, so a change to
-/// the ladder was made eight times and a door left out of one was not
-/// seen for six weeks). The ladder is one, [`run_sql_source`]; a
-/// source says what differs: its adapter, the dialect its plans are
-/// written in, what it checks before a plan runs, and how a plan is
-/// run.
-#[cfg(feature = "adapters")]
-trait SqlSource {
-    type Adapter: AstAdapter;
-    /// The connection a plan's questions go over, held for the length
-    /// of the plan (a `PlanDoor`); `()` for a source that is asked
-    /// nothing but its statement.
-    type Plan;
-
-    /// What the door does with a plan beyond running its statement.
-    const KIND: Door;
-    /// The dialect a plan is written in.
-    const DIALECT: Option<quarb_sql::Dialect>;
-    /// The adapter reads steps by key, so crosslinks and resolutions
-    /// are safe beside a prefilter (`partial_plan_with`'s `keyed`).
-    const KEYED: bool;
-    /// The source as a message names it: "the database", or a file's
-    /// path.
-    fn shown(&self) -> String;
-    /// The target as `--kaiv` records it.
-    fn target(&self) -> String;
-    /// What must hold before a scan is opened, checked ahead of the
-    /// prefilter's account (the declared references' file).
-    fn scan_ready(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-    fn connect(&self) -> anyhow::Result<Self::Adapter>;
-    /// The adapter with one table's fetch filtered by a WHERE clause.
-    fn connect_filtered(&self, table: &str, where_sql: &str) -> anyhow::Result<Self::Adapter>;
-    fn hold_crosslinks(adapter: &mut Self::Adapter, labels: &[String]) -> Result<(), String>;
-    fn prefetch(adapter: &Self::Adapter, table: &str) -> Result<(), String>;
-    /// Whether the adapter declines the filter set for `table` and
-    /// reads the table whole, with the number of columns of the
-    /// table's declared key (`RelationalModel::declines_filter`).
-    fn declines_filter(adapter: &Self::Adapter, table: &str) -> Option<usize>;
-    fn locator(adapter: &Self::Adapter, node: NodeId) -> String;
-
-    /// Open the connection a plan's questions go over.
-    fn open_plan(&self) -> anyhow::Result<Self::Plan>;
-    /// The catalog a plan's column types are held against, where the
-    /// door checks them ([`Door::catalog`]).
-    fn column_catalog(
-        door: &Self::Plan,
-        tables: &[&str],
-        numeric: &[String],
-    ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>>;
-    /// Whether the door asks its catalog's slow questions beside the
-    /// plan's statement: a plan is then held against
-    /// [`column_catalog_ahead`](Self::column_catalog_ahead) before
-    /// its statement runs and against the whole catalog after it,
-    /// before its rows are used. (SQLite: whether a numeric column
-    /// holds a text is a read of the table.)
-    const ASKS_AHEAD: bool = false;
-    /// The catalog as the door has it before its slow questions are
-    /// answered, each taken as answered well; the whole catalog where
-    /// the door has no such question.
-    fn column_catalog_ahead(
-        door: &Self::Plan,
-        tables: &[&str],
-        numeric: &[String],
-    ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>> {
-        Self::column_catalog(door, tables, numeric)
-    }
-    /// Whether a statement answers a row: a question a plan's door is
-    /// asked before the plan runs ([`json_keys_found`]). `None` for a
-    /// door that is asked nothing but its statement.
-    fn any_row(_door: &Self::Plan, _sql: &str) -> Option<anyhow::Result<bool>> {
-        None
-    }
-    /// Run a whole plan: its rows, or why its answer is not taken.
-    fn run_plan(&self, door: &PlanOf<'_, Self>, plan: &quarb_sql::Pushdown) -> anyhow::Result<Ran>;
-}
-
-/// What a whole plan answered.
-#[cfg(feature = "adapters")]
-enum Ran {
-    /// The column names and the rows.
-    Rows(Vec<String>, Vec<Vec<Value>>),
-    /// The statement ran and its answer is the scan's to give: the
-    /// note's text.
-    NotTaken(String),
-}
-
-/// A plan's connection, opened at the first question asked of it
-/// and held for the rest (the review of 2026-11-23, adapters R4): the
-/// catalog the plan's column types are held against, the forms of
-/// its float sums, the statement itself, and the prefilter's catalog
-/// where the plan did not run. (Each question connected again: three
-/// connections and two reads of the whole catalog for one pushed sum
-/// on PostgreSQL.) A door that could not be opened is tried again by
-/// the next question, which tells the error as its own.
-#[cfg(feature = "adapters")]
-struct PlanOf<'a, S: SqlSource + ?Sized> {
-    source: &'a S,
-    door: std::cell::OnceCell<S::Plan>,
-}
-
-#[cfg(feature = "adapters")]
-impl<'a, S: SqlSource + ?Sized> PlanOf<'a, S> {
-    fn new(source: &'a S) -> Self {
-        PlanOf {
-            source,
-            door: std::cell::OnceCell::new(),
-        }
-    }
-
-    fn get(&self) -> anyhow::Result<&S::Plan> {
-        if self.door.get().is_none() {
-            let opened = self.source.open_plan()?;
-            let _ = self.door.set(opened);
-        }
-        Ok(self.door.get().expect("the door was just opened"))
-    }
-}
-
-/// The table and the columns a plan's JOIN binds the joined side by,
-/// as the doors take them.
-#[cfg(feature = "adapters")]
-fn join_of(plan: &quarb_sql::Pushdown) -> Option<(&str, &[String])> {
-    plan.join_left
-        .as_ref()
-        .map(|(t, c)| (t.as_str(), c.as_slice()))
-}
-
-/// A plan's fold in its text form, where the catalog says the fold's
-/// key, and nothing else the plan assumes, is no numeric column: the
-/// statement grouped under the binary collation with the key among
-/// its columns, and the plan held to its other assumptions alone.
-/// `None` where the plan has no such fold, where the key is numeric
-/// (the plan runs as it is), and where another assumption fails (the
-/// plan is told of as it always was).
-#[cfg(feature = "adapters")]
-fn text_fold_plan(
-    plan: &quarb_sql::Pushdown,
-    catalog: impl FnOnce(&[&str], &[String]) -> anyhow::Result<Vec<quarb_sql::ColumnFact>>,
-) -> Option<(quarb_sql::Pushdown, quarb_sql::TextFold)> {
-    let fold = plan.text_fold.as_ref()?;
-    let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
-    let facts = catalog(&tables, &plan.column_types.asked()).ok()?;
-    if plan.column_types.unmet(&facts) != [fold.column.clone()] {
-        return None;
-    }
-    let mut text = plan.clone();
-    text.sql = fold.sql.clone();
-    text.column_types.numeric.retain(|c| *c != fold.column);
-    text.keyed_by = None;
-    text.text_fold = None;
-    Some((text, fold.clone()))
-}
-
-/// A plan's count of distinct values held to a text column: where
-/// the catalog says the count's column, and nothing else the plan
-/// assumes, is no numeric column and is a text the database compares
-/// exactly, the same statement answers what the scan answers, a text
-/// being told apart by what is written on both sides. `None` where
-/// the plan has no such count, where the column is numeric (the plan
-/// runs as it is), where the database compares its text by a
-/// collation, and where another assumption fails (the plan is told
-/// of as it always was).
-#[cfg(feature = "adapters")]
-fn text_unique_plan(
-    plan: &quarb_sql::Pushdown,
-    catalog: impl FnOnce(&[&str], &[String]) -> anyhow::Result<Vec<quarb_sql::ColumnFact>>,
-) -> Option<(quarb_sql::Pushdown, String)> {
-    let column = plan.text_unique.as_ref()?;
-    let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
-    let facts = catalog(&tables, &plan.column_types.asked()).ok()?;
-    if plan.column_types.unmet(&facts) != [column.clone()] {
-        return None;
-    }
-    let mut text = plan.clone();
-    text.column_types.numeric.retain(|c| c != column);
-    text.column_types.text.push(column.clone());
-    if !text.column_types.unmet(&facts).is_empty() {
-        return None;
-    }
-    text.keyed_by = None;
-    text.text_unique = None;
-    Some((text, column.clone()))
-}
-
-/// What a plan keyed by a text column cannot say (the user's ruling
-/// of 2026-11-29, relayed by lang: push, and say so): the engine
-/// tells where the texts a command tells apart write numbers
-/// (NUMBERS_AS_TEXT), and a statement the database answered read no
-/// value to judge. One line, beside the statement's own.
-#[cfg(feature = "adapters")]
-fn note_text_key(column: &str) {
-    note_info(
-        PUSHED,
-        "query",
-        format!(
-            "the plan is keyed by {column}, which is no numeric column, and reads no value: \
-             where its texts write numbers the scan says so (NUMBERS_AS_TEXT) and a plan \
-             cannot; '--no-pushdown' scans"
-        ),
-    );
-}
-
-/// Whether every JSON key a plan tests as a property is in some row
-/// the plan would read; where one is in none the plan is not the
-/// scan's, and the reason is told under CONDITION_NOT_PUSHED.
-///
-/// A JSON value declares nothing, so its names are judged by the run:
-/// a property that no node read has is told when the run ends
-/// (UNKNOWN_PROPERTY; spec: Names that are not there). A statement
-/// reads no node. A condition on a misspelled key that the database
-/// answered whole found nothing and said nothing
-/// (`/orders/*[/payload::citty = "Lyon"]` on SQLite, where
-/// `--no-pushdown` told of the name: the articles' review of
-/// 2026-11-26, A24), and a prefilter that keeps the rows with the key
-/// left the scan no row to judge it by (`[/payload::citty]`).
-///
-/// So the door is asked first, one row at most a question
-/// ([`quarb_sql::json_key_questions`]): is the key in any row, of
-/// those the query's other leading conditions keep? Where it is in
-/// none and some row has the node the key is read on, the conditions
-/// on JSON stay with the engine (the caller plans again with no
-/// dialect): it reads the rows under the other conditions and tells
-/// the name with its count and its list, as the scan does. Where no
-/// row has that node either, nothing is read on either road and
-/// nothing is to tell: the plan runs. A door that cannot be asked,
-/// and a question that fails, leave the plan as it was.
-#[cfg(feature = "adapters")]
-fn json_keys_found<S: SqlSource>(
-    door: &PlanOf<'_, S>,
-    query: &str,
-    site: &str,
-    table: &str,
-    keys: &[(String, Vec<String>)],
-) -> bool {
-    let Some(dialect) = S::DIALECT else {
-        return true;
-    };
-    if keys.is_empty() {
-        return true;
-    }
-    // the rows the scan reads where the database takes no condition
-    // on JSON: those its other leading conditions keep
-    let narrowed = if S::KEYED {
-        quarb_sql::partial_pushdown_keyed(query, None)
-    } else {
-        quarb_sql::partial_pushdown_explained(query, None)
-    }
-    .ok()
-    .filter(|p| p.table == table)
-    .map(|p| p.where_sql);
-    for (column, path) in keys {
-        let Some((has_key, has_node)) =
-            quarb_sql::json_key_questions(dialect, table, column, path, narrowed.as_deref())
-        else {
-            continue;
-        };
-        let Ok(door) = door.get() else {
-            return true;
-        };
-        let ask = |sql: &str| S::any_row(door, sql).and_then(Result::ok);
-        if ask(&has_key) != Some(false) || ask(&has_node) != Some(true) {
-            continue;
-        }
-        let Some((key, owner)) = path.split_last() else {
-            continue;
-        };
-        let at: Vec<&str> = std::iter::once(column.as_str())
-            .chain(owner.iter().map(String::as_str))
-            .collect();
-        // the prefilter that was just told of is not the one that runs
-        if site == "prefilter" {
-            NOTES.with(|n| {
-                let mut n = n.borrow_mut();
-                if n.last()
-                    .is_some_and(|d| d.code == PUSHED && d.site == "prefilter")
-                {
-                    n.pop();
-                }
-            });
-        }
-        note_info(
-            quarb::diagnostic::CONDITION_NOT_PUSHED,
-            site,
-            format!(
-                "no row the plan would read has the key '{key}' under /{}, and a name that is \
-                 nowhere is the run's to tell: the conditions on JSON stay with the engine; \
-                 scanning",
-                at.join("/")
-            ),
-        );
-        return false;
-    }
-    true
-}
-
-/// The ladder of a relational source: the whole plan where the query
-/// has one and the door's checks hold, else the leading conditions
-/// ahead of a scan, else the scan.
+/// One relational source as `execute` drives it: the ladder is the
+/// opener's ([`quarb_open::ladder::climb`]: the whole plan where the
+/// query has one and the door's checks hold, else the leading
+/// conditions ahead of a scan, else the scan), and the tool prints
+/// what it answers. A whole plan's values go out as the engine's
+/// would; a scan's adapter is run as any relational source is. The
+/// ladder's account joins the tool's notes in front of either. (The
+/// ladder stood here and printed as it went, so nothing but the tool
+/// could ask it: `SQL-OPTIMIZATION.md`, section 7, item 6.)
 #[cfg(feature = "adapters")]
 fn run_sql_source<S: SqlSource>(
     source: &S,
@@ -4528,824 +4462,50 @@ fn run_sql_source<S: SqlSource>(
     ctx: &SourceCtx,
     oc: &OutputCtx,
 ) -> anyhow::Result<()> {
-    let door = PlanOf::new(source);
-    // A plan's column types against the door's catalog: the one the
-    // door has before its slow questions are answered (`ahead`), or
-    // the whole of it.
-    let types_hold = |plan: &quarb_sql::Pushdown, ahead: bool| {
-        !S::KIND.catalog
-            || column_types_hold("query", &plan.column_types, plan.keyed_by.as_ref(), || {
-                let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
-                let numeric = &plan.column_types.asked();
-                if ahead {
-                    S::column_catalog_ahead(door.get()?, &tables, numeric)
-                } else {
-                    S::column_catalog(door.get()?, &tables, numeric)
-                }
-            })
+    // (the source as the command line writes it: where it does not
+    // open, the mount is named so)
+    let written = cli.paths.first().map_or(Path::new(""), PathBuf::as_path);
+    let opts = quarb_open::ladder::Opts {
+        off: pushdown_off(cli),
+        grafts_json2: target_grafts_json2(cli),
+        debug: DEBUG_NOTES.with(|d| d.get()),
     };
-    // The dialect the plans are written in: the source's, until a
-    // JSON key that a plan tests is found in no row the plan would
-    // read ([`json_keys_found`]); from there none, and the conditions
-    // on JSON stay with the engine.
-    let dialect = std::cell::Cell::new(S::DIALECT);
-    // A fold by a key the catalog says is no numeric column runs in
-    // its text form, and its keys are held apart when the rows are
-    // in ([`quarb_sql::TextFold`]).
-    // A count of the distinct values of a text the database compares
-    // exactly runs as it is, the column held to that
-    // ([`text_unique_plan`]). `text_key` is the column either form
-    // is keyed by, for the line that says what such a plan cannot.
-    let text_key = std::cell::RefCell::new(None::<String>);
-    let planned = pushdown_plan(cli, query, dialect.get(), S::KIND).map(|plan| {
-        let text = S::KIND
-            .catalog
-            .then(|| {
-                text_fold_plan(&plan, |tables, numeric| {
-                    S::column_catalog_ahead(door.get()?, tables, numeric)
-                })
-            })
-            .flatten();
-        if let Some((text_plan, fold)) = text {
-            *text_key.borrow_mut() = Some(fold.column.clone());
-            return (text_plan, Some(fold));
-        }
-        let counted = S::KIND
-            .catalog
-            .then(|| {
-                text_unique_plan(&plan, |tables, numeric| {
-                    S::column_catalog_ahead(door.get()?, tables, numeric)
-                })
-            })
-            .flatten();
-        match counted {
-            Some((text_plan, column)) => {
-                *text_key.borrow_mut() = Some(column);
-                (text_plan, None)
+    let climbed =
+        quarb_open::ladder::climb(source, &opts, query, ctx, &written.display().to_string());
+    for told in quarb_open::ladder::take_account() {
+        note(told);
+    }
+    match climbed? {
+        Climbed::Answered { values, told_after } => {
+            print_raw(values, oc)?;
+            for told in told_after {
+                note(told);
             }
-            None => (plan, None),
+            Ok(())
         }
-    });
-    // What the plan takes of its columns is held against the catalog,
-    // and then a JSON key it tests against the rows.
-    let held = planned
-        .filter(|(plan, _)| types_hold(plan, S::ASKS_AHEAD))
-        .filter(|(plan, _)| {
-            let found = json_keys_found(
-                &door,
+        Climbed::Scan(adapter) => {
+            let target = written_source(cli);
+            run_relational(
+                adapter,
+                cli.no_graft,
                 query,
-                "query",
-                &plan.tables[0],
-                &plan.column_types.json_keys,
-            );
-            if !found {
-                dialect.set(None);
-            }
-            found
-        });
-    if let Some((plan, text_fold)) = held {
-        crosslinks_named(ctx, &source.shown(), || {
-            let mut a = source.connect()?;
-            Ok(S::hold_crosslinks(&mut a, &ctx.crosslinks()))
-        })?;
-        match source.run_plan(&door, &plan) {
-            // A fold by a text key: every group is a group of the
-            // scan's where no two of the keys that came back are one
-            // key to the engine. Where two are, the rows are dropped
-            // and the query scans.
-            Ok(Ran::Rows(mut cols, mut rows))
-                if text_fold.is_some() && (!S::ASKS_AHEAD || types_hold(&plan, false)) =>
-            {
-                let fold = text_fold.as_ref().expect("checked by the guard");
-                match quarb::Value::first_keys_that_meet(
-                    rows.iter().filter_map(|row| row.get(fold.key_at)),
-                ) {
-                    Some((a, b)) => {
-                        // the statement that ran is not the answer's
-                        quarb_relational::take_executed();
-                        note_info(
-                            quarb::diagnostic::FOLD_NOT_PUSHED,
-                            "query",
-                            format!(
-                                "a fold by {}: the keys {} and {} are one key to the engine \
-                                 and two to GROUP BY; scanning",
-                                fold.column,
-                                rows[a][fold.key_at].to_quarb(),
-                                rows[b][fold.key_at].to_quarb(),
-                            ),
-                        );
-                    }
-                    None => {
-                        if fold.hidden {
-                            cols.remove(fold.key_at);
-                            for row in &mut rows {
-                                row.remove(fold.key_at);
-                            }
-                        }
-                        print_raw(&cols, rows, plan.record, plan.properties, oc)?;
-                        note_text_key(&fold.column);
-                        return Ok(());
-                    }
-                }
-            }
-            // A door that asked beside the statement has its answers
-            // now, and the plan is held against the whole catalog
-            // before its rows are used: what was held before the
-            // statement ran, where the door asks first. A column that
-            // does hold a text is told as it always was, the rows are
-            // dropped and the query scans.
-            Ok(Ran::Rows(cols, rows)) if !S::ASKS_AHEAD || types_hold(&plan, false) => {
-                print_raw(&cols, rows, plan.record, plan.properties, oc)?;
-                if let Some(column) = text_key.borrow().as_deref() {
-                    note_text_key(column);
-                }
-                return Ok(());
-            }
-            Ok(Ran::Rows(..)) => {}
-            Ok(Ran::NotTaken(why)) => {
-                note_info(quarb::diagnostic::STATEMENT_NOT_PUSHED, "query", why);
-            }
-            Err(e) => {
-                // The plan can fail catalog-side checks (e.g. the
-                // witness-JOIN uniqueness obligation): fall back to
-                // the scan, but never silently under --diagnostics=info.
-                note_info(
-                    quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                    "query",
-                    format!(
-                        "the plan was not executed ({e}); scanning — the plan: {}",
-                        plan.sql
-                    ),
-                );
-            }
-        }
-    }
-    source.scan_ready()?;
-    // The leading conditions the database can take go ahead of the
-    // scan. A door that checks its catalog holds the prefilter's
-    // column types against it; one that does not takes no prefilter
-    // that compares two columns.
-    let prefilter_holds = |pl: &quarb_sql::Partial| {
-        if S::KIND.catalog {
-            column_types_hold("prefilter", &pl.column_types, None, || {
-                S::column_catalog(door.get()?, &[pl.table.as_str()], &pl.column_types.asked())
-            })
-        } else {
-            !columns_compared_unchecked("prefilter", &pl.column_types)
-        }
-    };
-    let prefilter = partial_plan_with(cli, query, dialect.get(), S::KEYED)
-        .filter(|pl| prefilter_holds(pl))
-        .and_then(|pl| {
-            // a prefilter that keeps the rows with a key no row has
-            // gives way to the one of the query's other conditions
-            if json_keys_found(
-                &door,
-                query,
-                "prefilter",
-                &pl.table,
-                &pl.column_types.json_keys,
-            ) {
-                Some(pl)
-            } else {
-                partial_plan_with(cli, query, None, S::KEYED).filter(|pl| prefilter_holds(pl))
-            }
-        });
-    // the plan's door is shut before the scan opens its own
-    drop(door);
-    let adapter = match prefilter {
-        Some(pl) => {
-            let a = source.connect_filtered(&pl.table, &pl.where_sql)?;
-            match S::prefetch(&a, &pl.table) {
-                Ok(()) => {
-                    if let Some(key_columns) = S::declines_filter(&a, &pl.table) {
-                        note_read_whole(&pl.table, key_columns);
-                    }
-                    a
-                }
-                Err(e) => {
-                    note_info(
-                        quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                        "prefilter",
-                        format!("the prefilter was rejected ({e}); scanning"),
-                    );
-                    source.connect()?
-                }
-            }
-        }
-        None => source.connect()?,
-    };
-    // the mount's `crosslinks=`, written in the target's query
-    // string: the references of these labels held in memory
-    let mut adapter = adapter;
-    S::hold_crosslinks(&mut adapter, &ctx.crosslinks())
-        .map_err(|e| anyhow::anyhow!("{}: {e}", source.shown()))?;
-    let target = source.target();
-    run_relational(
-        adapter,
-        cli.no_graft,
-        query,
-        |a, n| S::locator(a, n),
-        told_sources(cli, query, target.as_str()),
-        ctx,
-        oc,
-    )
-}
-
-/// The three things every relational adapter does under its own
-/// name.
-#[cfg(feature = "adapters")]
-macro_rules! sql_adapter_methods {
-    () => {
-        fn hold_crosslinks(adapter: &mut Self::Adapter, labels: &[String]) -> Result<(), String> {
-            adapter.hold_crosslinks(labels)
-        }
-        fn prefetch(adapter: &Self::Adapter, table: &str) -> Result<(), String> {
-            adapter.prefetch(table)
-        }
-        fn declines_filter(adapter: &Self::Adapter, table: &str) -> Option<usize> {
-            adapter.declines_filter(table)
-        }
-        fn locator(adapter: &Self::Adapter, node: NodeId) -> String {
-            adapter.locator(node)
-        }
-    };
-}
-
-/// A server that is asked nothing before its statement
-/// ([`Door::PLAIN`]): the plan's statement with the FROM table's key
-/// for its order, and no connection held between questions.
-#[cfg(feature = "adapters")]
-macro_rules! plain_sql_source {
-    ($source:ident, $adapter:ty, $krate:ident, $dialect:expr, $keyed:expr, $connecting:literal) => {
-        #[cfg(feature = "adapters")]
-        struct $source<'a>(&'a str);
-
-        #[cfg(feature = "adapters")]
-        impl SqlSource for $source<'_> {
-            type Adapter = $adapter;
-            type Plan = ();
-            const KIND: Door = Door::PLAIN;
-            const DIALECT: Option<quarb_sql::Dialect> = $dialect;
-            const KEYED: bool = $keyed;
-            fn shown(&self) -> String {
-                "the database".to_string()
-            }
-            fn target(&self) -> String {
-                self.0.to_string()
-            }
-            fn connect(&self) -> anyhow::Result<Self::Adapter> {
-                <$adapter>::connect(self.0).context($connecting)
-            }
-            fn connect_filtered(
-                &self,
-                table: &str,
-                where_sql: &str,
-            ) -> anyhow::Result<Self::Adapter> {
-                <$adapter>::connect_filtered(self.0, table, where_sql).context($connecting)
-            }
-            sql_adapter_methods!();
-            fn open_plan(&self) -> anyhow::Result<()> {
-                Ok(())
-            }
-            fn column_catalog(
-                _door: &(),
-                _tables: &[&str],
-                _numeric: &[String],
-            ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>> {
-                // (never asked: the door checks no catalog)
-                Ok(Vec::new())
-            }
-            fn run_plan(
-                &self,
-                _door: &PlanOf<'_, Self>,
-                plan: &quarb_sql::Pushdown,
-            ) -> anyhow::Result<Ran> {
-                let (cols, rows) = $krate::raw_query(
-                    self.0,
-                    &plan.sql,
-                    plan.order_table.as_deref(),
-                    join_of(plan),
-                )?;
-                Ok(Ran::Rows(cols, rows))
-            }
-        }
-    };
-}
-
-// A SQL Server database, an Oracle database: their partial plans are
-// keyed. BigQuery and Athena: no catalog is asked and no key is
-// assumed.
-#[cfg(feature = "adapters")]
-plain_sql_source!(
-    MssqlSource,
-    MssqlAdapter,
-    quarb_mssql,
-    Some(quarb_sql::Dialect::Mssql),
-    true,
-    "connecting to SQL Server"
-);
-#[cfg(feature = "adapters")]
-plain_sql_source!(
-    OracleSource,
-    OracleAdapter,
-    quarb_oracle,
-    Some(quarb_sql::Dialect::Oracle),
-    true,
-    "connecting to Oracle"
-);
-#[cfg(feature = "adapters")]
-plain_sql_source!(
-    BigquerySource,
-    BigqueryAdapter,
-    quarb_bigquery,
-    None,
-    false,
-    "connecting to BigQuery"
-);
-#[cfg(feature = "adapters")]
-plain_sql_source!(
-    AthenaSource,
-    AthenaAdapter,
-    quarb_athena,
-    None,
-    false,
-    "connecting to Athena"
-);
-
-/// MySQL and MariaDB: the plan's column types held against the
-/// catalog, the order composed by the driver; no form of its own for
-/// a float sum.
-#[cfg(feature = "adapters")]
-struct MysqlSource<'a>(&'a str);
-
-#[cfg(feature = "adapters")]
-impl SqlSource for MysqlSource<'_> {
-    type Adapter = MysqlAdapter;
-    type Plan = quarb_mysql::PlanDoor;
-    const KIND: Door = Door::CHECKED;
-    const DIALECT: Option<quarb_sql::Dialect> = Some(quarb_sql::Dialect::MySql);
-    const KEYED: bool = true;
-    fn shown(&self) -> String {
-        "the database".to_string()
-    }
-    fn target(&self) -> String {
-        self.0.to_string()
-    }
-    fn connect(&self) -> anyhow::Result<Self::Adapter> {
-        MysqlAdapter::connect(self.0).context("connecting to MySQL")
-    }
-    fn connect_filtered(&self, table: &str, where_sql: &str) -> anyhow::Result<Self::Adapter> {
-        MysqlAdapter::connect_filtered(self.0, table, where_sql).context("connecting to MySQL")
-    }
-    sql_adapter_methods!();
-    fn open_plan(&self) -> anyhow::Result<Self::Plan> {
-        Ok(quarb_mysql::PlanDoor::connect(self.0)?)
-    }
-    fn column_catalog(
-        door: &Self::Plan,
-        tables: &[&str],
-        _numeric: &[String],
-    ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>> {
-        Ok(door.column_catalog(tables)?)
-    }
-    fn run_plan(&self, door: &PlanOf<'_, Self>, plan: &quarb_sql::Pushdown) -> anyhow::Result<Ran> {
-        let (cols, rows) = door
-            .get()?
-            .raw_query(&plan.sql, &plan_order(plan), join_of(plan))?;
-        Ok(Ran::Rows(cols, rows))
-    }
-}
-
-/// PostgreSQL: as MySQL, and a float sum in the form that adds in key
-/// order.
-#[cfg(feature = "adapters")]
-struct PostgresSource<'a>(&'a str);
-
-#[cfg(feature = "adapters")]
-impl SqlSource for PostgresSource<'_> {
-    type Adapter = PostgresAdapter;
-    type Plan = quarb_postgres::PlanDoor;
-    const KIND: Door = Door::CHECKED;
-    const DIALECT: Option<quarb_sql::Dialect> = Some(quarb_sql::Dialect::Postgres);
-    const KEYED: bool = true;
-    fn shown(&self) -> String {
-        "the database".to_string()
-    }
-    fn target(&self) -> String {
-        self.0.to_string()
-    }
-    fn connect(&self) -> anyhow::Result<Self::Adapter> {
-        PostgresAdapter::connect(self.0).context("connecting to PostgreSQL")
-    }
-    fn connect_filtered(&self, table: &str, where_sql: &str) -> anyhow::Result<Self::Adapter> {
-        PostgresAdapter::connect_filtered(self.0, table, where_sql)
-            .context("connecting to PostgreSQL")
-    }
-    sql_adapter_methods!();
-    fn open_plan(&self) -> anyhow::Result<Self::Plan> {
-        Ok(quarb_postgres::PlanDoor::connect(self.0)?)
-    }
-    fn column_catalog(
-        door: &Self::Plan,
-        tables: &[&str],
-        _numeric: &[String],
-    ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>> {
-        Ok(door.column_catalog(tables)?)
-    }
-    fn run_plan(&self, door: &PlanOf<'_, Self>, plan: &quarb_sql::Pushdown) -> anyhow::Result<Ran> {
-        let sql = with_ordered_sums(plan, |sums| door.get().ok()?.float_sum_forms(sums).ok());
-        let (cols, rows) = door
-            .get()?
-            .raw_query(&sql, &plan_order(plan), join_of(plan))?;
-        Ok(Ran::Rows(cols, rows))
-    }
-}
-
-/// A DuckDB file: as PostgreSQL. No dialect: the conditions are the
-/// portable ones, and a regex narrows by `strpos`.
-#[cfg(feature = "adapters")]
-struct DuckdbSource<'a> {
-    path: &'a Path,
-    /// The schema the mount names (`?schema=`), the adapter's and a
-    /// plan's alike.
-    schema: Option<String>,
-}
-
-#[cfg(feature = "adapters")]
-impl SqlSource for DuckdbSource<'_> {
-    type Adapter = DuckdbAdapter;
-    type Plan = quarb_duckdb::PlanDoor;
-    const KIND: Door = Door::CHECKED;
-    const DIALECT: Option<quarb_sql::Dialect> = None;
-    const KEYED: bool = true;
-    fn shown(&self) -> String {
-        self.path.display().to_string()
-    }
-    fn target(&self) -> String {
-        self.path.display().to_string()
-    }
-    fn connect(&self) -> anyhow::Result<Self::Adapter> {
-        DuckdbAdapter::open_in(self.path, self.schema.as_deref()).context("opening DuckDB database")
-    }
-    fn connect_filtered(&self, table: &str, where_sql: &str) -> anyhow::Result<Self::Adapter> {
-        DuckdbAdapter::open_filtered_in(self.path, self.schema.as_deref(), table, where_sql)
-            .context("opening DuckDB database")
-    }
-    sql_adapter_methods!();
-    fn open_plan(&self) -> anyhow::Result<Self::Plan> {
-        Ok(quarb_duckdb::PlanDoor::open_in(
-            self.path,
-            self.schema.as_deref(),
-        )?)
-    }
-    fn column_catalog(
-        door: &Self::Plan,
-        tables: &[&str],
-        _numeric: &[String],
-    ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>> {
-        Ok(door.column_catalog(tables)?)
-    }
-    fn run_plan(&self, door: &PlanOf<'_, Self>, plan: &quarb_sql::Pushdown) -> anyhow::Result<Ran> {
-        let sql = with_ordered_sums(plan, |sums| door.get().ok()?.float_sum_forms(sums).ok());
-        let (cols, rows) = door
-            .get()?
-            .raw_query(&sql, &plan_order(plan), join_of(plan))?;
-        Ok(Ran::Rows(cols, rows))
-    }
-}
-
-/// A SQLite file, with the references declared beside it (`--refs`).
-#[cfg(feature = "adapters")]
-struct SqliteSource<'a> {
-    path: &'a Path,
-    refs: &'a Option<PathBuf>,
-}
-
-#[cfg(feature = "adapters")]
-impl SqlSource for SqliteSource<'_> {
-    type Adapter = SqliteAdapter;
-    type Plan = quarb_sqlite::PlanDoor;
-    const KIND: Door = Door::CHECKED;
-    const DIALECT: Option<quarb_sql::Dialect> = Some(quarb_sql::Dialect::Sqlite);
-    const KEYED: bool = true;
-    const ASKS_AHEAD: bool = true;
-    fn shown(&self) -> String {
-        self.path.display().to_string()
-    }
-    fn target(&self) -> String {
-        self.path.display().to_string()
-    }
-    fn scan_ready(&self) -> anyhow::Result<()> {
-        relational_refs(self.refs).map(|_| ())
-    }
-    fn connect(&self) -> anyhow::Result<Self::Adapter> {
-        SqliteAdapter::open_with_refs(self.path, &relational_refs(self.refs)?)
-            .context("opening SQLite database")
-    }
-    fn connect_filtered(&self, table: &str, where_sql: &str) -> anyhow::Result<Self::Adapter> {
-        SqliteAdapter::open_filtered_with_refs(
-            self.path,
-            table,
-            where_sql,
-            &relational_refs(self.refs)?,
-        )
-        .context("opening SQLite database")
-    }
-    sql_adapter_methods!();
-    fn open_plan(&self) -> anyhow::Result<Self::Plan> {
-        Ok(quarb_sqlite::PlanDoor::open(self.path)?)
-    }
-    fn column_catalog(
-        door: &Self::Plan,
-        tables: &[&str],
-        numeric: &[String],
-    ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>> {
-        Ok(door.column_catalog(tables, numeric)?)
-    }
-    fn column_catalog_ahead(
-        door: &Self::Plan,
-        tables: &[&str],
-        numeric: &[String],
-    ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>> {
-        Ok(door.column_catalog_ahead(tables, numeric)?)
-    }
-    fn any_row(door: &Self::Plan, sql: &str) -> Option<anyhow::Result<bool>> {
-        Some(door.any_row(sql).map_err(Into::into))
-    }
-    fn run_plan(&self, door: &PlanOf<'_, Self>, plan: &quarb_sql::Pushdown) -> anyhow::Result<Ran> {
-        // A sum is the engine's on SQLite from 3.43, which adds
-        // floats by the careful sum; a build linked against an
-        // older library would get that library's plain total,
-        // so such a plan is not run there.
-        if let Some(refusal) = quarb_sqlite::plain_sum_refusal().filter(|_| !plan.sums.is_empty()) {
-            return Err(refusal.into());
-        }
-        // whether a numeric column holds a text is asked beside the
-        // statement, and answered when the plan's rows are in
-        let door = door.get()?;
-        door.ask_ahead();
-        let (cols, rows) = door.raw_query(&plan.sql, &plan_order(plan), join_of(plan))?;
-        // SQLite has no nan: its sum of +inf and -inf is NULL,
-        // which is also its answer for no number at all. A sum
-        // that came back NULL is the scan's to answer (it was
-        // printed: `/t/*::f @| sum` answered null for nan).
-        let sums: Vec<&str> = plan.sums.iter().map(|s| s.text.as_str()).collect();
-        if quarb_sqlite::sum_answered_null(&plan.sql, &sums, &rows) {
-            return Ok(Ran::NotTaken(format!(
-                "the plan's answer was not taken (a sum came back NULL, which is \
-                 SQLite's answer for no number and for the sum of +inf and -inf \
-                 alike); scanning — the plan: {}",
-                plan.sql
-            )));
-        }
-        Ok(Ran::Rows(cols, rows))
-    }
-}
-
-/// What a database's door does with a plan beyond running its
-/// statement.
-#[cfg(feature = "adapters")]
-#[derive(Clone, Copy)]
-struct Door {
-    /// The driver composes the plan's whole order (a join's second
-    /// key, a sort, a reverse, a fold's groups, a LIMIT).
-    orders: bool,
-    /// The plan's column types are held against the catalog before
-    /// it runs.
-    catalog: bool,
-}
-
-#[cfg(feature = "adapters")]
-impl Door {
-    /// SQLite, MySQL, PostgreSQL and DuckDB: the order composed,
-    /// and every assumption a plan makes of a column's type held
-    /// against the catalog before it runs ([`column_types_hold`]).
-    const CHECKED: Door = Door {
-        orders: true,
-        catalog: true,
-    };
-    /// The other drivers: the FROM table's key alone.
-    const PLAIN: Door = Door {
-        orders: false,
-        catalog: false,
-    };
-}
-
-/// A plan's statement with its float sums in the source's ordered
-/// form (`quarb_sql::FloatSum`): the door's driver says the form
-/// for each sum, from its catalog, or nothing for a sum that stays
-/// as written. A catalog that cannot be asked leaves the plan as it
-/// is.
-#[cfg(feature = "adapters")]
-fn with_ordered_sums(
-    plan: &quarb_sql::Pushdown,
-    forms: impl FnOnce(&[quarb_relational::FloatSum<'_>]) -> Option<Vec<Option<String>>>,
-) -> String {
-    if plan.sums.is_empty() {
-        return plan.sql.clone();
-    }
-    let asked: Vec<quarb_relational::FloatSum<'_>> = plan
-        .sums
-        .iter()
-        .map(|s| quarb_relational::FloatSum {
-            mean: s.mean,
-            table: &s.table,
-            column: &s.column,
-            column_sql: &s.column_sql,
-            order: s
-                .order
-                .iter()
-                .map(|(t, n)| (t.as_str(), n.as_str()))
-                .collect(),
-        })
-        .collect();
-    let Some(forms) = forms(&asked) else {
-        return plan.sql.clone();
-    };
-    let mut sql = plan.sql.clone();
-    for (s, form) in plan.sums.iter().zip(forms) {
-        if let Some(form) = form {
-            sql = sql.replace(&s.text, &form);
-        }
-    }
-    sql
-}
-
-/// The order a plan owes, as its driver takes it.
-#[cfg(feature = "adapters")]
-fn plan_order(plan: &quarb_sql::Pushdown) -> quarb_relational::PlanOrder<'_> {
-    quarb_relational::PlanOrder {
-        table: plan.order_table.as_deref(),
-        then: plan.order_then.as_deref(),
-        then_as: plan.order_then_as.as_deref(),
-        first: plan.order_first.as_deref(),
-        desc: plan.order_desc,
-        groups: plan.order_groups,
-        limit: plan.limit,
-    }
-}
-
-/// The pushdown plan for a database input, with --diagnostics=info
-/// commentary on stderr either way.
-#[cfg(feature = "adapters")]
-fn pushdown_plan(
-    cli: &Cli,
-    query: &str,
-    dialect: Option<quarb_sql::Dialect>,
-    door: Door,
-) -> Option<quarb_sql::Pushdown> {
-    if let Some(option) = pushdown_off(cli) {
-        // Where provenance is asked the query is not pushed WHOLE,
-        // and the store's filter may stay on (`partial_plan_with`,
-        // which tells of it where it does): the line said "nothing
-        // is pushed … scanning" in front of the filter's own.
-        let told = match option {
-            "--kaiv" | "--prov" => format!(
-                "the query is not pushed whole under {option}: its rows would have no node behind them. A filter of the store may still be pushed"
-            ),
-            _ => format!("nothing is pushed under {option}; scanning"),
-        };
-        note_info(quarb::diagnostic::OPTION_NOT_PUSHED, "query", told);
-        return None;
-    }
-    match quarb_sql::pushdown_explained(query, dialect) {
-        Ok(plan) => {
-            // The plan as exported; what actually ran is reported
-            // after execution (print_raw: the driver resolves the
-            // ORDER BY key from the catalog), and the plan itself
-            // is named where it does not run — the refusal branches.
-            note_debug(PLAN, "query", || format!("pushdown plan: {}", plan.sql));
-            // A plan that reads a JSON value as a child node of its
-            // column (`/col/key::`) answers by the default reading's
-            // spelling; under `?graft=json2` the scan lists no scalar
-            // as a child and answers nothing there, so the plan is
-            // not the scan's. (A prefilter is checked again by the
-            // scan and stays.)
-            if plan.column_types.json_children && target_grafts_json2(cli) {
-                note_info(
-                    quarb::diagnostic::GRAFT_NOT_PUSHED,
-                    "query",
-                    format!(
-                        "the plan reads a JSON value as a child node of its column, and under \
-                         ?graft=json2 a scalar is a property: write /col::key; scanning — the \
-                         plan: {}",
-                        plan.sql
-                    ),
-                );
-                return None;
-            }
-            // A plan owes its rows in the scan's order. Beyond the
-            // FROM table's key, which every driver appends, that is
-            // the driver's to compose (`quarb_relational::
-            // order_clause`): an every-witness JOIN's second key, a
-            // sort's own terms, the keys turned for a reverse, the
-            // least key of each group of a fold, a LIMIT after them.
-            // A driver that appends the one key alone scans.
-            if !door.orders {
-                let owed = if plan.order_then.is_some() {
-                    Some((
-                        quarb::diagnostic::JOIN_NOT_PUSHED,
-                        "an every-witness JOIN ('<=>*')",
-                    ))
-                } else if plan.order_first.is_some() || plan.order_desc {
-                    Some((quarb::diagnostic::SORT_NOT_PUSHED, "a sort or a reverse"))
-                } else if plan.order_groups {
-                    Some((quarb::diagnostic::FOLD_NOT_PUSHED, "a fold"))
-                } else if plan.limit.is_some() {
-                    Some((quarb::diagnostic::TAKE_NOT_PUSHED, "a selection by ordinal"))
-                } else {
-                    None
-                };
-                if let Some((code, what)) = owed {
-                    note_info(
-                        code,
-                        "query",
-                        format!(
-                            "{what} is pushed where the driver keeps the plan's order \
-                             (SQLite, DuckDB, PostgreSQL, MySQL), and this one does not; \
-                             scanning — the plan: {}",
-                            plan.sql
-                        ),
-                    );
-                    return None;
-                }
-            }
-            // A sort, a fold or a distinct count reads a numeric
-            // column, and over a text one the database would run the
-            // plan and answer another order or other groups: the
-            // catalog must confirm the type first, and a source whose
-            // catalog is not asked scans.
-            if !door.catalog && columns_compared_unchecked("query", &plan.column_types) {
-                return None;
-            }
-            if plan.keyed_by.is_some() && !door.catalog {
-                note_info(
-                    quarb::diagnostic::TYPE_NOT_PUSHED,
-                    "query",
-                    format!(
-                        "a sort, a fold or a distinct count by {} is pushed where the column \
-                         is numeric, and this source's column types are not checked before a \
-                         plan runs (SQLite's, MySQL's, PostgreSQL's and DuckDB's are); \
-                         scanning — the plan: {}",
-                        plan.keyed_by
-                            .as_ref()
-                            .map_or("a column", |(_, c)| c.as_str()),
-                        plan.sql
-                    ),
-                );
-                return None;
-            }
-            Some(plan)
-        }
-        Err(e) => {
-            note_not_pushed("query", &e, quarb::kept_prefix(query));
-            None
+                |a, n| S::locator(a, n),
+                told_sources(cli, query, target.as_str()),
+                ctx,
+                oc,
+            )
         }
     }
 }
 
-/// Print a pushed-down result the way the engine would: the bare
-/// value of a one-column projection, a record where the query built
-/// records (`record`: `| %(::title)` is a record of one field, which
-/// was printed as the bare value) or the row has several columns;
-/// under `properties` (`| %`) a row's record holds its cells that
-/// are not NULL, as the node's own record does.
+/// Print a pushed-down result the way the engine would: the values
+/// the ladder made of the plan's rows
+/// ([`quarb_open::ladder::plan_values`]).
 /// Buffered: one flush at the end, not a syscall per line.
 #[cfg(feature = "adapters")]
-fn print_raw(
-    cols: &[String],
-    rows: Vec<Vec<Value>>,
-    record: bool,
-    properties: bool,
-    oc: &OutputCtx,
-) -> anyhow::Result<()> {
-    // Under --diagnostics=info: the statement the driver executed, verbatim,
-    // ORDER BY and all. Recorded at execution because the key is
-    // a per-adapter catalog lookup.
-    if let Some(sql) = quarb_relational::take_executed() {
-        note_info(PUSHED, "query", format!("pushdown: {sql}"));
-    }
+fn print_raw(values: Vec<Value>, oc: &OutputCtx) -> anyhow::Result<()> {
     // The same printer as the scan path, so --json / --jsonl /
     // --pretty / --csv hold whether or not the plan was pushed down.
-    let values: Vec<Value> = rows
-        .into_iter()
-        .flat_map(|row| {
-            if cols.len() <= 1 && !record {
-                row
-            } else {
-                // `| %` is the record of a row's properties, and a
-                // NULL cell is no property of its row
-                vec![Value::Record(
-                    cols.iter()
-                        .cloned()
-                        .zip(row)
-                        .filter(|(_, v)| !(properties && matches!(v, Value::Null)))
-                        .collect(),
-                )]
-            }
-        })
-        .collect();
     let mut out = OutSink::new(oc.encoding.clone(), oc.copy);
     emit_values(&mut out, values, oc.output, oc)?;
     out.finish()
@@ -5769,7 +4929,7 @@ fn web_rung_name(r: &quarb_web::plan::Rung) -> &'static str {
 /// Under --no-graft the wrap is skipped: a text column stays the
 /// server's own scalar.
 #[cfg(feature = "adapters")]
-fn run_relational<A: AstAdapter>(
+fn run_relational<A: ArborAdapter>(
     inner: A,
     no_graft: bool,
     query: &str,
@@ -5806,7 +4966,7 @@ fn run_relational<A: AstAdapter>(
 /// Run `query` against `adapter`, printing node locations (via
 /// `render`) or projected values, one per line.
 #[cfg(feature = "adapters")]
-fn run<A: AstAdapter>(
+fn run<A: ArborAdapter>(
     query: &str,
     adapter: &A,
     render: impl Fn(NodeId) -> String,
@@ -5828,7 +4988,7 @@ fn run<A: AstAdapter>(
 }
 
 #[cfg(feature = "adapters")]
-fn run_modelled<A: AstAdapter>(
+fn run_modelled<A: ArborAdapter>(
     query: &str,
     adapter: &A,
     render: impl Fn(NodeId) -> String,
@@ -5892,7 +5052,7 @@ fn run_modelled<A: AstAdapter>(
 /// The resident check and wrap chain, shared by the plain and
 /// model-enriched paths.
 #[cfg(feature = "adapters")]
-fn run_dispatch<A: AstAdapter>(
+fn run_dispatch<A: ArborAdapter>(
     query: &str,
     adapter: &A,
     render: impl Fn(NodeId) -> String,
@@ -5905,7 +5065,7 @@ fn run_dispatch<A: AstAdapter>(
     // exiting, serve queries against it until the TTL.
     #[cfg(all(unix, feature = "adapters"))]
     if let Some((sock, ttl, pinned)) = oc.resident.clone() {
-        return resident_serve_loop(adapter, render, &sock, ttl, pinned, oc);
+        return resident_serve_loop(adapter, render, &sock, ttl, pinned, kaiv_source, oc);
     }
     run_wrapped(query, adapter, &render, kaiv_source, oc)
 }
@@ -5931,6 +5091,7 @@ impl OutputCtx {
             // the engine reads it where a provenance is resolved)
             reproducible: false,
             apex_modified: self.apex_modified,
+            apex_source: self.apex_source.clone(),
             origins: self.origins,
             collation: self.locale.map(|(l, _)| l.tag.to_string()),
             budget: self.budget.clone(),
@@ -6036,6 +5197,32 @@ fn apex_modified(_: &Cli) -> Option<(i64, u32)> {
     None
 }
 
+/// The name a provenance gives the run's one source where it is
+/// mounted alone (`quarb::Run::apex_source`; the user's ruling of
+/// 2026-12-23: "For apex mounts, it still needs to record the mount
+/// string, and I would use the same mount name for the provenance
+/// string"): the name it would take beside others, `stdin` for
+/// standard input, seven characters of the SHA-256 of its mount
+/// string where it has no such name (`quarb::target::source_name`).
+/// Several sources, or one under a name, are named mounts, and the
+/// mount layer names each. A run with a model and no source on the
+/// command line reads what the model mounts, under the model's names.
+#[cfg(feature = "adapters")]
+fn apex_source(cli: &Cli) -> Option<String> {
+    match cli.paths.as_slice() {
+        [one] if split_alias(one).is_none() => {
+            Some(quarb::target::source_name(&one.display().to_string()))
+        }
+        [] if cli.model.is_none() => Some(quarb::target::source_name("-")),
+        _ => None,
+    }
+}
+
+#[cfg(not(feature = "adapters"))]
+fn apex_source(_: &Cli) -> Option<String> {
+    None
+}
+
 /// `--origins N|all`: the bound of the origins a value keeps by
 /// name, every origin for `all`.
 fn parse_origins(text: &str) -> Result<usize, String> {
@@ -6056,7 +5243,7 @@ fn parse_budget(text: &str) -> anyhow::Result<quarb::plan::Budget> {
 
 /// Execution for one query under the run's options — `run` for the
 /// one-shot path, and per-query inside a resident session.
-fn run_wrapped<A: AstAdapter>(
+fn run_wrapped<A: ArborAdapter>(
     query: &str,
     adapter: &A,
     render: impl Fn(NodeId) -> String,
@@ -6087,6 +5274,22 @@ fn run_wrapped<A: AstAdapter>(
         print!("{}", parsed.plan(adapter).to_kaiv(query));
         return Ok(());
     }
+    // The digests an entry of a provenance bears in this run: what
+    // the session asks as the run starts, which the switches gave as
+    // the session opened, with what a session statement at the
+    // query's head says of each (the user's ruling of 2026-12-23:
+    // "--prov writes no digest; we should have separate
+    // --ancestor-digest, --node-digest, and --subtree-digest"). The
+    // export writes its own on its lines.
+    let asked = if oc.kaiv {
+        quarb::EntryDigests::default()
+    } else {
+        parsed.asks_digests(oc.session.borrow().digests)
+    };
+    let run = quarb::Run {
+        entry_digests: asked,
+        ..run
+    };
     let run_query = |q: &quarb::Query| -> anyhow::Result<quarb::Outcome> {
         // The calculator runs with no arbor at all. A model gives it
         // its units (`qc --model rack.model '3U + 2in'`), read from
@@ -6106,7 +5309,14 @@ fn run_wrapped<A: AstAdapter>(
     // `--prov=off` stops asking): a one-shot run is its own session.
     // The export is a form of its own and holds its provenance
     // already.
-    let layer = !oc.kaiv && parsed.asks_layer(oc.session.borrow().prov);
+    //
+    // A digest is asked in the same two ways, and it is one layer
+    // whatever was asked ("whether it's digest-only or not, it goes
+    // in the same layer"): `place` is the asking for the source, the
+    // path and the identifier, and a run that asks for a digest and
+    // not for them has a layer of digests.
+    let place = !oc.kaiv && parsed.asks_layer(oc.session.borrow().prov);
+    let layer = place || asked.any();
     if layer {
         // The provenance layer (spec: The Provenance Layer): the
         // traced run hands each value with its provenance, and the
@@ -6121,16 +5331,16 @@ fn run_wrapped<A: AstAdapter>(
         if mirror.is_none() && oc.save.is_none() && oc.prov_meta.is_some() {
             anyhow::bail!(
                 "--prov-meta names the file of the table of mounts and the run's settings, \
-                 which are written beside a layer written apart: give the layer its file or \
-                 its descriptor too, --prov=FILE or --prov-fd=N (the --json document of the \
-                 bare --prov holds the table of mounts itself)"
+                 which are written beside a provenance layer written apart: give the \
+                 provenance layer its file or its descriptor too, --prov=FILE or --prov-fd=N \
+                 (the --json document of the bare --prov holds the table of mounts itself)"
             );
         }
         let parsed = match mirror {
             Some(_) if oc.output == Output::Quarb => parsed.for_rendering(),
             _ => parsed,
         };
-        let (rows, refs, diagnostics) = if oc.calc {
+        let (rows, refs, mut diagnostics) = if oc.calc {
             let (rows, diagnostics) = if oc.model.is_some() {
                 quarb::with_units_of(adapter, || parsed.run_traced_told_calc(&run))?
             } else {
@@ -6140,10 +5350,36 @@ fn run_wrapped<A: AstAdapter>(
         } else {
             parsed.run_traced_told(adapter, &run)?
         };
-        let layers: Vec<quarb::Layer> = rows
-            .iter()
-            .map(|row| quarb::provenance_layer(adapter, row))
-            .collect();
+        // (one reading for the whole of the results: every entry
+        // bears the digests of its node that the run asked for, and
+        // the digest of a node that several entries stand under, a
+        // source's root first of all, is taken once)
+        let (layers, untold) = quarb::provenance_layers(adapter, &rows);
+        tell_no_digest(&mut diagnostics, untold);
+        // (a digest asked for and a value that stands for more
+        // origins than it keeps: told once, in a run that makes a
+        // provenance layer and in no other)
+        diagnostics.extend(quarb::origins_bound(&layers, asked));
+        let layers: Vec<quarb::Layer> = if place {
+            layers
+        } else {
+            layers
+                .into_iter()
+                .map(quarb::Layer::digests_alone)
+                .collect()
+        };
+        // `--tree-digest`: the subtree digest of each source's
+        // root, for the file of the table of mounts. It is taken
+        // over every node of each source, so it is taken where a
+        // layer is written apart or saved, the two places that have
+        // that file, and nowhere else.
+        let subtrees = if oc.tree_digest && (mirror.is_some() || oc.save.is_some()) {
+            let (digests, untold) = quarb::source_subtree_digests(adapter);
+            tell_no_digest(&mut diagnostics, untold);
+            Some(digests)
+        } else {
+            None
+        };
         // `--save` under the layer: the answer saved as a plain run
         // saves it, and the layer beside it (the user's ruling of
         // 2026-12-07, AS133)
@@ -6158,25 +5394,33 @@ fn run_wrapped<A: AstAdapter>(
                 query,
                 kaiv_source.unwrap_or(NOTHING_READ),
                 &diagnostics,
+                subtrees.as_deref(),
                 &render,
                 oc,
             );
         }
         let printed = match mirror {
-            Some(file) => {
-                emit_mirror(rows, layers, parsed.closing(), file, &render, oc).and_then(|()| {
+            // (the files' digests first: a file that cannot be read
+            // for its digest fails the run before the layer is
+            // written)
+            Some(file) => take_file_digests(file, kaiv_source.unwrap_or(NOTHING_READ), oc)
+                .and_then(|taken| {
+                    emit_mirror(rows, layers, parsed.closing(), file, &render, oc)?;
                     write_sidecar(
                         file,
                         query,
                         kaiv_source.unwrap_or(NOTHING_READ),
                         &diagnostics,
+                        subtrees.as_deref(),
+                        taken,
+                        None,
                         oc,
                     )
-                })
-            }
+                }),
             None => emit_prov(
                 rows,
                 layers,
+                place,
                 kaiv_source.unwrap_or(NOTHING_READ),
                 &render,
                 &diagnostics,
@@ -6202,6 +5446,24 @@ fn run_wrapped<A: AstAdapter>(
         } else {
             parsed.run_traced_told(adapter, &run)?
         };
+        // `--node-digest`, `--ancestry-digest`, `--subtree-digest`:
+        // the digests of every node a line of the export may be read
+        // from, as a line writes them, taken in one reading; without
+        // a switch none is taken and none is written.
+        let mut diagnostics = diagnostics;
+        // (a calculation reads no node)
+        let digests: std::collections::HashMap<NodeId, String> = if oc.digests.any() && !oc.calc {
+            let nodes = exported_nodes(&rows);
+            let (taken, untold) = quarb::digests_written(adapter, &nodes, oc.digests);
+            tell_no_digest(&mut diagnostics, untold);
+            nodes
+                .into_iter()
+                .zip(taken)
+                .filter(|(_, written)| !written.is_empty())
+                .collect()
+        } else {
+            Default::default()
+        };
         oc.explain_refs(&refs);
         oc.report_diagnostics(&diagnostics);
         print!(
@@ -6212,18 +5474,38 @@ fn run_wrapped<A: AstAdapter>(
                 &render,
                 |n| quarb::resolved_provenance(adapter, n),
                 oc.kaiv_origins,
+                oc.digests.any().then_some(&digests),
             )?
         );
         return Ok(());
     }
     let save = oc.save.clone();
     if let Some((path, table)) = save {
+        // (told to replace an answer whose layer stands beside it,
+        // the save is refused before the query is run)
+        if oc.overwrite
+            && let Some(why) = layer_left_behind(&path, &table, save_form(&path, "--save ")?, None)
+        {
+            return Err(save_refused(why));
+        }
         let out = run_query(&parsed)?;
         oc.explain_refs(&out.refs);
         oc.report_diagnostics(&out.diagnostics);
         let values = match out.result {
             QueryResult::Values(vs) => vs,
             QueryResult::Nodes(ns) => ns.into_iter().map(|n| Value::Str(render(n))).collect(),
+        };
+        // A table is saved as its rows, as every printed form but the
+        // plain one writes it (the help: "each record a row, its
+        // fields the columns"). (It was saved as ONE row: in SQLite a
+        // cell holding the table's Quarb text, in a .json file an
+        // array inside the array, and the line said "saved 1 row(s)".
+        // The review of 2026-12-17, frontends B7.) A save of files
+        // reads its records as they are.
+        let values = if names_files(&path.as_os_str().to_string_lossy()) {
+            values
+        } else {
+            spread_rows(values)
         };
         let n = values.len();
         // files are stamped with the run's instant, and with the
@@ -6233,7 +5515,7 @@ fn run_wrapped<A: AstAdapter>(
         } else {
             u64::try_from(oc.now.0).unwrap_or(0)
         };
-        let what = save_result(&path, &table, values, stamp)?;
+        let what = save_result(&path, &table, values, stamp, oc.overwrite)?;
         eprintln!("saved {n} {what} to {}", path.display());
         return Ok(());
     }
@@ -6270,7 +5552,14 @@ fn run_wrapped<A: AstAdapter>(
 /// The table a closing `@| csv` or `@| pretty` draws of `rows`, in the
 /// tool's locale: the answer's, and the same drawing of its mirror.
 fn closing_text(rows: &[Value], t: &quarb::ClosingTable, oc: &OutputCtx) -> String {
-    let locale = oc.locale.map(|(l, _)| l);
+    // The grid's own locale where the command names one,
+    // `@| pretty(--locale=tag)`, with the grouping asked beside it;
+    // else the run's (the user's ruling of 2026-12-23, L117; spec:
+    // Output Commands, "Under a locale, the grid's own by
+    // pretty(--locale=tag) or the run's, a number of the grid is
+    // written in the locale's form").
+    let own = t.own_locale();
+    let locale = t.locale_under(oc.locale.map(|(l, _)| l));
     let cell: Box<dyn Fn(&Value) -> String + '_> = match &locale {
         Some(l) => Box::new(|v: &Value| l.cell(v)),
         None => Box::new(plain_cell),
@@ -6279,11 +5568,23 @@ fn closing_text(rows: &[Value], t: &quarb::ClosingTable, oc: &OutputCtx) -> Stri
         .delimiter
         .unwrap_or(locale.as_ref().map_or(b',', |l| l.csv_delimiter));
     let columns = (!t.columns.is_empty()).then_some(t.columns.as_slice());
-    match t.pretty {
+    match (t.pretty, &own) {
         // `@| pretty`: floats to the digits, numeric columns
-        // right-aligned (spec: Output Commands, draft 166)
-        Some(precision) => quarb::tabulate_pretty(rows, columns, delimiter, &*cell, precision),
-        None => quarb::tabulate_in(rows, columns, t.csv, delimiter, &*cell),
+        // right-aligned (spec: Output Commands, draft 166). Under
+        // the grid's own locale a text that writes a number in the
+        // locale's form stands as a number does; under the run's
+        // with no option of the grid's, and with no locale, no text
+        // is taken for a number ("The grid reads a text there, and
+        // a command that reads text takes its locale from its
+        // operand alone").
+        (Some(precision), Some(l)) => quarb::tabulate_pretty_under(rows, columns, l, precision),
+        // (under the run's locale a column of instants is set field
+        // under field, as under the grid's own)
+        (Some(precision), None) => match &locale {
+            Some(l) => quarb::tabulate_pretty_in(rows, columns, l, precision),
+            None => quarb::tabulate_pretty(rows, columns, delimiter, &*cell, precision),
+        },
+        (None, _) => quarb::tabulate_in(rows, columns, t.csv, delimiter, &*cell),
     }
 }
 
@@ -6337,6 +5638,29 @@ fn print_result(
 }
 
 /// Write the values in the chosen output form.
+/// A result's values as the rows that are written: a table's rows
+/// and a library value's, each a value of the output, and any other
+/// value itself. Every output form but the plain one serializes
+/// these, and a save writes them, "each record a row".
+fn spread_rows(values: Vec<Value>) -> Vec<Value> {
+    let mut rows = Vec::with_capacity(values.len());
+    for v in values {
+        match v {
+            Value::Foreign(f) => match f.rows() {
+                Ok(Value::List(items)) => rows.extend(items.iter().cloned()),
+                Ok(other) => rows.push(other),
+                Err(_) => rows.push(Value::Str(f.display())),
+            },
+            Value::Table(t) => match t.rows_value() {
+                Value::List(items) => rows.extend(items.iter().cloned()),
+                other => rows.push(other),
+            },
+            other => rows.push(other),
+        }
+    }
+    rows
+}
+
 fn emit_values(
     out: &mut impl std::io::Write,
     values: Vec<Value>,
@@ -6355,24 +5679,7 @@ fn emit_values(
     // form serializes its rows, each a value of the output.
     let values = match mode {
         Output::Quarb => values,
-        _ => {
-            let mut rows = Vec::with_capacity(values.len());
-            for v in values {
-                match v {
-                    Value::Foreign(f) => match f.rows() {
-                        Ok(Value::List(items)) => rows.extend(items.iter().cloned()),
-                        Ok(other) => rows.push(other),
-                        Err(_) => rows.push(Value::Str(f.display())),
-                    },
-                    Value::Table(t) => match t.rows_value() {
-                        Value::List(items) => rows.extend(items.iter().cloned()),
-                        other => rows.push(other),
-                    },
-                    other => rows.push(other),
-                }
-            }
-            rows
-        }
+        _ => spread_rows(values),
     };
     match mode {
         // The Quarb form: a scalar bare, a record `%(k = v; …)`, a
@@ -6446,9 +5753,11 @@ fn write_table(
     let plain = plain_cell;
     let text = match (oc.locale.map(|(l, _)| l), csv) {
         (Some(l), true) => quarb::tabulate_in(values, named, true, l.csv_delimiter, &|v| l.cell(v)),
-        (Some(l), false) => {
-            quarb::tabulate_pretty(values, named, l.csv_delimiter, &|v| l.cell(v), precision)
-        }
+        // (the run's locale writes the numbers and reads no text:
+        // a text stands as a number under the grid's own locale
+        // alone, `@| pretty(--locale=tag)`, the user's ruling of
+        // 2026-12-23, L117)
+        (Some(l), false) => quarb::tabulate_pretty_in(values, named, &l, precision),
         (None, true) => quarb::tabulate(values, named, true),
         (None, false) => quarb::tabulate_pretty(values, named, b',', &plain, precision),
     };
@@ -6525,6 +5834,126 @@ fn config_output(key: &str) -> Option<toml::Value> {
     doc.get("output")?.get(key).cloned()
 }
 
+/// A save's refusal, as the error the tool tells it by, `error
+/// REFUSED (save): …`, the words as they were (the engine's item
+/// WI115; lang's reading under the user's ruling L110 of 2026-12-22,
+/// and its ruling of 2026-12-23 for the rest): of a name that
+/// stands, of a name whose form a save does not write, of a record
+/// that is no file, and of a layer that cannot be saved beside the
+/// answer as it is named. Through 0.79 each printed with no code,
+/// as the plain `Error:`. A failure of the disk under a save
+/// ("creating …", "writing …") is no refusal and stays plain.
+fn save_refused(why: impl Into<String>) -> anyhow::Error {
+    quarb::QuarbError::refused(why).with_site("save").into()
+}
+
+/// The words of a save to a name that stands, with the option that
+/// lets it through: the reader who meets the refusal wants that word
+/// (lang's note on the fourth working pin, 2026-12-23; the ruling of
+/// L106 gave `--overwrite`). A directory is never replaced, with the
+/// option as without it (the user's ruling of 2026-12-23 on L113:
+/// "(b) as recommended - --overwrite only replaces files, not whole
+/// directories"), and its line says what the option does replace and
+/// what lets the save through.
+fn name_stands_said(path: &Path) -> String {
+    if path.is_dir() {
+        return format!(
+            "{} is a directory, and a directory is never replaced: --overwrite replaces a \
+             file, an archive or a table; take the directory away to save there",
+            path.display()
+        );
+    }
+    format!("{} already exists: --overwrite replaces it", path.display())
+}
+
+/// The same of a table that stands in a database, where `--as` saves
+/// the answer under another name beside it.
+fn table_stands_said(table: &str, path: &Path) -> String {
+    format!(
+        "table '{table}' already exists in {}: --overwrite replaces it, and --as NAME saves \
+         beside it",
+        path.display()
+    )
+}
+
+/// The refusal of a save to a file, an archive or a directory that
+/// stands.
+fn already_exists(path: &Path) -> anyhow::Error {
+    save_refused(name_stands_said(path))
+}
+
+/// The form a save writes, taken from the name it is given (spec:
+/// Adapters, the paragraph on materialization; the user's ruling of
+/// 2026-12-22, L106: "agreed: 1(a) and 2(a)").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveForm {
+    /// `.json`: a JSON document, an array of the rows.
+    Json,
+    /// `.csv`: a delimited file in the canonical form, a comma
+    /// between cells and a point in a number under every output
+    /// locale, "so that it reads back as what was saved". `.tsv` is
+    /// the same with a tab, which the writer has (the specification
+    /// names `.csv` alone). The delimiter.
+    Delimited(u8),
+    /// `.tar`, `.tar.gz`, `.tgz` and `.zip`, an archive, and a name
+    /// that ends in a slash, a directory: one file a record.
+    Files,
+    /// A name whose extension belongs to no format, or that has
+    /// none: a table of a SQLite file.
+    Sqlite,
+}
+
+/// The forms that a save writes, as a refusal names them.
+const SAVE_FORMS: &str = ".json (a JSON document), .csv and .tsv (a delimited file), .tar, \
+                          .tar.gz, .tgz and .zip (an archive of files), a name that ends in a \
+                          slash (a directory of files), and a name whose extension belongs to no \
+                          format, or that has none (a SQLite database)";
+
+/// The form of a save under `path`. A name whose extension belongs
+/// to a format that is read and not written, a workbook's among
+/// them, is refused with the forms that are written: "under such a
+/// name the artifact would not re-enter the model". Through 0.79 a
+/// SQLite database was written under such a name, and under `.csv`
+/// too, which no mount of the name read back (lang's use case of
+/// 2026-12-22). `switch` is the switch that gave the name, as the
+/// refusal writes it: `--save ` or `--prov=`.
+fn save_form(path: &Path, switch: &str) -> anyhow::Result<SaveForm> {
+    let name = path.as_os_str().to_string_lossy();
+    if names_files(&name) {
+        return Ok(SaveForm::Files);
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "json" => Ok(SaveForm::Json),
+        "csv" => Ok(SaveForm::Delimited(b',')),
+        "tsv" => Ok(SaveForm::Delimited(b'\t')),
+        _ if read_by_its_name(path) => Err(save_refused(format!(
+            "{switch}{name}: a .{ext} file is read and not written; a save writes {SAVE_FORMS}"
+        ))),
+        _ => Ok(SaveForm::Sqlite),
+    }
+}
+
+/// Whether a name's extension belongs to a format that this build
+/// reads by it, the opener's own lists
+/// ([`quarb_open::read_by_extension`]).
+#[cfg(feature = "adapters")]
+fn read_by_its_name(path: &Path) -> bool {
+    quarb_open::read_by_extension(path)
+}
+
+/// The calculator profile opens no source, so no extension belongs
+/// to a format that it reads: every other name is a database's, as
+/// it was.
+#[cfg(not(feature = "adapters"))]
+fn read_by_its_name(_: &Path) -> bool {
+    false
+}
+
 /// Whether `--save`'s name asks for files: an archive by its
 /// extension (`.tar.gz`, `.tgz`, `.tar`, `.zip`), or a directory by the
 /// `/` it ends in.
@@ -6537,22 +5966,63 @@ fn names_files(name: &str) -> bool {
             .any(|ext| lower.ends_with(ext))
 }
 
+/// Write a saved file whole: a JSON document, a delimited file, an
+/// archive. A name that stands is refused, unless the save is told
+/// to replace what stands there (`overwrite`). Without it the
+/// existence check and the create are one atomic open, so a
+/// concurrent writer cannot slip between.
+fn write_saved(path: &Path, bytes: &[u8], overwrite: bool) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    // (a directory under the name is never replaced: told as the
+    // save's refusal, where the open's own error was the system's)
+    if path.is_dir() {
+        return Err(already_exists(path));
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true);
+    if overwrite {
+        open.create(true).truncate(true);
+    } else {
+        open.create_new(true);
+    }
+    let mut file = match open.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(already_exists(path));
+        }
+        Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+    };
+    file.write_all(bytes)
+        .with_context(|| format!("writing {}", path.display()))
+}
+
 /// Write a result's files (the user's ruling of 2026-12-03): one
 /// file for each record with the fields `path` and `content`, into
 /// the archive the name asks for by its extension, or under the
 /// directory a name ending in `/` names. The records are checked
 /// before anything is written, and neither the archive nor the
-/// directory may exist. Until 0.76.0 `--save site.tar.gz` wrote a
-/// SQLite database under that name.
+/// directory may exist, unless the save is told to replace what
+/// stands under the name (`overwrite`). Until 0.76.0 `--save
+/// site.tar.gz` wrote a SQLite database under that name.
 #[cfg(feature = "adapters")]
-fn save_files(path: &Path, name: &str, values: &[Value], stamp: u64) -> anyhow::Result<()> {
+fn save_files(
+    path: &Path,
+    name: &str,
+    values: &[Value],
+    stamp: u64,
+    overwrite: bool,
+) -> anyhow::Result<()> {
     use quarb_archive::pack::{Packing, files, pack};
     use std::io::Write as _;
-    let files = files(values).map_err(|why| anyhow::anyhow!("--save {name}: {why}"))?;
+    let files = files(values).map_err(|why| save_refused(format!("--save {name}: {why}")))?;
     let Some(packing) = Packing::of_name(name) else {
-        // a directory: made here, so nothing in it is another's
+        // a directory: made here, so nothing in it is another's.
+        // One that stands is never replaced, with `--overwrite` as
+        // without it (L113, (b)): through the fourth working pin the
+        // option took the directory away whole, with the files of
+        // the save before and whatever else stood in it.
         if path.exists() {
-            anyhow::bail!("{} already exists (refusing to overwrite)", path.display());
+            return Err(already_exists(path));
         }
         std::fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
         for f in &files {
@@ -6570,88 +6040,73 @@ fn save_files(path: &Path, name: &str, values: &[Value], stamp: u64) -> anyhow::
         }
         return Ok(());
     };
-    let bytes =
-        pack(&files, packing, stamp).map_err(|why| anyhow::anyhow!("--save {name}: {why}"))?;
-    let mut file = match std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            anyhow::bail!("{} already exists (refusing to overwrite)", path.display())
-        }
-        Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
-    };
-    file.write_all(&bytes)
-        .with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
+    let bytes = pack(&files, packing, stamp)
+        .map_err(|why| save_refused(format!("--save {name}: {why}")))?;
+    write_saved(path, &bytes, overwrite)
 }
 
 /// The calculator profile links no archive writer.
 #[cfg(not(feature = "adapters"))]
-fn save_files(_: &Path, name: &str, _: &[Value], _: u64) -> anyhow::Result<()> {
-    anyhow::bail!(
+fn save_files(_: &Path, name: &str, _: &[Value], _: u64, _: bool) -> anyhow::Result<()> {
+    Err(save_refused(format!(
         "--save {name}: an archive or a directory of files is written by qua; this build writes \
-         .json and SQLite"
-    )
+         .json, .csv, .tsv and SQLite"
+    )))
 }
 
-/// Materialize a result: `.json` writes a JSON array (records as
-/// objects — the shape the JSON adapter reads back); an archive's
-/// name or a directory's writes the result's files ([`save_files`]);
-/// anything else writes a SQLite table (each record a row, its
-/// fields the columns, scalars a `value` column). Refuses to
-/// overwrite: an existing .json file, archive or directory, or an
-/// existing table in a .db. Answers what it saved, "row(s)" or
-/// "file(s)", for the tool's line.
+/// Materialize a result in the form its name asks for
+/// ([`SaveForm`]): `.json` writes a JSON array (records as objects,
+/// the shape the JSON adapter reads back); `.csv` and `.tsv` a
+/// delimited file, a header of the records' fields and a row a
+/// record, scalars a `value` column, in the canonical form whatever
+/// the output locale; an archive's name or a directory's the
+/// result's files ([`save_files`]); and a name of no format a SQLite
+/// table ([`save_table`]). What stands under the name is not
+/// replaced unless the save is told to (`overwrite`): a file, an
+/// archive or a directory that exists, and in a SQLite file a table
+/// of the same name, refuse the save. Answers what it saved,
+/// "row(s)" or "file(s)", for the tool's line.
 fn save_result(
     path: &Path,
     table: &str,
     values: Vec<Value>,
     stamp: u64,
+    overwrite: bool,
 ) -> anyhow::Result<&'static str> {
     let name = path.as_os_str().to_string_lossy();
-    if names_files(&name) {
-        save_files(path, &name, &values, stamp)?;
-        return Ok("file(s)");
+    match save_form(path, "--save ")? {
+        SaveForm::Files => {
+            save_files(path, &name, &values, stamp, overwrite)?;
+            Ok("file(s)")
+        }
+        SaveForm::Json => {
+            let items: Vec<String> = values.iter().map(|v| v.to_json()).collect();
+            let text = format!("[{}]\n", items.join(",\n "));
+            write_saved(path, text.as_bytes(), overwrite)?;
+            Ok("row(s)")
+        }
+        SaveForm::Delimited(delimiter) => {
+            // the engine's writer of `@| csv` with the canonical cell,
+            // whatever locale the run prints under: a point in a
+            // number, so that the file reads back as what was saved
+            let text = quarb::tabulate_with(&values, None, true, delimiter);
+            write_saved(path, format!("{text}\n").as_bytes(), overwrite)?;
+            Ok("row(s)")
+        }
+        SaveForm::Sqlite => {
+            save_table(path, table, values, overwrite)?;
+            Ok("row(s)")
+        }
     }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "json" {
-        use std::io::Write as _;
-        // create_new: the existence check and the create are one
-        // atomic open, so a concurrent writer cannot slip between.
-        let mut f = match std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(path)
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                anyhow::bail!("{} already exists (refusing to overwrite)", path.display())
-            }
-            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
-        };
-        let items: Vec<String> = values.iter().map(|v| v.to_json()).collect();
-        f.write_all(
-            format!(
-                "[{}]
-",
-                items.join(
-                    ",
- "
-                )
-            )
-            .as_bytes(),
-        )?;
-        return Ok("row(s)");
-    }
-    // SQLite: the records' fields are the columns (first-appearance union),
-    // scalars a single `value` column.
+}
+
+/// A result as a table of a SQLite file: the records' fields are the
+/// columns (first-appearance union), scalars a single `value`
+/// column. A table of the same name refuses the save, unless it is
+/// told to replace it (`overwrite`): the table is then dropped and
+/// made anew in the one transaction, and the rest of the database
+/// stands.
+fn save_table(path: &Path, table: &str, values: Vec<Value>, overwrite: bool) -> anyhow::Result<()> {
     let mut conn =
         rusqlite::Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
     let exists: i64 = conn.query_row(
@@ -6659,11 +6114,8 @@ fn save_result(
         [table],
         |r| r.get(0),
     )?;
-    if exists > 0 {
-        anyhow::bail!(
-            "table '{table}' already exists in {} (refusing to overwrite)",
-            path.display()
-        );
+    if exists > 0 && !overwrite {
+        return Err(save_refused(table_stands_said(table, path)));
     }
     let mut columns: Vec<String> = Vec::new();
     let all_records = values.iter().all(|v| matches!(v, Value::Record(_)));
@@ -6689,6 +6141,9 @@ fn save_result(
     // One transaction for the whole save: per-row implicit
     // transactions would fsync every insert.
     let tx = conn.transaction()?;
+    if exists > 0 {
+        tx.execute(&format!("DROP TABLE {}", ident(table)), [])?;
+    }
     tx.execute(
         &format!("CREATE TABLE {} ({})", ident(table), decl.join(", ")),
         [],
@@ -6723,7 +6178,7 @@ fn save_result(
         }
     }
     tx.commit()?;
-    Ok("row(s)")
+    Ok(())
 }
 
 fn sqlite_value(v: &Value) -> rusqlite::types::Value {
@@ -6774,8 +6229,10 @@ fn written_mount(one: &str) -> (Option<String>, String) {
 /// its NAME for its nodes (the user's ruling of 2026-12-05, D19),
 /// and the export declares what that name stands for in this run:
 /// the store or the file the mount's target names, with no userinfo
-/// and no option. A source that is no mount's name of this run (a
-/// derivation, `model:/books`) is declared as it stands.
+/// and no option. A source that is no mount's name of this run is
+/// declared as it stands. (Until 0.80 a node that a model elevated
+/// answered such a source, a derivation; it answers the sources of
+/// its value since.)
 fn declared_source(sources: &str, source: &str) -> String {
     sources
         .lines()
@@ -6803,24 +6260,90 @@ fn default_name(target: &str, i: usize) -> Option<String> {
     }
 }
 
+/// The one source's mount string as the command line wrote it, for
+/// the table of mounts (spec: The Provenance Layer, "its mount string
+/// … without the credentials a target carries": the readings, the
+/// path and every other option stay, since they say how the source
+/// is read). The export's header names the file or the store alone
+/// ([`quarb::target_source`]) whatever is written here.
+///
+/// (Each door handed the run the path after its options were taken
+/// off, the web level what follows `web:` and a database its file,
+/// so the table of an apex mount lost a file's options, the `web:`
+/// reading and a path's quotes: `notes.txt?format=yaml` read from the
+/// table was JSON, `semi.csv` had one column and `site` was a
+/// directory. A source under a name was written whole. The review of
+/// 2026-12-17, frontends B9.)
+fn written_source(cli: &Cli) -> String {
+    cli.paths
+        .first()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+}
+
 /// The sources' text for a run that may tell where its values were
 /// read: the export (`--kaiv`), the layer by the switch (`--prov`),
 /// and a query that names the session's setting (`session(--prov)`,
 /// which the parsed query decides: [`quarb::Query::asks_layer`]).
 /// Any other run is handed none.
 fn told_sources<'a>(cli: &Cli, query: &str, sources: &'a str) -> Option<&'a str> {
-    (cli.kaiv || layer_switch(cli) || query.contains("--prov")).then_some(sources)
+    // (a resident session serves queries it has not seen yet, and
+    // one of them may name the session's setting: it holds the text)
+    (cli.kaiv
+        || layer_switch(cli)
+        || query.contains("--prov")
+        || query.contains("-digest")
+        || cli.resident_serve)
+        .then_some(sources)
 }
 
 /// Whether the command line asks for the provenance layer: `--prov`,
-/// alone or with its file, or `--prov-fd`.
+/// alone or with its file, `--prov-fd`, or a digest's switch outside
+/// the export (the user's words of 2026-12-23: "whether it's
+/// digest-only or not, it goes in the same layer").
 fn layer_switch(cli: &Cli) -> bool {
-    cli.prov.is_some() || cli.prov_fd.is_some()
+    cli.prov.is_some() || cli.prov_fd.is_some() || (!cli.kaiv && digest_switches(cli).any())
+}
+
+/// The digests the command line asks for, each by its switch.
+fn digest_switches(cli: &Cli) -> quarb::EntryDigests {
+    quarb::EntryDigests {
+        node: cli.node_digest,
+        ancestry: cli.ancestry_digest,
+        subtree: cli.subtree_digest,
+    }
+}
+
+/// Whether the command line asks for the place in its layer, the
+/// source, the path and the identifier of each entry: `--prov` in
+/// each of its forms asks for it. `--prov-fd` is a place to write and
+/// asks for nothing by itself: beside a digest's switch the
+/// descriptor takes a layer of digests, and with no switch of content
+/// beside it the layer holds the place, as before the digests had
+/// switches. (The place and digests together on a descriptor:
+/// `--prov=/dev/fd/N` with the digest's switch.)
+fn place_switch(cli: &Cli) -> bool {
+    cli.prov.is_some() || (cli.prov_fd.is_some() && !digest_switches(cli).any())
+}
+
+/// The switch that asks for the layer, as a line names it.
+fn layer_option(cli: &Cli) -> &'static str {
+    if cli.prov.is_some() || cli.prov_fd.is_some() {
+        "--prov"
+    } else if cli.node_digest {
+        "--node-digest"
+    } else if cli.ancestry_digest {
+        "--ancestry-digest"
+    } else {
+        "--subtree-digest"
+    }
 }
 
 /// The table of mounts of a run (spec: The Provenance Layer): for
 /// each name a source is mounted under, its mount string without the
-/// credentials a target carries, an apex mount under the empty name.
+/// credentials a target carries, an apex mount under the name its
+/// provenance writes (`quarb::target::source_name`; the empty name
+/// until 0.80).
 /// An entry names its source by the mount's name, which is the run's
 /// own word, and the table is what lets the layer be read apart from
 /// the run. `sources` holds one mount string a line.
@@ -6834,7 +6357,7 @@ fn mounts_table(sources: &str) -> Vec<(String, String)> {
             let (name, target) = written_mount(one);
             let name = match name {
                 Some(name) => name,
-                None if apex => String::new(),
+                None if apex => quarb::target::source_name(&target),
                 None => default_name(&target, i).unwrap_or_default(),
             };
             (name, quarb::target::without_credentials(&target))
@@ -6842,7 +6365,7 @@ fn mounts_table(sources: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The name of the layer saved beside a saved answer (spec: The
+/// The name of the layer saved beside a saved result (spec: The
 /// Provenance Layer; the user's ruling of 2026-12-07, AS133): the
 /// file's name with `.prov` before its extension, `out.prov.json`
 /// beside `out.json`. The extension is what follows the last dot of
@@ -6850,12 +6373,12 @@ fn mounts_table(sources: &str) -> Vec<(String, String)> {
 /// that opens the name opens a hidden file's and is no extension's.)
 fn prov_beside(path: &Path) -> anyhow::Result<PathBuf> {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        anyhow::bail!(
+        return Err(save_refused(format!(
             "--save {}: the provenance is saved beside the file under its name with '.prov' \
              before the extension, and this name is not one to build it from: name the \
-             layer's file, --prov=FILE",
+             provenance layer's file, --prov=FILE",
             path.display()
-        );
+        )));
     };
     let beside = match name.rfind('.') {
         Some(at) if at > 0 => format!("{}.prov{}", &name[..at], &name[at..]),
@@ -6865,38 +6388,100 @@ fn prov_beside(path: &Path) -> anyhow::Result<PathBuf> {
 }
 
 /// Why a save to `path` is refused for what stands there, as
-/// [`save_result`] refuses it: a `.json` file that exists, or the
-/// table in a SQLite file that exists. Asked ahead where a run saves
-/// two files, so that neither is written where one is refused.
-fn save_taken(path: &Path, table: &str) -> Option<String> {
+/// [`save_result`] refuses it: a file that exists, or the table in a
+/// SQLite file that exists. Asked ahead where a run saves two files,
+/// so that neither is written where one is refused. A save that is
+/// told to replace what stands (`overwrite`) is barred by neither;
+/// what stands under a table's name and is no database bars it
+/// still.
+fn save_blocked(path: &Path, table: &str, form: SaveForm, overwrite: bool) -> Option<String> {
     if !path.exists() {
         return None;
     }
-    let json = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    if json {
-        return Some(format!(
-            "{} already exists (refusing to overwrite)",
-            path.display()
-        ));
+    if form != SaveForm::Sqlite {
+        // (a directory bars the save with the option too)
+        return (!overwrite || path.is_dir()).then(|| name_stands_said(path));
     }
-    let conn =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok()?;
-    let exists: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = ?1",
-            [table],
-            |r| r.get(0),
-        )
-        .ok()?;
-    (exists > 0).then(|| {
+    // What stands there and cannot be read as a database is in the
+    // way too: a file that is none, a directory. It was passed as a
+    // name not taken, so the run wrote the answer and then failed on
+    // the layer ("--prov: saving the provenance beside h1.db",
+    // "file is not a database"), and the second try was refused for
+    // the half the first had written. (The review of 2026-12-17,
+    // frontends B12.)
+    let unread = |e: rusqlite::Error| {
         format!(
-            "table '{table}' already exists in {} (refusing to overwrite)",
+            "{} stands and is no SQLite database to save into ({e})",
             path.display()
         )
+    };
+    let conn = match rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
+        Ok(conn) => conn,
+        Err(e) => return Some(unread(e)),
+    };
+    let exists: i64 = match conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = ?1",
+        [table],
+        |r| r.get(0),
+    ) {
+        Ok(n) => n,
+        Err(e) => return Some(unread(e)),
+    };
+    (exists > 0 && !overwrite).then(|| table_stands_said(table, path))
+}
+
+/// Whether a SQLite file holds a table of the name.
+fn table_stands(path: &Path, table: &str) -> bool {
+    path.is_file()
+        && rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = ?1",
+                    [table],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .is_ok_and(|n| n > 0)
+}
+
+/// Under `--overwrite`: the layer that an earlier save wrote beside
+/// the answer about to be replaced, where this run writes none in
+/// its place. `--overwrite` does not replace an answer and leave an
+/// older layer beside it (the engine's word with WI125): the save
+/// is refused with what stands and the two ways on, and nothing is
+/// taken away that the command line did not name. `written` is the
+/// layer's file that this run writes, where it writes one. The
+/// layer of a table is the table of its name in the layer's file.
+fn layer_left_behind(
+    path: &Path,
+    table: &str,
+    form: SaveForm,
+    written: Option<&Path>,
+) -> Option<String> {
+    let stands = |file: &Path| match form {
+        SaveForm::Sqlite => table_stands(file, table),
+        SaveForm::Files => false,
+        SaveForm::Json | SaveForm::Delimited(_) => file.is_file(),
+    };
+    let beside = prov_beside(path).ok()?;
+    if written == Some(beside.as_path()) || !stands(path) || !stands(&beside) {
+        return None;
+    }
+    let (name, layer) = (path.display(), beside.display());
+    Some(match form {
+        SaveForm::Sqlite => format!(
+            "--save {name} --overwrite: the table '{table}' of {layer} is the provenance of the \
+             table that is saved there, and would be left beside one that it does not describe; \
+             save the new result's provenance in its place (--prov), or take that table away"
+        ),
+        _ => format!(
+            "--save {name} --overwrite: {layer} is the provenance of the result that is saved \
+             there, and would be left beside one that it does not describe; save the new \
+             result's provenance in its place (--prov), or take the file away"
+        ),
     })
 }
 
@@ -6905,8 +6490,10 @@ fn save_taken(path: &Path, table: &str) -> Option<String> {
 /// run saves it, and the layer saved beside it in the form the
 /// answer is saved in, each value replaced by its provenance: the
 /// list of its entry records in a `.json` file, and its line in a
-/// cell of a SQLite table, which is a text, under the answer's table
-/// name and columns. The layer's file is the saved file's name with
+/// cell of a delimited file or of a SQLite table, which is a text,
+/// under the answer's columns and table name. Told to replace what
+/// stands (`--overwrite`), the save replaces the pair, the answer
+/// and its layer. The layer's file is the saved file's name with
 /// `.prov` before its extension, or the file `--prov=FILE` names,
 /// whose own name then says its form as a saved file's does. The
 /// table of mounts and the run's settings are written beside the
@@ -6924,6 +6511,7 @@ fn save_with_layer(
     query: &str,
     sources: &str,
     diagnostics: &[quarb::Diagnostic],
+    subtrees: Option<&[(String, Option<String>)]>,
     render: impl Fn(NodeId) -> String,
     oc: &OutputCtx,
 ) -> anyhow::Result<()> {
@@ -6934,35 +6522,56 @@ fn save_with_layer(
     };
     let beside_name = beside.as_os_str().to_string_lossy();
     if names_files(&name) {
-        anyhow::bail!(
+        return Err(save_refused(format!(
             "--save {name}: the provenance of a save of files is not written yet: save the \
-             files without --prov, or the answer as a .json file or a SQLite table"
-        );
+             files without --prov, or the result as a .json, .csv or .tsv file or a SQLite table"
+        )));
     }
     if names_files(&beside_name) {
-        anyhow::bail!(
-            "--prov={beside_name}: beside a saved answer the layer is saved as the answer is, \
-             in a .json file or a SQLite table, and this name is an archive's or a directory's"
-        );
+        return Err(save_refused(format!(
+            "--prov={beside_name}: beside a saved result the provenance layer is saved as the \
+             result is, \
+             in a .json, .csv or .tsv file or a SQLite table, and this name is an archive's or \
+             a directory's"
+        )));
     }
     if beside == path {
-        anyhow::bail!(
-            "--prov={name}: the layer's file is the saved file itself: name another, or leave \
-             the name to the save (--prov alone)"
-        );
+        return Err(save_refused(format!(
+            "--prov={name}: the provenance layer's file is the saved file itself: name another, \
+             or leave the name to the save (--prov alone)"
+        )));
     }
-    let is_json = |p: &Path| {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-    };
+    // A descriptor has no form beside a save, under either spelling:
+    // `--prov-fd=3 --save` is refused where the options are read, and
+    // `--prov=/dev/fd/3 --save` wrote a SQLite file through the
+    // descriptor. (The review of 2026-12-17, frontends B15.)
+    if descriptor_of(&beside).is_some() {
+        return Err(save_refused(format!(
+            "--prov={beside_name}: beside a saved result the provenance layer is saved as the \
+             result is, \
+             in a .json, .csv or .tsv file or a SQLite table, and this name is a descriptor's: \
+             name a file, or leave the name to the save (--prov alone)"
+        )));
+    }
+    // Each file's form is its own name's: the layer beside a
+    // delimited file is a delimited file, each cell the line of the
+    // cell in its place.
+    let form = save_form(path, "--save ")?;
+    let beside_form = save_form(&beside, "--prov=")?;
     // What stands in the way of either file is told before anything
     // is written, the answer's first, so a refusal leaves nothing
-    // half written.
-    for target in [path, beside.as_path()] {
-        if let Some(why) = save_taken(target, table) {
-            anyhow::bail!("{why}");
+    // half written. Told to replace what stands, the save replaces
+    // the pair; where the layer goes to a file of another name, the
+    // one that stands beside the answer would be left behind.
+    for (target, form) in [(path, form), (beside.as_path(), beside_form)] {
+        if let Some(why) = save_blocked(target, table, form, oc.overwrite) {
+            return Err(save_refused(why));
         }
+    }
+    if oc.overwrite
+        && let Some(why) = layer_left_behind(path, table, form, Some(&beside))
+    {
+        return Err(save_refused(why));
     }
     // The answer, as the plain door hands it to a save: nodes as
     // their locators where no thread holds a value, else the values.
@@ -6977,18 +6586,48 @@ fn save_with_layer(
     // The layer: at each place of each result the provenance of the
     // value there, the list of entry records where the form holds
     // structure and the line where a cell is a text.
-    let lines = !is_json(&beside);
-    let mirror: Vec<Value> = values
-        .iter()
-        .zip(&layers)
-        .map(|(value, layer)| {
-            if lines {
-                layer.lines_in_shape_of(value)
-            } else {
-                layer.in_shape_of(value)
+    let lines = beside_form != SaveForm::Json;
+    let place = |layer: &quarb::Layer, value: &Value| {
+        if lines {
+            layer.lines_in_shape_of(value)
+        } else {
+            layer.in_shape_of(value)
+        }
+    };
+    // A table and a library value are saved as their rows (see the
+    // plain save), and the layer's file has one row for each: a row's
+    // own layer where the layer keeps the rows apart, and the whole's
+    // where a command computed the table as a whole.
+    let mut spread: Vec<Value> = Vec::with_capacity(values.len());
+    let mut mirror: Vec<Value> = Vec::with_capacity(values.len());
+    for (value, layer) in values.into_iter().zip(&layers) {
+        let its_rows = match &value {
+            Value::Table(t) => Some(t.rows_value()),
+            Value::Foreign(f) => f.rows().ok(),
+            _ => None,
+        };
+        match its_rows {
+            Some(Value::List(items)) => {
+                let own: Vec<&quarb::Layer> = match layer {
+                    quarb::Layer::List(rows) if rows.len() == items.len() => rows.iter().collect(),
+                    whole => vec![whole; items.len()],
+                };
+                for (item, layer) in items.iter().zip(own) {
+                    mirror.push(place(layer, item));
+                    spread.push(item.clone());
+                }
             }
-        })
-        .collect();
+            Some(other) => {
+                mirror.push(place(layer, &other));
+                spread.push(other);
+            }
+            None => {
+                mirror.push(place(layer, &value));
+                spread.push(value);
+            }
+        }
+    }
+    let values = spread;
     let n = values.len();
     // files are stamped with the run's instant, and with the epoch
     // under a reproducible run
@@ -6997,10 +6636,22 @@ fn save_with_layer(
     } else {
         u64::try_from(oc.now.0).unwrap_or(0)
     };
-    let what = save_result(path, table, values, stamp)?;
-    save_result(&beside, table, mirror, stamp)
+    // (the files' digests first: a file that cannot be read for its
+    // digest fails the run before the answer and its layer are saved)
+    let taken = take_file_digests(&beside, sources, oc)?;
+    let what = save_result(path, table, values, stamp, oc.overwrite)?;
+    save_result(&beside, table, mirror, stamp, oc.overwrite)
         .with_context(|| format!("--prov: saving the provenance beside {name}"))?;
-    write_sidecar(&beside, query, sources, diagnostics, oc)?;
+    write_sidecar(
+        &beside,
+        query,
+        sources,
+        diagnostics,
+        subtrees,
+        taken,
+        Some(path),
+        oc,
+    )?;
     eprintln!("saved {n} {what} to {}", path.display());
     eprintln!("saved the provenance to {}", beside.display());
     Ok(())
@@ -7151,7 +6802,7 @@ fn adopt_descriptor(n: u32, typed: &str) -> anyhow::Result<std::sync::Arc<std::f
     use std::os::fd::FromRawFd as _;
     if n < 3 {
         anyhow::bail!(
-            "{typed}: descriptors 0, 1 and 2 are the run's input, its answer and its \
+            "{typed}: descriptors 0, 1 and 2 are the run's input, its result and its \
              diagnostics; the provenance takes one from 3 up, as in `3> prov.csv`"
         );
     }
@@ -7199,6 +6850,85 @@ fn names_a_descriptor(file: &Path) -> bool {
     file.starts_with("/dev") || file.starts_with("/proc")
 }
 
+/// The file digest of each source that is a file (the user's ruling
+/// of 2026-12-22, AT3): the SHA-256 of the file's bytes under the
+/// mount's name, as the table of mounts names it, in the order of
+/// the mounts. The file is what the mount's target names with no
+/// reading in front and no option after ([`quarb::target_source`]),
+/// as [`quarb::source_modified`] finds it. A source that is no file
+/// of this machine has none: a directory, a store, an address, and
+/// standard input. A SQLite database, an archive and a workbook are
+/// files, and theirs is taken over their bytes as they stand.
+fn file_digests(sources: &str, oc: &OutputCtx) -> anyhow::Result<Vec<(String, String)>> {
+    // (standard input stands in the table under a word of the
+    // tool's, which may be a file's name in the working directory)
+    if oc.no_inputs {
+        return Ok(Vec::new());
+    }
+    let mut digests = Vec::new();
+    for (name, one) in mounts_table(sources)
+        .into_iter()
+        .map(|(name, _)| name)
+        .zip(sources.lines())
+    {
+        let file = quarb::target_source(&written_mount(one).1);
+        let path = Path::new(&file);
+        if file == "-" || !std::fs::metadata(path).is_ok_and(|md| md.is_file()) {
+            continue;
+        }
+        let digest = quarb::file_digest(path)
+            .with_context(|| format!("{file}: reading the file for its digest"))?;
+        digests.push((name, digest));
+    }
+    Ok(digests)
+}
+
+/// The digests of the files a sidecar names, taken before anything
+/// is written (lang's reading of 2026-12-23: "a file digest that
+/// cannot be taken fails the run before the layer is written"): each
+/// source that is a file, and the model where one is set. A run that
+/// fails here leaves nothing behind, where it left a layer without
+/// its table. `None` where the run writes no sidecar (a layer that
+/// went to a descriptor, with no file named for the table): no file
+/// is read for a digest that nothing would hold.
+struct FileDigests {
+    files: Vec<(String, String)>,
+    model: Option<String>,
+}
+
+fn take_file_digests(
+    mirror: &Path,
+    sources: &str,
+    oc: &OutputCtx,
+) -> anyhow::Result<Option<FileDigests>> {
+    if oc.prov_meta.is_none() && names_a_descriptor(mirror) {
+        return Ok(None);
+    }
+    let files = file_digests(sources, oc)?;
+    let model = match &oc.model_name {
+        Some(model) => Some(
+            quarb::file_digest(Path::new(model))
+                .with_context(|| format!("--model {model}: reading the file for its digest"))?,
+        ),
+        None => None,
+    };
+    Ok(Some(FileDigests { files, model }))
+}
+
+/// What a reading of a run's results told of a node that has no
+/// digest (`NO_DIGEST`), put among the run's own lines: the layer
+/// and the digests of the sources are read once the run has ended
+/// and its lines are taken. One line a run, as the run tells it.
+fn tell_no_digest(diagnostics: &mut Vec<quarb::Diagnostic>, untold: Option<quarb::Diagnostic>) {
+    if let Some(line) = untold
+        && !diagnostics
+            .iter()
+            .any(|d| d.code == quarb::diagnostic::NO_DIGEST)
+    {
+        diagnostics.push(line);
+    }
+}
+
 /// The sidecar of a layer written apart (the user's ruling of
 /// 2026-12-07, AS127 and AS131): one small JSON document of what the
 /// layer stands on, which has no place in the data's shape. An entry
@@ -7210,6 +6940,23 @@ fn names_a_descriptor(file: &Path) -> bool {
 /// `"all"`), `reproducible`, `model` where one is set, and `seed`
 /// where the run used one, given or drawn.
 ///
+/// After them, the digests (the user's ruling of 2026-12-22, AT3:
+/// "The provenance layer's meta always carries the file digest of
+/// each source that is a file, and of the model. Under
+/// `--subtree-digest` … the meta carries the subtree digest of each
+/// source's root"): `file-digests`, always, a member for each mount
+/// that is a file under the mount's name as `mounts` has it, the
+/// SHA-256 of the file's bytes ([`file_digests`]); `model-digest`
+/// where a model is set, the same of the model's file; and
+/// `tree-digests` where the switch asks, a member for each mount
+/// (`subtrees`, as [`quarb::source_subtree_digests`] hands them),
+/// null for a source that has no digest. Then the seal (the names
+/// are the user's of 2026-12-23: "Change the spec terminology to
+/// provenance-digest and result-digest"): `provenance-digest`, the
+/// SHA-256 of the bytes of the provenance layer's file, and
+/// `result-digest`, that of the saved result's file (`answer`) where
+/// the run saved one. Until 0.80 the sidecar held no digest.
+///
 /// Beside a mirror with a name it is `FILE.meta.json`; `--prov-meta`
 /// names it elsewhere. A mirror written to a descriptor has no name
 /// to stand beside, and has a sidecar only where the switch names
@@ -7219,6 +6966,9 @@ fn write_sidecar(
     query: &str,
     sources: &str,
     diagnostics: &[quarb::Diagnostic],
+    subtrees: Option<&[(String, Option<String>)]>,
+    taken: Option<FileDigests>,
+    answer: Option<&Path>,
     oc: &OutputCtx,
 ) -> anyhow::Result<()> {
     let target = match (&oc.prov_meta, names_a_descriptor(mirror)) {
@@ -7306,6 +7056,76 @@ fn write_sidecar(
     if let Some(seed) = seed {
         members.push(("seed".to_string(), Value::Int(seed as i64)));
     }
+    let text = |digest: String| Value::Str(digest);
+    // (taken before the layer was written, [`take_file_digests`]; a
+    // caller that took none is one that writes no sidecar, and did
+    // not come this far)
+    let FileDigests { files, model } = match taken {
+        Some(taken) => taken,
+        None => FileDigests {
+            files: file_digests(sources, oc)?,
+            model: None,
+        },
+    };
+    members.push((
+        "file-digests".to_string(),
+        Value::record(
+            files
+                .into_iter()
+                .map(|(name, digest)| (name, text(digest)))
+                .collect(),
+        ),
+    ));
+    if let Some(digest) = model {
+        members.push(("model-digest".to_string(), text(digest)));
+    }
+    if let Some(subtrees) = subtrees {
+        // (a member for each mount of the table, under its name)
+        let of = |name: &str| {
+            subtrees
+                .iter()
+                .find(|(mount, _)| mount == name)
+                .and_then(|(_, digest)| digest.clone())
+        };
+        members.push((
+            "tree-digests".to_string(),
+            Value::record(
+                mounts_table(sources)
+                    .into_iter()
+                    .map(|(name, _)| {
+                        let digest = of(&name).map_or(Value::Null, text);
+                        (name, digest)
+                    })
+                    .collect(),
+            ),
+        ));
+    }
+    // The seal (the user's ruling of 2026-12-23 on L118: "OK, now I
+    // understand the seal. Yes, add in 0.80."): the SHA-256 of the
+    // bytes of the layer's file, and of the answer's file where the
+    // run saved the answer to one, so that this file names by its
+    // digest every file the run read and every file it wrote, and
+    // one signature on it holds for all of them. A layer that went
+    // to a descriptor is no file of a name, and an answer that went
+    // to the screen is none.
+    if !names_a_descriptor(mirror) {
+        let digest = quarb::file_digest(mirror).with_context(|| {
+            format!(
+                "{}: reading the provenance layer's file for its digest",
+                mirror.display()
+            )
+        })?;
+        members.push(("provenance-digest".to_string(), text(digest)));
+    }
+    if let Some(answer) = answer {
+        let digest = quarb::file_digest(answer).with_context(|| {
+            format!(
+                "{}: reading the saved result for its digest",
+                answer.display()
+            )
+        })?;
+        members.push(("result-digest".to_string(), text(digest)));
+    }
     std::fs::write(&target, format!("{}\n", Value::record(members).to_json())).with_context(|| {
         format!(
             "{}: writing the table of mounts and the run's settings",
@@ -7314,9 +7134,11 @@ fn write_sidecar(
     })
 }
 
-/// The provenance layer beside the answer (`--prov`). In the plain
-/// form, under each result a line for each list of entries, with
-/// where in the result it stands and the locators it was read from.
+/// The provenance layer beside the answer (`--prov`, or a digest's
+/// switch alone: `place` says whether the entries name their place).
+/// In the plain form, under each result a line for each list of
+/// entries, with where in the result it stands and what the entries
+/// hold.
 /// With `--json`, one document of four members: `results`, the
 /// answer as `--json` prints it, `provenance`, the lists of entries
 /// in the answer's shape, `mounts`, the table of mounts, and
@@ -7324,6 +7146,7 @@ fn write_sidecar(
 fn emit_prov(
     rows: Vec<quarb::Traced>,
     layers: Vec<quarb::Layer>,
+    place: bool,
     sources: &str,
     render: impl Fn(NodeId) -> String,
     diagnostics: &[quarb::Diagnostic],
@@ -7436,11 +7259,22 @@ fn emit_prov(
                 told.join(", ")
             )?;
         }
+        Output::Jsonl | Output::Table | Output::Csv if place => {
+            anyhow::bail!(
+                "--prov shows the provenance layer under each result of the plain form, or as \
+                 one document with --json. Beside --jsonl, --csv or --pretty it is written to \
+                 a file of its own, in the result's format: --prov=FILE"
+            );
+        }
+        // (a digest's switch with no --prov: the refusal named --prov,
+        // which the run was not given, and its way out adds the place)
         Output::Jsonl | Output::Table | Output::Csv => {
             anyhow::bail!(
-                "--prov shows the layer under each result of the plain form, or as one \
-                 document with --json. Beside --jsonl, --csv or --pretty it is written to a \
-                 file of its own, in the answer's format: --prov=FILE"
+                "a digest's switch alone shows the provenance layer of digests under each \
+                 result of the plain form, or as one document with --json. Beside --jsonl, \
+                 --csv or --pretty the provenance layer is written apart, in the result's \
+                 format: to a descriptor with --prov-fd=N, the digests alone, or to a file \
+                 with --prov=FILE, which holds each entry's place too"
             );
         }
     }
@@ -7464,17 +7298,25 @@ fn emit_prov(
 /// open namespaces, lists open arrays); quantities keep their unit
 /// (`!float:B`). What canonical kaiv cannot hold on a flat line
 /// falls back to its JSON text (quoted, single-line) as `str`.
+///
+/// Under a digest's switch (`digests`: for each node the export may
+/// name, the digests asked for as a line writes them, each after its
+/// stars, and no member for a node that has none) every entry bears
+/// the digests of the node it was read from
+/// ([`digests_on_a_line`]); without a switch no line bears one.
 fn emit_kaiv(
     rows: &[quarb::Traced],
     source: &str,
     render: impl Fn(NodeId) -> String,
     prov_of: impl Fn(NodeId) -> quarb::ProvenanceList,
     cap: usize,
+    digests: Option<&std::collections::HashMap<NodeId, String>>,
 ) -> anyhow::Result<String> {
     use kaiv::{KaivBuilder, ProvEntry, Provenance};
-    use quarb::Prov;
     use quarb::kaiv_out::{ProvCtx, ident_of, kaiv_put};
     let mut b = KaivBuilder::new();
+    // (the word that carries a digest through the builder)
+    let carrier = digests.map(|_| DigestCarrier::new());
     // A query that reads nothing, `= 42`, has no source to declare:
     // until 0.78 its export opened `.?q stdin` (lang's finding S17).
     // An expression head that grafts a text and reads its nodes has
@@ -7495,17 +7337,7 @@ fn emit_kaiv(
     }
     // Every node a leaf may be attributed to, in first-appearance
     // order: the row's own, then its value's origins, tree-walked.
-    fn origin_nodes(p: &Prov, out: &mut Vec<NodeId>) {
-        out.extend(p.origins.positions().map(quarb::NodeId::from));
-        for (_, q) in p.parts.iter() {
-            origin_nodes(q, out);
-        }
-    }
-    let mut nodes: Vec<NodeId> = Vec::new();
-    for r in rows {
-        nodes.push(r.node);
-        origin_nodes(&r.prov, &mut nodes);
-    }
+    let nodes = exported_nodes(rows);
     // Declare each distinct source once under a short id — the
     // point of the declaration is that the URI is written once, up
     // top. A source the builder refuses maps to the fallback.
@@ -7574,6 +7406,9 @@ fn emit_kaiv(
         // the origins' own records elide is counted.
         let entries_of = |ns: Vec<NodeId>, more: u32| -> Option<Provenance> {
             let mut entries: Vec<ProvEntry> = Vec::new();
+            // (the node each entry was first read from, for its
+            // digest)
+            let mut read_at: Vec<NodeId> = Vec::new();
             let mut elided = more;
             for n in ns {
                 let list = prov_of(n);
@@ -7595,8 +7430,21 @@ fn emit_kaiv(
                                 entries[at].timestamp = e.timestamp;
                             }
                         }
-                        None if entries.len() < cap => entries.push(e),
+                        None if entries.len() < cap => {
+                            entries.push(e);
+                            read_at.push(n);
+                        }
                         None => elided = elided.saturating_add(1),
+                    }
+                }
+            }
+            // a digest's switch: each entry with the digests of its
+            // node, after the entries that name one datum were made
+            // one
+            if let (Some(digests), Some(carrier)) = (digests, &carrier) {
+                for (e, n) in entries.iter_mut().zip(&read_at) {
+                    if let Some(digest) = digests.get(n) {
+                        e.dpid = Some(carrier.carried(e.dpid.as_deref(), digest));
                     }
                 }
             }
@@ -7647,7 +7495,151 @@ fn emit_kaiv(
             }
         }
     }
-    b.finish().map_err(kaiv_err)
+    let document = b.finish().map_err(kaiv_err)?;
+    Ok(match &carrier {
+        Some(carrier) => carrier.written(&document),
+        None => document,
+    })
+}
+
+/// Every node a line of the export may be attributed to, in
+/// first-appearance order: each result's own, then its value's
+/// origins, tree-walked.
+fn exported_nodes(rows: &[quarb::Traced]) -> Vec<NodeId> {
+    let mut nodes: Vec<NodeId> = Vec::new();
+    for r in rows {
+        nodes.push(r.node);
+        origin_nodes(&r.prov, &mut nodes);
+    }
+    nodes
+}
+
+/// The nodes a value was read from, its parts' after its own.
+fn origin_nodes(p: &quarb::Prov, out: &mut Vec<NodeId>) {
+    out.extend(p.origins.positions().map(quarb::NodeId::from));
+    for (_, q) in p.parts.iter() {
+        origin_nodes(q, out);
+    }
+}
+
+/// An entry's identifier and the digests of its node as a line of
+/// the export bears them: the digests after the identifier, each
+/// after its stars, `#dpid*…**…***…`, as a provenance string writes
+/// them (the user's words of 2026-12-23: "*{node-digest},
+/// **{ancestor-digest}, and ***{subtree-digest} so each is
+/// independent and they are composable"), and where the entry has no
+/// identifier the digests stand alone. `digests` is that text, as
+/// `quarb::digests_written` hands it. Through the working pins of
+/// 0.80 the line bore the ancestry digest alone, after `##sha256:`.
+///
+/// The grammar of a Darbor line is its documents' own, and this is
+/// the one place that writes digests there. No reader of a digest on
+/// such a line is built.
+fn digests_on_a_line(dpid: Option<&str>, digests: &str) -> String {
+    match dpid {
+        Some(dpid) => format!("#{dpid}{digests}"),
+        None => digests.to_string(),
+    }
+}
+
+/// How the digests reach a line of the export. The builder of the
+/// lines (the `kaiv` crate) has no place for a digest in an entry
+/// and checks an identifier's characters, so a star cannot be handed
+/// to it: the digests go through it at the end of the entry's
+/// identifier, after a word that no text of the document holds, each
+/// as a letter for its mark (`n` the node digest, `a` the ancestry
+/// digest, `s` the subtree digest) and its 64 characters, a `z`
+/// after the last, and the finished document is written with
+/// [`digests_on_a_line`] in the place of each. The word is drawn
+/// anew for each export, so no value of the data can hold it.
+struct DigestCarrier(String);
+
+impl DigestCarrier {
+    fn new() -> DigestCarrier {
+        use std::hash::{BuildHasher as _, Hasher as _};
+        let drawn = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        DigestCarrier(format!("Qd{drawn:016x}g"))
+    }
+
+    /// The identifier that carries `digests` through the builder:
+    /// the entry's own, where it has one, the word, and each digest
+    /// as its letter and its hexadecimal characters. `digests` is
+    /// the digests as a line writes them, each after its stars.
+    fn carried(&self, dpid: Option<&str>, digests: &str) -> String {
+        let mut code = String::with_capacity(digests.len() + 1);
+        let mut rest = digests;
+        while !rest.is_empty() {
+            let stars = rest.bytes().take_while(|b| *b == b'*').count();
+            let Some(letter) = [None, Some('n'), Some('a'), Some('s')]
+                .get(stars)
+                .copied()
+                .flatten()
+            else {
+                break;
+            };
+            let hex = &rest[stars..];
+            let len = hex.bytes().take_while(u8::is_ascii_hexdigit).count();
+            code.push(letter);
+            code.push_str(&hex[..len]);
+            rest = &hex[len..];
+        }
+        format!("{}{}{code}z", dpid.unwrap_or(""), self.0)
+    }
+
+    /// The finished document with the carried digests written as a
+    /// line bears them.
+    fn written(&self, document: &str) -> String {
+        const HEX: usize = 64;
+        let mut out = String::with_capacity(document.len() + 64);
+        let mut rest = document;
+        while let Some(at) = rest.find(&self.0) {
+            let (before, after) = (&rest[..at], &rest[at + self.0.len()..]);
+            // the identifier before the word, back to its `#`
+            let Some(mark) = before.rfind('#') else {
+                break;
+            };
+            let dpid = &before[mark + 1..];
+            // the digests: a letter and its characters each, to `z`
+            let mut digests = String::new();
+            let mut tail = after;
+            let whole = loop {
+                let mut chars = tail.chars();
+                match chars.next() {
+                    Some('z') => {
+                        tail = chars.as_str();
+                        break true;
+                    }
+                    Some(letter @ ('n' | 'a' | 's')) => {
+                        let hex = chars.as_str();
+                        if hex.len() < HEX || !hex.is_char_boundary(HEX) {
+                            break false;
+                        }
+                        digests.push_str(match letter {
+                            'n' => "*",
+                            'a' => "**",
+                            _ => "***",
+                        });
+                        digests.push_str(&hex[..HEX]);
+                        tail = &hex[HEX..];
+                    }
+                    _ => break false,
+                }
+            };
+            if !whole {
+                break;
+            }
+            out.push_str(&before[..mark]);
+            out.push_str(&digests_on_a_line(
+                (!dpid.is_empty()).then_some(dpid),
+                &digests,
+            ));
+            rest = tail;
+        }
+        out.push_str(rest);
+        out
+    }
 }
 
 fn kaiv_err(e: kaiv::PipelineError) -> anyhow::Error {
@@ -7773,6 +7765,7 @@ mod tests {
             render,
             |n| ProvenanceList::single(prov_of(n)),
             8,
+            None,
         )
         .unwrap();
         // One declaration per distinct source, after the fallback.
@@ -7805,6 +7798,7 @@ mod tests {
                 })
             },
             8,
+            None,
         )
         .unwrap();
         assert!(root.contains(".?src1 books.csv\n"), "{root}");
@@ -7842,6 +7836,7 @@ mod tests {
             |_| "/0".to_string(),
             |_| ProvenanceList::default(),
             8,
+            None,
         )
         .unwrap();
         assert!(nested.contains("(/r)"), "{nested}");
@@ -7857,6 +7852,7 @@ mod tests {
             |n: NodeId| format!("/r/{}", n.0),
             |_| ProvenanceList::default(),
             8,
+            None,
         )
         .unwrap();
         assert!(plain.contains(".?q data.json\n"));
@@ -7893,7 +7889,7 @@ mod tests {
         let run = "s=neo4j://ada:s3cret@db:7687/app?key=id\nshelf.json";
         assert_eq!(super::declared_source(run, "s"), "neo4j://db:7687/app");
         assert_eq!(super::declared_source(run, "shelf"), "shelf.json");
-        assert_eq!(super::declared_source(run, "model:/books"), "model:/books");
+        assert_eq!(super::declared_source(run, "annals"), "annals");
     }
 
     #[test]
@@ -7936,7 +7932,8 @@ mod tests {
             topic: Some(rec),
             prov,
         }];
-        let out = super::emit_kaiv(&rows, "t", |n| format!("/r/{}", n.0), prov_of, 8).unwrap();
+        let out =
+            super::emit_kaiv(&rows, "t", |n| format!("/r/{}", n.0), prov_of, 8, None).unwrap();
         assert!(out.contains(".?src1 https://s.example.com/3\n"), "{out}");
         assert!(out.contains(".?src2 https://s.example.com/1\n"), "{out}");
         assert!(out.contains(".?src3 https://s.example.com/2\n"), "{out}");
@@ -7964,7 +7961,8 @@ mod tests {
             other => panic!("{other:?}"),
         };
         // (in the line a name that holds one of the line's marks is
-        // in quotes, ruling AS125: the table's `@` is the name's)
+        // in quotes, ruling AS125: the table's `@` is the name's. A
+        // run that asks for no digest writes none, spec: Digests.)
         assert_eq!(
             prov("/@results/0/n:provenance"),
             ["?/\"@results\"/0/n@2026-07-18T12:00:00Z#row-1"]
@@ -7991,7 +7989,8 @@ mod tests {
             topic: Some(Value::Int(78)),
             prov: Prov::leaf(o),
         }];
-        let out = super::emit_kaiv(&rows, "t", |n| format!("/r/{}", n.0), prov_of, 3).unwrap();
+        let out =
+            super::emit_kaiv(&rows, "t", |n| format!("/r/{}", n.0), prov_of, 3, None).unwrap();
         let line = out.lines().find(|l| l.starts_with("!int?")).unwrap();
         assert_eq!(line.matches("#row-").count(), 3, "{line}");
         assert!(line.ends_with(";+9"), "{line}");
@@ -8021,7 +8020,7 @@ mod tests {
             topic: Some(Value::Int(1)),
             prov: at(&[1, 2]),
         }];
-        let out = super::emit_kaiv(&rows, "t", |n| format!("/r/{}", n.0), same, 8).unwrap();
+        let out = super::emit_kaiv(&rows, "t", |n| format!("/r/{}", n.0), same, 8, None).unwrap();
         assert!(out.contains("!int?src1#row-x\nvalue=1\n"), "{out}");
     }
 

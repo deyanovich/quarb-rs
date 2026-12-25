@@ -1,7 +1,7 @@
 //! Opening a source into a queryable adapter, and running queries
 //! against it.
 //!
-//! `AstAdapter` is object-safe, but each adapter's *render* method
+//! `ArborAdapter` is object-safe, but each adapter's *render* method
 //! (`pointer` / `locator` / `path`) is an inherent method, not on the
 //! trait — so, as the Python bindings do, we hold one of a fixed set
 //! of adapter families in an enum and dispatch render (and the
@@ -81,6 +81,19 @@ pub enum Doc {
     /// renderer — the carrier for scheme targets opened through
     /// qua's dispatch (`gcl:`, `kafka:`, `neo4j://`, …).
     Boxed(Dyn, Box<dyn Fn(NodeId) -> String>, &'static str),
+    /// A relational source mounted alone, as [`Doc::Boxed`] carries
+    /// one, with its statements door: a line of a session asks the
+    /// door before the engine runs, and the door sends the statement
+    /// a one-shot run of the line's query would send
+    /// (`quarb_open::ladder::Statements`; `SQL-OPTIMIZATION.md`,
+    /// section 7, item 6).
+    #[cfg(feature = "native")]
+    Relational(
+        Dyn,
+        Box<dyn Fn(NodeId) -> String>,
+        &'static str,
+        Rc<dyn quarb_open::ladder::Statements>,
+    ),
 }
 
 /// What a layered run hands ([`Doc::run_layered`]): the results as
@@ -93,12 +106,26 @@ pub struct Layered {
     pub diagnostics: Vec<quarb::Diagnostic>,
 }
 
+/// What the making of a run's layers told of a node that has no
+/// digest (`NO_DIGEST`), put among the run's own lines: the layers
+/// are made once the run has ended and its lines are taken. One line
+/// a run, as the run tells it.
+fn tell_no_digest(diagnostics: &mut Vec<quarb::Diagnostic>, untold: Option<quarb::Diagnostic>) {
+    if let Some(line) = untold
+        && !diagnostics
+            .iter()
+            .any(|d| d.code == quarb::diagnostic::NO_DIGEST)
+    {
+        diagnostics.push(line);
+    }
+}
+
 /// A boxed adapter as an adapter — plain delegation, every method
 /// forwarded.
-pub struct Dyn(pub Box<dyn quarb::AstAdapter>);
+pub struct Dyn(pub Box<dyn quarb::ArborAdapter>);
 
-impl quarb::AstAdapter for Dyn {
-    quarb::forward_ast_adapter!(0);
+impl quarb::ArborAdapter for Dyn {
+    quarb::forward_arbor_adapter!(0);
 }
 
 impl Doc {
@@ -297,7 +324,7 @@ impl Doc {
     /// `--model` enrichment layer wraps (one match, so the model
     /// paths avoid duplicating the variant arms). Wasm-safe; the
     /// native-only variants are compiled in only under `native`.
-    pub(crate) fn base_dyn(&self) -> &dyn quarb::AstAdapter {
+    pub(crate) fn base_dyn(&self) -> &dyn quarb::ArborAdapter {
         match self {
             Doc::Json(a) => a,
             Doc::Csv(a) => a,
@@ -308,6 +335,18 @@ impl Doc {
             Doc::Sqlite(a) => a,
             Doc::Mount(a, _) => a,
             Doc::Boxed(a, _, _) => &*a.0,
+            #[cfg(feature = "native")]
+            Doc::Relational(a, _, _, _) => &*a.0,
+        }
+    }
+
+    /// The statements door of a relational source mounted alone
+    /// ([`Doc::Relational`]); `None` for every other document.
+    #[cfg(feature = "native")]
+    pub fn statements(&self) -> Option<&Rc<dyn quarb_open::ladder::Statements>> {
+        match self {
+            Doc::Relational(_, _, _, door) => Some(door),
+            _ => None,
         }
     }
 
@@ -359,13 +398,27 @@ impl Doc {
     /// for the provenance layer (spec: The Provenance Layer): each
     /// result as a cell with the layer of its provenance beside it,
     /// through the model where the session has one. The answer is
-    /// the plain run's.
+    /// the plain run's. An entry bears the digests that `run` asks
+    /// for (`Run::entry_digests`), and with `place` false, a session
+    /// that asks for a digest and for no provenance, the layer is
+    /// one of digests alone.
     pub fn run_layered(
         &self,
         query: &str,
         run: &Run,
         model: Option<&quarb_model::Model>,
+        place: bool,
     ) -> quarb::Result<Layered> {
+        let asked = |layers: Vec<quarb::Layer>| -> Vec<quarb::Layer> {
+            if place {
+                layers
+            } else {
+                layers
+                    .into_iter()
+                    .map(quarb::Layer::digests_alone)
+                    .collect()
+            }
+        };
         self.base_dyn().refresh();
         let base = quarb_model::Borrowed(self.base_dyn());
         let cell = |row: quarb::Traced, render: &dyn Fn(NodeId) -> String| match row.topic {
@@ -381,11 +434,11 @@ impl Doc {
                 })?;
                 let parsed =
                     quarb::Query::parse_with(query, &quarb::Defs::default(), &enriched, run)?;
-                let (rows, refs, diagnostics) = parsed.run_traced_told(&enriched, run)?;
-                let layers = rows
-                    .iter()
-                    .map(|row| quarb::provenance_layer(&enriched, row))
-                    .collect();
+                let (rows, refs, mut diagnostics) = parsed.run_traced_told(&enriched, run)?;
+                let (layers, untold) = quarb::provenance_layers(&enriched, &rows);
+                diagnostics.extend(quarb::origins_bound(&layers, run.entry_digests));
+                let layers = asked(layers);
+                tell_no_digest(&mut diagnostics, untold);
                 let render = |n: NodeId| enriched.locator(n, |bn| self.render(bn));
                 Ok(Layered {
                     cells: rows.into_iter().map(|row| cell(row, &render)).collect(),
@@ -396,11 +449,11 @@ impl Doc {
             }
             None => {
                 let parsed = quarb::Query::parse_with(query, &quarb::Defs::default(), &base, run)?;
-                let (rows, refs, diagnostics) = parsed.run_traced_told(&base, run)?;
-                let layers = rows
-                    .iter()
-                    .map(|row| quarb::provenance_layer(&base, row))
-                    .collect();
+                let (rows, refs, mut diagnostics) = parsed.run_traced_told(&base, run)?;
+                let (layers, untold) = quarb::provenance_layers(&base, &rows);
+                diagnostics.extend(quarb::origins_bound(&layers, run.entry_digests));
+                let layers = asked(layers);
+                tell_no_digest(&mut diagnostics, untold);
                 let render = |n: NodeId| self.render(n);
                 Ok(Layered {
                     cells: rows.into_iter().map(|row| cell(row, &render)).collect(),
@@ -455,6 +508,8 @@ impl Doc {
             Doc::Sqlite(a) => go!(a),
             Doc::Mount(a, _) => go!(a),
             Doc::Boxed(a, _, _) => go!(a),
+            #[cfg(feature = "native")]
+            Doc::Relational(a, _, _, _) => go!(a),
         }
     }
 
@@ -481,6 +536,8 @@ impl Doc {
             Doc::Sqlite(a) => go!(a),
             Doc::Mount(a, _) => go!(a),
             Doc::Boxed(a, _, _) => go!(a),
+            #[cfg(feature = "native")]
+            Doc::Relational(a, _, _, _) => go!(a),
         }
     }
 
@@ -490,6 +547,31 @@ impl Doc {
     /// columns, else its locator.
     pub fn table_rows(&self, result: QueryResult, columns: &[String]) -> Vec<Value> {
         quarb::table_rows_of(self.base_dyn(), result, columns, &|n| self.render(n))
+    }
+
+    /// The static plan of `query` against the `--model`-enriched
+    /// view of this document, the view [`run_modeled`](Self::run_modeled)
+    /// runs it over: the model's containers, references and edges
+    /// priced with the base's own steps.
+    pub fn plan_modeled(
+        &self,
+        query: &str,
+        run: &Run,
+        budget: Option<&quarb::plan::Budget>,
+        model: &quarb_model::Model,
+    ) -> quarb::Result<quarb::plan::Plan> {
+        self.base_dyn().refresh();
+        let base = quarb_model::Borrowed(self.base_dyn());
+        let enriched = quarb_model::ModelAdapter::new(base, model.clone());
+        enriched.check().map_err(|e| {
+            e.map_message(|m| format!("reading the model: {m}"))
+                .into_error()
+        })?;
+        let q = quarb::Query::parse_with(query, &quarb::Defs::default(), &enriched, run)?;
+        Ok(match budget {
+            Some(b) => q.plan_within(&enriched, b),
+            None => q.plan(&enriched),
+        })
     }
 
     /// The static plan of `query` against this document: every
@@ -520,6 +602,8 @@ impl Doc {
             Doc::Sqlite(a) => go!(a),
             Doc::Mount(a, _) => go!(a),
             Doc::Boxed(a, _, _) => go!(a),
+            #[cfg(feature = "native")]
+            Doc::Relational(a, _, _, _) => go!(a),
         }
     }
 
@@ -537,6 +621,8 @@ impl Doc {
             Doc::Sqlite(_) => "sqlite",
             Doc::Mount(..) => "mount",
             Doc::Boxed(_, _, family) => family,
+            #[cfg(feature = "native")]
+            Doc::Relational(_, _, family, _) => family,
         }
     }
 
@@ -570,6 +656,8 @@ impl Doc {
                 }
             },
             Doc::Boxed(_, render, _) => render(node),
+            #[cfg(feature = "native")]
+            Doc::Relational(_, render, _, _) => render(node),
         }
     }
 
@@ -711,14 +799,14 @@ impl Doc {
     #[allow(clippy::type_complexity)]
     pub(crate) fn into_mounted(
         self,
-    ) -> Result<(Box<dyn quarb::AstAdapter>, Box<dyn Fn(NodeId) -> String>)> {
+    ) -> Result<(Box<dyn quarb::ArborAdapter>, Box<dyn Fn(NodeId) -> String>)> {
         use quarb_mount::Shared;
         macro_rules! shared {
             ($a:expr, $render:ident) => {{
                 let a = Rc::new($a);
                 let r = a.clone();
                 (
-                    Box::new(Shared(a)) as Box<dyn quarb::AstAdapter>,
+                    Box::new(Shared(a)) as Box<dyn quarb::ArborAdapter>,
                     Box::new(move |n| r.$render(n)) as Box<dyn Fn(NodeId) -> String>,
                 )
             }};
@@ -733,6 +821,10 @@ impl Doc {
             Doc::Sqlite(a) => shared!(a, locator),
             Doc::Mount(..) => bail!("cannot nest a mount inside a mount"),
             Doc::Boxed(a, render, _) => (a.0, render),
+            // (under a name beside other sources a one-shot run sends
+            // no statement either: the door is left behind)
+            #[cfg(feature = "native")]
+            Doc::Relational(a, render, _, _) => (a.0, render),
         })
     }
 }
@@ -751,9 +843,29 @@ impl Doc {
     /// `toml2:`, `cbor2:`), archives,
     /// databases and the adapter-scheme fleet.
     pub fn open(path: &Path, opts: &Options) -> Result<Doc> {
-        let target = path.to_string_lossy();
-        let m = quarb_open::open_target(&target, &opts.open_opts())?;
-        Ok(Doc::Boxed(Dyn(m.adapter), m.render, m.family))
+        Doc::open_spec(
+            &crate::MountSpec {
+                name: None,
+                path: path.to_path_buf(),
+            },
+            opts,
+        )
+    }
+
+    /// [`Doc::open`] of a mount as it is written, its name with its
+    /// target. Here the opener's error meets the session: a source
+    /// that does not open is told under its code, `error
+    /// SOURCE_NOT_OPENED (mount): mount 'NAME=TARGET': …`, with the
+    /// reader's own words ([`quarb_open::not_opened`]; the user's
+    /// ruling of 2026-12-22, L110).
+    pub fn open_spec(spec: &crate::MountSpec, opts: &Options) -> Result<Doc> {
+        let target = spec.path.to_string_lossy();
+        let m = quarb_open::open_target(&target, &opts.open_opts())
+            .map_err(|e| quarb_open::not_opened(&spec.written(), e))?;
+        Ok(match m.statements {
+            Some(door) => Doc::Relational(Dyn(m.adapter), m.render, m.family, door),
+            None => Doc::Boxed(Dyn(m.adapter), m.render, m.family),
+        })
     }
 
     /// Open several sources as named children of one root (file stem =
@@ -793,7 +905,7 @@ impl Doc {
                 )
                 .into());
             }
-            let (adapter, render) = Doc::open(&spec.path, opts)?.into_mounted()?;
+            let (adapter, render) = Doc::open_spec(spec, opts)?.into_mounted()?;
             renders.push(render);
             mounts.push(quarb_mount::Mount {
                 name,

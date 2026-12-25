@@ -140,7 +140,9 @@ fn a_line_prints_as_its_path() {
             &dir,
             &["--reproducible", "//line:provenance", "k=text:karenina.ofd"]
         ),
-        "?/k/line\n?/k/section/line[1]\n?/k/section/line[2]"
+        "?k:/line\n\
+         ?k:/section/line[1]\n\
+         ?k:/section/line[2]"
     );
     assert_eq!(
         ok(

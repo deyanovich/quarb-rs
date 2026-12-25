@@ -96,7 +96,7 @@ fn a_refusal_is_told_under_its_word_with_the_door_to_its_remedy() {
         told(&dir, "/books/*[!(::pages > 245)] @| count"),
         [
             "info PUSHED (query): pushdown: SELECT COUNT(*) FROM books WHERE (CASE WHEN \
-             (pages > 245) THEN 0 ELSE 1 END = 1)"
+             (books.pages > 245) THEN 0 ELSE 1 END = 1)"
         ]
     );
     assert_eq!(
@@ -137,7 +137,7 @@ fn the_prefilter_speaks_only_of_a_condition() {
         [
             "info SORT_NOT_PUSHED (query): ORDER BY collations differ per engine; scanning. \
              Narrow first: qua man SORT_NOT_PUSHED",
-            "info PUSHED (prefilter): partial pushdown: WHERE pages > 245 on books; the rest \
+            "info PUSHED (prefilter): partial pushdown: WHERE books.pages > 245 on books; the rest \
              scans the filtered set"
         ]
     );
@@ -188,8 +188,9 @@ fn a_query_that_does_not_parse_has_no_planner_line() {
 /// An error the engine raises is told as its diagnostic's line: the
 /// code and the site, the message as it always read, and the door
 /// to the code's remedy where it has one (rulings 2026-11-18; until
-/// 0.72 `Error: MESSAGE`). A failure that is no engine error has no
-/// code and prints as before.
+/// 0.72 `Error: MESSAGE`). A source that cannot be opened has a code
+/// of its own (the user's ruling of 2026-12-22, L110). A failure
+/// that is no engine error has no code and prints as before.
 #[test]
 fn an_error_is_told_under_its_code_with_the_door_to_its_remedy() {
     let dir = fixture("errors");
@@ -236,10 +237,23 @@ fn an_error_is_told_under_its_code_with_the_door_to_its_remedy() {
         told(&["/a", "deep.json", "py=python:./nosuch.py"]),
         "error SYNTAX (mount): parse error: 'py=python:./nosuch.py': no such module file"
     );
-    // no engine error, no code: the runtime's own layout
+    // a source that cannot be opened: its own code at the mount, the
+    // mount named and the reader's words after it (through 0.79 the
+    // runtime's layout, `Error: reading nosuch.json`, a blank line,
+    // `Caused by:` and the system's line)
     assert_eq!(
         told(&["/a", "nosuch.json"]),
-        "Error: reading nosuch.json\n\nCaused by:\n    No such file or directory (os error 2)"
+        "error SOURCE_NOT_OPENED (mount): mount 'nosuch.json': reading nosuch.json: No such \
+         file or directory (os error 2). Check the source: qua man SOURCE_NOT_OPENED"
+    );
+    // a definitions file that cannot be opened: the same code at its
+    // own site (the user's ruling of 2026-12-23 on L114; it was the
+    // runtime's layout, "Error: reading nosuch.defs", a blank line,
+    // "Caused by:" and the system's line)
+    assert_eq!(
+        told(&["--defs", "nosuch.defs", "/a", "deep.json"]),
+        "error SOURCE_NOT_OPENED (defs): definitions 'nosuch.defs': No such file or directory (os \
+         error 2). Check the source: qua man SOURCE_NOT_OPENED"
     );
     // under a host's context the engine's error is its one line
     // still, the context in front of the message (the one teller,
@@ -310,11 +324,14 @@ fn a_translators_refusal_is_one_coded_line() {
             && err.ends_with("). Or pass --lenient: qua man SORT_NOT_TRANSLATED"),
         "{err}"
     );
-    // under the flag a refusal of the same word names no flag
+    // under the flag a refusal of the same word names no flag: a
+    // case the option does not lift ends as the family's other
+    // refusals do (0.80: it ended with no tail and no door)
     let err = refused(&["--jq", "--lenient", ".events | group_by(.id)", "e.json"]);
     assert!(
         err.starts_with("error SORT_NOT_TRANSLATED (jq): the group_by function without")
-            && !err.contains("qua man"),
+            && err.ends_with("). Write it in Quarb: qua man SORT_NOT_TRANSLATED")
+            && !err.contains("Or pass --lenient"),
         "{err}"
     );
     // a construct no flag lifts
@@ -364,11 +381,11 @@ fn the_sql_bridge_answers_as_the_database() {
         "SELECT a.name, b.title FROM authors a LEFT JOIN books b ON b.author_id = a.id",
         "SELECT a.name, b.title FROM authors a LEFT JOIN books b ON b.author_id = a.id \
          WHERE b.pages IS NULL OR b.pages > 300",
-        "SELECT title FROM books WHERE author_id <> 2",
-        "SELECT title FROM books WHERE NOT (author_id = 2 OR pages < 250)",
-        "SELECT title FROM books WHERE title LIKE '_m%' OR title LIKE '%a%n'",
-        "SELECT COUNT(author_id) FROM books",
-        "SELECT COUNT(pages) FROM books WHERE author_id = 2",
+        "SELECT books.title FROM books WHERE books.author_id <> 2",
+        "SELECT books.title FROM books WHERE NOT (books.author_id = 2 OR books.pages < 250)",
+        "SELECT books.title FROM books WHERE books.title LIKE '_m%' OR books.title LIKE '%a%n'",
+        "SELECT COUNT(books.author_id) FROM books",
+        "SELECT COUNT(books.pages) FROM books WHERE books.author_id = 2",
         "SELECT name FROM authors WHERE born > 1700 UNION ALL SELECT title FROM books \
          WHERE pages > 300",
     ];
@@ -448,24 +465,24 @@ fn a_numeric_order_is_pushed_and_a_text_one_is_told() {
     };
     pushed(
         "/books/* @| sort_by(::pages) @| [..2] | ::title",
-        "SELECT title FROM books ORDER BY (pages IS NULL), pages, books.id LIMIT 2",
+        "SELECT books.title FROM books ORDER BY (books.pages IS NULL), books.pages, books.id LIMIT 2",
     );
     pushed(
         "/books/* @| sort_by(::pages; --desc) | ::title",
-        "SELECT title FROM books ORDER BY (pages IS NULL), pages DESC, books.id",
+        "SELECT books.title FROM books ORDER BY (books.pages IS NULL), books.pages DESC, books.id",
     );
     pushed(
         "/books/* @| reverse @| [..3] | ::id",
-        "SELECT id FROM books ORDER BY books.id DESC LIMIT 3",
+        "SELECT books.id FROM books ORDER BY books.id DESC LIMIT 3",
     );
     pushed(
         "/books/* | .a(::author_id) @|{.a} count | .n | %.",
-        "SELECT author_id AS a, COUNT(*) AS n FROM books GROUP BY author_id ORDER BY \
+        "SELECT books.author_id AS a, COUNT(*) AS n FROM books GROUP BY books.author_id ORDER BY \
          MIN(books.id)",
     );
     pushed(
         "/books/*::author_id @| unique @| count",
-        "SELECT COUNT(DISTINCT author_id) + COALESCE(MAX(CASE WHEN author_id IS NULL THEN 1 \
+        "SELECT COUNT(DISTINCT books.author_id) + COALESCE(MAX(CASE WHEN books.author_id IS NULL THEN 1 \
          ELSE 0 END), 0) FROM books",
     );
     // more shapes: pushed, and what the tool prints is what it prints
@@ -505,8 +522,8 @@ fn a_numeric_order_is_pushed_and_a_text_one_is_told() {
     assert_eq!(
         told(&dir, "/books/* | .t(::title) @|{.t} count | .n | %."),
         [
-            "info PUSHED (query): pushdown: SELECT title AS t, COUNT(*) AS n FROM books GROUP \
-             BY title COLLATE BINARY ORDER BY MIN(books.id)"
+            "info PUSHED (query): pushdown: SELECT books.title AS t, COUNT(*) AS n FROM books GROUP \
+             BY books.title COLLATE BINARY ORDER BY MIN(books.id)"
                 .to_string(),
             keyed_by_text("title"),
         ]
@@ -517,8 +534,8 @@ fn a_numeric_order_is_pushed_and_a_text_one_is_told() {
     assert_eq!(
         told(&dir, "/books/*::title @| unique @| count"),
         [
-            "info PUSHED (query): pushdown: SELECT COUNT(DISTINCT title) + \
-             COALESCE(MAX(CASE WHEN title IS NULL THEN 1 ELSE 0 END), 0) FROM books"
+            "info PUSHED (query): pushdown: SELECT COUNT(DISTINCT books.title) + \
+             COALESCE(MAX(CASE WHEN books.title IS NULL THEN 1 ELSE 0 END), 0) FROM books"
                 .to_string(),
             keyed_by_text("title"),
         ]
@@ -724,7 +741,8 @@ fn the_duckdb_door_pushes_a_numeric_key_and_tells_a_text_one() {
     let lines = told(q);
     assert!(
         lines.len() == 2
-            && lines[0].starts_with("info PUSHED (query): pushdown: SELECT COUNT(DISTINCT title)")
+            && lines[0]
+                .starts_with("info PUSHED (query): pushdown: SELECT COUNT(DISTINCT books.title)")
             && lines[1] == keyed_by_text("title"),
         "{q}: {lines:?}"
     );
@@ -747,7 +765,7 @@ fn a_selection_of_row_nodes_answers_locators_pushed_or_not() {
     assert_eq!(out, "/books/1\n/books/2\n/books/4");
     assert_eq!(
         err,
-        "info PUSHED (prefilter): partial pushdown: WHERE pages > 245 on books; the rest scans \
+        "info PUSHED (prefilter): partial pushdown: WHERE books.pages > 245 on books; the rest scans \
          the filtered set"
     );
     for q in [
@@ -768,7 +786,7 @@ fn a_selection_of_row_nodes_answers_locators_pushed_or_not() {
     assert_eq!(
         told(&dir, "/books/*[::pages > 245] | %(::title)"),
         [
-            "info PUSHED (query): pushdown: SELECT title FROM books WHERE pages > 245 ORDER BY books.id"
+            "info PUSHED (query): pushdown: SELECT books.title FROM books WHERE books.pages > 245 ORDER BY books.id"
         ]
     );
 }
@@ -928,19 +946,22 @@ fn the_duckdb_door_sends_leading_conditions_ahead() {
         );
     };
     // a plain condition before a selection the plan cannot take
-    sent("/books/*[::pages > 245] @| [2] | ::title", "pages > 245");
+    sent(
+        "/books/*[::pages > 245] @| [2] | ::title",
+        "books.pages > 245",
+    );
     sent(
         "/books/*[::pages != 300 && ::pages < 800] @| [3] | ::id",
-        "((pages <> 300 OR pages IS NULL) AND pages < 800)",
+        "((books.pages <> 300 OR books.pages IS NULL) AND books.pages < 800)",
     );
     // a regex: the literals it cannot match without
     sent(
         "/books/*[::title == (/^Tom .*s$/)]::id",
-        "strpos(title, 'Tom ') > 0 AND strpos(title, 's') > 0",
+        "strpos(books.title, 'Tom ') > 0 AND strpos(books.title, 's') > 0",
     );
     sent(
         "/books/*[::pages > 100 && ::title == (/on/)]::title",
-        "(pages > 100 AND strpos(title, 'on') > 0)",
+        "(books.pages > 100 AND strpos(books.title, 'on') > 0)",
     );
     // not narrowed: no literal, and a number column (the database
     // would search its own rendering of the number)
@@ -962,7 +983,7 @@ fn the_duckdb_door_sends_leading_conditions_ahead() {
 /// listing would number the rows it kept. The account says so under
 /// the code of a condition whose filtering what follows would see,
 /// in a plain run and where provenance is asked alike. Until 0.78 it
-/// said "partial pushdown: WHERE lines > 1 on readings; the rest
+/// said "partial pushdown: WHERE readings.lines > 1 on readings; the rest
 /// scans the filtered set" of a table it had read whole. A keyed
 /// table beside it keeps its prefilter and its line, and every row
 /// has the name the scan gives it.
@@ -1040,7 +1061,7 @@ fn a_table_named_by_place_is_read_whole_and_says_so() {
         );
         assert!(
             lines.iter().any(|l| l
-                == "info PUSHED (prefilter): partial pushdown: WHERE born < 0 on poets; the \
+                == "info PUSHED (prefilter): partial pushdown: WHERE poets.born < 0 on poets; the \
                     rest scans the filtered set")
                 && !lines.iter().any(|l| l.contains("CONDITION_NOT_PUSHED")),
             "{switches:?}: {lines:?}"

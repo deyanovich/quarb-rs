@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_code::CodeModel;
 use quarb_compose::{ComposeAdapter, SourceGraft};
 use quarb_fs::{FsAdapter, FsOptions};
@@ -493,18 +493,18 @@ fn value_str(v: Option<Value>) -> Option<String> {
     }
 }
 
-fn str_prop(a: &impl AstAdapter, n: NodeId, key: &str) -> Option<String> {
+fn str_prop(a: &impl ArborAdapter, n: NodeId, key: &str) -> Option<String> {
     value_str(a.property(n, key))
 }
 
-fn str_meta(a: &impl AstAdapter, n: NodeId, key: &str) -> String {
+fn str_meta(a: &impl ArborAdapter, n: NodeId, key: &str) -> String {
     match a.metadata(n, key) {
         Some(Value::Str(s)) => s,
         _ => String::new(),
     }
 }
 
-fn int_meta(a: &impl AstAdapter, n: NodeId, key: &str) -> u32 {
+fn int_meta(a: &impl ArborAdapter, n: NodeId, key: &str) -> u32 {
     match a.metadata(n, key) {
         Some(Value::Int(i)) => i as u32,
         _ => 0,

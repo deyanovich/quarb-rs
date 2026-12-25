@@ -35,7 +35,7 @@
 use std::collections::HashMap;
 
 use lopdf::{Dictionary, Object};
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PdfError {
@@ -46,9 +46,15 @@ pub enum PdfError {
 struct Node {
     /// The kind word (spec: Traits): what the node is in the PDF
     /// object model — `document`, `trailer`, `section`, a declared
-    /// `/Type` (`page`, `catalog`, `font`...), else `dictionary`,
-    /// `stream`, `array`, or a scalar's value kind.
-    kind: &'static str,
+    /// `/Type` (`page`, `catalog`, `font`...), else `stream`, `list`,
+    /// or a scalar's value kind. A dictionary that declares no such
+    /// type has none: the container that holds its members under
+    /// names is a node and nothing more (the user's ruling of
+    /// 2026-12-22: "No trait for this container in the four formats
+    /// (JSON, YAML, TOML, CBOR, both readings), and in the Firebase,
+    /// Kubernetes and PDF readers alike"). It carried `dictionary`
+    /// until 0.80.
+    kind: Option<&'static str>,
     name: Option<String>,
     parent: Option<usize>,
     children: Vec<usize>,
@@ -63,24 +69,29 @@ pub struct PdfAdapter {
     nodes: Vec<Node>,
     /// Incoming edges, inverted from `links` at load.
     back: Vec<Vec<(String, usize)>>,
+    /// The ordinals of the siblings whose names repeat, as the
+    /// node's path writes them, listed once a parent however many
+    /// of its children are printed ([`quarb::SiblingOrdinals`]).
+    ordinals: quarb::SiblingOrdinals,
 }
 
 impl PdfAdapter {
     pub fn load(bytes: &[u8]) -> Result<Self, PdfError> {
         let doc = lopdf::Document::load_mem(bytes)?;
         let mut a = PdfAdapter {
+            ordinals: Default::default(),
             nodes: Vec::new(),
             back: Vec::new(),
         };
-        let root = a.push("document", None, None);
+        let root = a.push(Some("document"), None, None);
         // One node per indirect object, allocated up front so
         // references can link forward.
         let mut by_id: HashMap<lopdf::ObjectId, usize> = HashMap::new();
-        let trailer = a.push("trailer", Some("trailer".into()), Some(root));
-        let objects = a.push("section", Some("objects".into()), Some(root));
+        let trailer = a.push(Some("trailer"), Some("trailer".into()), Some(root));
+        let objects = a.push(Some("section"), Some("objects".into()), Some(root));
         a.nodes[root].children = vec![trailer, objects];
         for id in doc.objects.keys() {
-            let n = a.push("dictionary", Some("object".into()), Some(objects));
+            let n = a.push(None, Some("object".into()), Some(objects));
             a.nodes[objects].children.push(n);
             by_id.insert(*id, n);
         }
@@ -93,17 +104,17 @@ impl PdfAdapter {
                 Object::Dictionary(d) => {
                     if let Some(t) = type_name(d) {
                         if let Some(k) = type_kind(&t) {
-                            a.nodes[n].kind = k;
+                            a.nodes[n].kind = Some(k);
                         }
                         a.nodes[n].name = Some(t);
                     }
                     a.fill_dict(n, d, &by_id);
                 }
                 Object::Stream(s) => {
-                    a.nodes[n].kind = "stream";
+                    a.nodes[n].kind = Some("stream");
                     if let Some(t) = type_name(&s.dict) {
                         if let Some(k) = type_kind(&t) {
-                            a.nodes[n].kind = k;
+                            a.nodes[n].kind = Some(k);
                         }
                         a.nodes[n].name = Some(t);
                     }
@@ -114,13 +125,13 @@ impl PdfAdapter {
                     a.fill_dict(n, &dict, &by_id);
                 }
                 Object::Array(items) => {
-                    a.nodes[n].kind = "list";
+                    a.nodes[n].kind = Some("list");
                     let items = items.clone();
                     a.fill_array(n, &items, &by_id, n, "item");
                 }
                 other => {
                     let val = scalar(other);
-                    a.nodes[n].kind = val.as_ref().map_or("null", quarb::adapter::value_kind);
+                    a.nodes[n].kind = Some(val.as_ref().map_or("null", quarb::adapter::value_kind));
                     a.nodes[n].value = val;
                 }
             }
@@ -135,7 +146,12 @@ impl PdfAdapter {
         Ok(a)
     }
 
-    fn push(&mut self, kind: &'static str, name: Option<String>, parent: Option<usize>) -> usize {
+    fn push(
+        &mut self,
+        kind: Option<&'static str>,
+        name: Option<String>,
+        parent: Option<usize>,
+    ) -> usize {
         self.nodes.push(Node {
             kind,
             name,
@@ -159,12 +175,12 @@ impl PdfAdapter {
                     }
                 }
                 Object::Dictionary(inner) => {
-                    let c = self.push("dictionary", Some(key), Some(n));
+                    let c = self.push(None, Some(key), Some(n));
                     self.nodes[n].children.push(c);
                     self.fill_dict(c, &inner.clone(), by_id);
                 }
                 Object::Array(items) => {
-                    let c = self.push("list", Some(key.clone()), Some(n));
+                    let c = self.push(Some("list"), Some(key.clone()), Some(n));
                     self.nodes[n].children.push(c);
                     self.fill_array(c, &items.clone(), by_id, n, &key);
                 }
@@ -198,19 +214,19 @@ impl PdfAdapter {
                     }
                 }
                 Object::Dictionary(inner) => {
-                    let c = self.push("dictionary", Some("item".into()), Some(n));
+                    let c = self.push(None, Some("item".into()), Some(n));
                     self.nodes[n].children.push(c);
                     self.fill_dict(c, &inner.clone(), by_id);
                 }
                 Object::Array(inner) => {
-                    let c = self.push("list", Some("item".into()), Some(n));
+                    let c = self.push(Some("list"), Some("item".into()), Some(n));
                     self.nodes[n].children.push(c);
                     self.fill_array(c, &inner.clone(), by_id, link_node, link_label);
                 }
                 other => {
                     if let Some(val) = scalar(other) {
                         let kind = quarb::adapter::value_kind(&val);
-                        let c = self.push(kind, Some("item".into()), Some(n));
+                        let c = self.push(Some(kind), Some("item".into()), Some(n));
                         self.nodes[n].children.push(c);
                         self.nodes[c].value = Some(val);
                     }
@@ -227,14 +243,15 @@ impl PdfAdapter {
     /// address is `/objects/page[2]/Resources`. The number and the
     /// generation are the object's property `::id`.
     pub fn locator(&self, node: NodeId) -> String {
-        quarb::locator_path(self, node)
+        quarb::locator_path_held(self, node, &self.ordinals)
     }
 }
 
 /// The kind word of an object declaring `/Type`: the type name
 /// itself, interned (`page`, `pages`, `catalog`, `font`...), the
 /// outline root as `outline`; a type outside the interned set keeps
-/// the object's structural word (`dictionary` or `stream`).
+/// what the object is by its structure (`stream`, or a dictionary,
+/// which has no word).
 fn type_kind(t: &str) -> Option<&'static str> {
     Some(match t {
         "catalog" => "catalog",
@@ -301,7 +318,7 @@ pub fn text_string(bytes: &[u8]) -> String {
     }
 }
 
-impl AstAdapter for PdfAdapter {
+impl ArborAdapter for PdfAdapter {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false
@@ -331,10 +348,15 @@ impl AstAdapter for PdfAdapter {
     }
     /// The kind (spec: Traits): `<document>` at the root, `<trailer>`,
     /// `<section>` over the objects, a declared type (`<page>`,
-    /// `<catalog>`, `<outline>`...), else `<dictionary>`, `<stream>`,
-    /// `<list>`, or a scalar's value kind.
+    /// `<catalog>`, `<outline>`...), else `<stream>`, `<list>`, or a
+    /// scalar's value kind. A dictionary that declares no such type
+    /// carries no trait.
     fn traits(&self, node: NodeId) -> Vec<String> {
-        vec![self.nodes[node.0 as usize].kind.to_string()]
+        self.nodes[node.0 as usize]
+            .kind
+            .map(str::to_string)
+            .into_iter()
+            .collect()
     }
     fn property(&self, node: NodeId, name: &str) -> Option<Value> {
         self.nodes[node.0 as usize]
@@ -360,6 +382,12 @@ impl AstAdapter for PdfAdapter {
         self.nodes[node.0 as usize].value.clone()
     }
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a keyed container carried until 0.80, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root())
+                .then(|| quarb::adapter::keyed_trait_renamed("dictionary"));
+        }
         // (the trait a list node carried until 0.79, for the
         // engine's note: KIND_RENAMED)
         if key == quarb::adapter::KINDS_RENAMED {

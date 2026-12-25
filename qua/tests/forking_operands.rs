@@ -44,41 +44,41 @@ fn refuse(q: &str) -> String {
 
 #[test]
 fn a_forking_operand_forks_the_expression() {
-    assert_eq!(rows("= 3 | (10 + /*::n)"), ["11", "12", "13"]);
-    assert_eq!(rows("= 3 | (/*::n * 2)"), ["2", "4", "6"]);
-    assert_eq!(rows("= 3 | (- /*::n)"), ["-1", "-2", "-3"]);
-    assert_eq!(rows(r#"= 3 | ("a" ++ /*::k)"#), ["aa", "ab", "aa"]);
+    assert_eq!(rows("^ | 3 | (10 + /*::n)"), ["11", "12", "13"]);
+    assert_eq!(rows("^ | 3 | (/*::n * 2)"), ["2", "4", "6"]);
+    assert_eq!(rows("^ | 3 | (- /*::n)"), ["-1", "-2", "-3"]);
+    assert_eq!(rows(r#"^ | 3 | ("a" ++ /*::k)"#), ["aa", "ab", "aa"]);
     // the direct product, the left operand changing slowest
     assert_eq!(
-        rows("= 3 | (/*::x + /*::y)"),
+        rows("^ | 3 | (/*::x + /*::y)"),
         ["11", "21", "31", "12", "22", "32", "13", "23", "33"]
     );
     // forked once at the pipe, the pairs in step
     assert_eq!(rows("/* | (::x + ::y)"), ["11", "22", "33"]);
     // an operand that reaches nothing is null, one value
-    assert_eq!(rows("= 3 | (10 + /zzz::n)"), ["null"]);
-    assert_eq!(one("= 3 | (/zzz::n ?? 0)"), "0");
+    assert_eq!(rows("^ | 3 | (10 + /zzz::n)"), ["null"]);
+    assert_eq!(one("^ | 3 | (/zzz::n ?? 0)"), "0");
     // comparisons keep their existential reading
-    assert_eq!(one("= 3 | (/*::n = 2)"), "true");
+    assert_eq!(one("^ | 3 | (/*::n = 2)"), "true");
 }
 
 #[test]
 fn constructors_gather() {
-    assert_eq!(one("= 3 | @(/*::n)"), "@(1; 2; 3)");
-    assert_eq!(one("= 3 | @(/*::n) * 2"), "@(2; 4; 6)");
-    assert_eq!(one("= 3 | @(/*::n + 1)"), "@(2; 3; 4)");
-    assert_eq!(one("= 3 | %(n = /*::n)"), "%(n = @(1; 2; 3))");
-    assert_eq!(one("= 3 | %(n = /*::n * 10)"), "%(n = @(10; 20; 30))");
+    assert_eq!(one("^ | 3 | @(/*::n)"), "@(1; 2; 3)");
+    assert_eq!(one("^ | 3 | @(/*::n) * 2"), "@(2; 4; 6)");
+    assert_eq!(one("^ | 3 | @(/*::n + 1)"), "@(2; 3; 4)");
+    assert_eq!(one("^ | 3 | %(n = /*::n)"), "%(n = @(1; 2; 3))");
+    assert_eq!(one("^ | 3 | %(n = /*::n * 10)"), "%(n = @(10; 20; 30))");
 }
 
 #[test]
 fn a_nested_call_reads_its_argument_by_input_type() {
     // a reducer gathers the values into one list
-    assert_eq!(one("= 3 | (sum(/*::n))"), "6");
-    assert_eq!(one("= 3 | (count(/*))"), "3");
-    assert_eq!(one("= 3 | (10 + sum(/*::n))"), "16");
-    assert_eq!(one("= 3 | (sort(/*::n))"), "@(1; 2; 3)");
-    assert_eq!(one("= 3 | (count(/zzz))"), "0");
+    assert_eq!(one("^ | 3 | (sum(/*::n))"), "6");
+    assert_eq!(one("^ | 3 | (count(/*))"), "3");
+    assert_eq!(one("^ | 3 | (10 + sum(/*::n))"), "16");
+    assert_eq!(one("^ | 3 | (sort(/*::n))"), "@(1; 2; 3)");
+    assert_eq!(one("^ | 3 | (count(/zzz))"), "0");
     assert_eq!(one("= 3 | (sum(@(1; 2)))"), "3");
     // on a node thread the root is `^/`: a bare `/*` is the node's children
     assert_eq!(
@@ -90,13 +90,13 @@ fn a_nested_call_reads_its_argument_by_input_type() {
         ]
     );
     // a scalar command takes them one at a time and forks
-    assert_eq!(rows("= 3 | (upper(/*::k))"), ["A", "B", "A"]);
-    assert_eq!(rows("= 3 | (substr(/*::k; 1))"), ["a", "b", "a"]);
+    assert_eq!(rows("^ | 3 | (upper(/*::k))"), ["A", "B", "A"]);
+    assert_eq!(rows("^ | 3 | (substr(/*::k; 1))"), ["a", "b", "a"]);
     // the sub-pipeline and the aggregate form are untouched
-    assert_eq!(rows("= 3 | (/*::n | sum)"), ["1", "2", "3"]);
-    assert_eq!(one("= 3 | (/*::n @| sum)"), "6");
+    assert_eq!(rows("^ | 3 | (/*::n | sum)"), ["1", "2", "3"]);
+    assert_eq!(one("^ | 3 | (/*::n @| sum)"), "6");
     // round trip
-    let printed = quarb::Query::parse("= 3 | (10 + sum(/*::n))", &doc())
+    let printed = quarb::Query::parse("^ | 3 | (10 + sum(/*::n))", &doc())
         .unwrap()
         .canonical();
     let again = quarb::Query::parse(&printed, &doc()).unwrap().canonical();

@@ -82,7 +82,8 @@ fn the_short_record_item_keeps_the_rows_origins() {
         // D5.2; until 0.78 the node alone, once)
         (
             "/s/books/2 | %(::title; ::year) | :%provenance:text",
-            "?/s/books/2::title;/s/books/2::year",
+            "?s:/books/2::title;\
+             s:/books/2::year",
         ),
         (
             "/s/books/2 | %(::title; ::year) | :year:%provenance:field",
@@ -114,13 +115,14 @@ fn a_comparison_keeps_its_origins_and_a_literal_has_none() {
         ("/s/books/2 | ::year > 1700 | :@origin | count", "1"),
         (
             "/s/books/2 | %(late = ::year > 1700) | :late:%provenance:text",
-            "?/s/books/2::year",
+            "?s:/books/2::year",
         ),
         // two reads of one node at one command are one origin, and
         // two data of the node
         (
             r#"/s/books/2 | %(late = (::year > 1700 && ::title = "Candide")) | :late:%provenance:text"#,
-            "?/s/books/2::year;/s/books/2::title",
+            "?s:/books/2::year;\
+             s:/books/2::title",
         ),
         (
             r#"/s/books/2 | %(late = (::year > 1700 && ::title = "Candide")) | :late:@origin | count"#,
@@ -138,7 +140,7 @@ fn a_comparison_keeps_its_origins_and_a_literal_has_none() {
         ),
         (
             r#"/s/books/2 | %(t = ::title; cur = "EUR") | :t:%provenance:text"#,
-            "?/s/books/2::title",
+            "?s:/books/2::title",
         ),
         // the test of a predicate is no origin of the title
         (

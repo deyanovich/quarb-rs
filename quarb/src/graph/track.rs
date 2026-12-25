@@ -95,12 +95,15 @@ pub(crate) fn needs_origins(query: &Query) -> bool {
                 || c.args
                     .iter()
                     .any(|a| matches!(a, Arg::Lit(Value::Quarq(_))))
-                // the session statement that asks for the layer
-                // asks for this run too, which it heads
+                // the session statement that asks for the layer, or
+                // for a digest with every result, asks for this run
+                // too, which it heads
                 || (c.name == "session"
-                    && c.args.iter().any(
-                        |a| matches!(a, Arg::Opt { name, value: None } if name == "--prov"),
-                    ))
+                    && c.args.iter().any(|a| {
+                        matches!(a, Arg::Opt { name, value: None }
+                            if name == "--prov"
+                                || crate::EntryDigests::default().named(name).is_some())
+                    }))
             {
                 self.0 = true;
             }
@@ -144,6 +147,7 @@ mod tests {
             // a session statement that asks for no layer
             "session(--pretty=always) | /books/*::title",
             "session(--prov=off) | /books/*::title",
+            "session(--node-digest=off) | /books/*::title",
             // the session's memory, written: a push asks for nothing
             // (AS178), and the value is filed with what the run has
             "/books/2::title | ,t",
@@ -172,7 +176,10 @@ mod tests {
             // the statement that asks for the layer, for the run it
             // heads
             "session(--prov) | /books/*::title",
-            "session(--precision=2; --prov) | /books/*::title",
+            "session(--precision=2 --prov) | /books/*::title",
+            // and the one that asks for a digest with every result
+            "session(--ancestry-digest) | /books/*::title",
+            "session(--node-digest --subtree-digest) | /books/*::title",
         ] {
             assert!(needs(q), "{q}");
         }

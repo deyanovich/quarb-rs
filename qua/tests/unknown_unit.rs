@@ -135,3 +135,37 @@ fn a_models_units_hold_with_no_source() {
     assert!(err.is_empty(), "{err:?}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The underscore of a quantity literal changes nothing: a number and
+/// a word that holds a digit, `1_m2`, is a text as `12ab` is, and the
+/// operator that reads nothing from it says so. It answered null with
+/// no word. Where the digits are a power's the literal with its caret
+/// is named (lang's finding of 2026-12-18, fix F51).
+#[test]
+fn an_underscored_literal_is_told_of_too() {
+    let d = dir("underscored");
+    let (out, err) = run(&d, &["= 1_m2 * 2"]);
+    assert_eq!(out, "null");
+    assert_eq!(
+        err,
+        [
+            "warning UNKNOWN_UNIT (\"1_m2\" * 2): '1_m2' is the text \"1_m2\": 'm2' is no unit \
+             this run knows (a power takes a caret, '1_m^2'), and what reads it answers null; \
+             write a unit the run knows, or declare this one in a model ('unit m2 = …;'). \
+             Declare the unit: qua man UNKNOWN_UNIT"
+        ]
+    );
+    // the caret's form is a quantity
+    let (out, err) = run(&d, &["= 1_m^2 * 2"]);
+    assert_eq!((out.as_str(), err.len()), ("2_m^2", 0), "{err:?}");
+    // a word with a digit that no power explains names no caret
+    let (out, err) = run(&d, &["= 5_ab2 * 2"]);
+    assert_eq!(out, "null");
+    assert_eq!(err.len(), 1, "{err:?}");
+    assert!(
+        err[0].contains("'ab2' is no unit this run knows, and what reads it answers null"),
+        "{}",
+        err[0]
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

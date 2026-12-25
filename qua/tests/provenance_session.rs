@@ -81,10 +81,10 @@ fn the_statement_asks_for_the_layer() {
     assert_eq!(
         by_switch,
         "%(t = \"The Iliad\"; n = 1)\n\
-         \x20   t  /lib/row[1]::title\n\
+         \x20   t  lib:/row[1]::title\n\
          \x20   n\n\
          %(t = \"The Odyssey\"; n = 1)\n\
-         \x20   t  /lib/row[2]::title\n\
+         \x20   t  lib:/row[2]::title\n\
          \x20   n"
     );
     assert_eq!(
@@ -93,8 +93,8 @@ fn the_statement_asks_for_the_layer() {
     );
     // beside another setting, in either order
     for head in [
-        "session(--prov; --precision=2)",
-        "session(--precision=2; --prov)",
+        "session(--prov --precision=2)",
+        "session(--precision=2 --prov)",
     ] {
         assert_eq!(
             plain(&d, &[&format!("{head} | {query}"), "lib=lib.csv"]),
@@ -141,7 +141,7 @@ fn off_stops_asking() {
     );
     assert_eq!(
         plain(&d, &["--prov", query, "lib.csv"]),
-        "The Iliad\n    /row[1]::title"
+        "The Iliad\n    lib:/row[1]::title"
     );
     // nothing but `off` is taken
     let (_, err, ok) = qua(&d, &["session(--prov=on) | 1", "lib.csv"]);
@@ -179,14 +179,14 @@ fn the_settings_record_says_what_is_set() {
         r#"%(pretty = "off"; precision = 6; diagnostics = "warning"; origins = "all")"#
     );
     assert_eq!(
-        record("session(--prov; --origins=3)"),
+        record("session(--prov --origins=3)"),
         r#"%(pretty = "off"; precision = 6; diagnostics = "warning"; prov = true; origins = 3)"#
     );
     assert_eq!(
         record("session(--reproducible)"),
         r#"%(pretty = "off"; precision = 6; diagnostics = "warning"; reproducible = true)"#
     );
-    assert_eq!(record("session(--prov; --prov=off)"), opening);
+    assert_eq!(record("session(--prov --prov=off)"), opening);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -253,7 +253,7 @@ fn a_switch_gives_the_setting_as_the_session_opens() {
     // again after `--reproducible=off`, and held back by the switch
     assert_eq!(
         bare(&d, &["--reproducible", "/row[1]:provenance", "lib.csv"]),
-        "?/row[1]"
+        "?lib:/row[1]"
     );
     let again = bare(
         &d,
@@ -263,7 +263,7 @@ fn a_switch_gives_the_setting_as_the_session_opens() {
             "lib.csv",
         ],
     );
-    assert!(again.starts_with("?/row[1]@2"), "{again}");
+    assert!(again.starts_with("?lib:/row[1]@2"), "{again}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -298,7 +298,7 @@ fn a_statement_after_another_takes_every_setting() {
     assert!(!ok);
     assert!(
         err.contains(
-            "'session' has no option '--nosuch'; the signature: session(-p|--pretty=always|structures|off? --precision=n? -d|--diagnostics=error|warning|info|debug? --seed=n? --prov[=off] --origins=n|all? --reproducible[=off])"
+            "'session' has no option '--nosuch'; the signature: session(-p|--pretty=always|structures|off? --precision=n? -d|--diagnostics=error|warning|info|debug? --seed=n? --prov[=off] --node-digest[=off] --ancestry-digest[=off] --subtree-digest[=off] --origins=n|all? --reproducible[=off])"
         ),
         "{err}"
     );
@@ -339,18 +339,22 @@ fn the_settings_record_has_no_origin() {
 fn the_statement_sets_the_bound() {
     let d = fixture("bound");
     let line = "/big/row[..5]::n @| sum | :%provenance:text";
-    let kept = "?/big/row[1]::n;/big/row[2]::n;/big/row[3]::n;/big/row[4]::n;/big/row[5]::n";
+    let kept = "?big:/row[1]::n;\
+                big:/row[2]::n;\
+                big:/row[3]::n;\
+                big:/row[4]::n;\
+                big:/row[5]::n";
     assert_eq!(plain(&d, &[line, "big=big.csv"]), kept);
     assert_eq!(
         plain(
             &d,
             &[&format!("session(--origins=3) | {line}"), "big=big.csv"]
         ),
-        "?/big×5"
+        "?big:/row×5"
     );
     assert_eq!(
         plain(&d, &["--origins", "3", line, "big=big.csv"]),
-        "?/big×5"
+        "?big:/row×5"
     );
     let all = "/big/row::n @| sum | :@origin | count";
     assert_eq!(plain(&d, &[all, "big=big.csv"]), "8");
@@ -431,20 +435,20 @@ fn the_statement_holds_back_the_instants_of_the_machine() {
     };
     // a file's node has its file's time as its instant
     let stamped = run("/lib/row[1]:provenance");
-    assert!(stamped.starts_with("?/lib/row[1]@"), "{stamped}");
+    assert!(stamped.starts_with("?lib:/row[1]@"), "{stamped}");
     assert_eq!(
         run("session(--reproducible) | /lib/row[1]:provenance"),
-        "?/lib/row[1]"
+        "?lib:/row[1]"
     );
     assert_eq!(run("session(--reproducible) | /lib/row[1]:instant"), "null");
     // the layer's lines too
     assert_eq!(
-        run("session(--reproducible; --prov) | /lib/row[1]::title"),
-        "The Iliad\n    /lib/row[1]::title"
+        run("session(--reproducible --prov) | /lib/row[1]::title"),
+        "The Iliad\n    lib:/row[1]::title"
     );
     // off again, and the record
     assert_eq!(
-        run("session(--reproducible; --reproducible=off) | /lib/row[1]:provenance"),
+        run("session(--reproducible --reproducible=off) | /lib/row[1]:provenance"),
         stamped
     );
     assert_eq!(
@@ -452,7 +456,7 @@ fn the_statement_holds_back_the_instants_of_the_machine() {
         r#"%(pretty = "off"; precision = 6; diagnostics = "warning"; reproducible = true)"#
     );
     assert_eq!(
-        run("session(--reproducible; --reproducible=off) | session"),
+        run("session(--reproducible --reproducible=off) | session"),
         r#"%(pretty = "off"; precision = 6; diagnostics = "warning")"#
     );
     // nothing but `off` is taken
@@ -468,6 +472,91 @@ fn the_statement_holds_back_the_instants_of_the_machine() {
             .contains("'--reproducible=off' stops; it takes nothing else"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+/// Several settings stand in one command as every command's options
+/// do, with a space between them (spec: Session settings; the user's
+/// ruling of 2026-12-23 on L125: "(a)"). A `;` or a `,` between two
+/// settings is refused in the sentence every command gives for it,
+/// which names the fix. (It was the other way about: the settings
+/// were separated by `;`, and a space was refused, "'session(…)'
+/// separates its settings with ';'".) The canonical text of a query
+/// writes the space.
+#[test]
+fn several_settings_stand_with_a_space_between_them() {
+    let d = fixture("separator");
+    assert_eq!(
+        plain(
+            &d,
+            &["session(--prov --reproducible) | session", "lib=lib.csv"]
+        ),
+        "%(pretty = \"off\"; precision = 6; diagnostics = \"warning\"; prov = \
+         true; reproducible = true)"
+    );
+    assert_eq!(
+        plain(
+            &d,
+            &[
+                "session(--prov --prov=off --origins=3) | session",
+                "lib=lib.csv"
+            ]
+        ),
+        "%(pretty = \"off\"; precision = 6; diagnostics = \"warning\"; \
+         origins = 3; reproducible = true)"
+    );
+    let refused = |query: &str| {
+        let (out, err, ok) = qua(&d, &[query, "lib=lib.csv"]);
+        assert!(!ok, "{query}: {out}");
+        assert_eq!(out, "", "{query}");
+        err
+    };
+    assert_eq!(
+        refused("session(--prov; --reproducible) | session"),
+        "error SYNTAX (query): parse error: the options of 'session' are \
+         separated by a space, as in the shell, and take no ';' between them: \
+         'session(-opt --opt=value)' (at character 17)"
+    );
+    assert_eq!(
+        refused("session(--prov, --reproducible) | session"),
+        "error SYNTAX (query): parse error: the options of 'session' are \
+         separated by a space, as in the shell, and take no ';' between them: \
+         'session(-opt --opt=value)' (at character 17)"
+    );
+    assert_eq!(
+        refused("session(--precision=2; --prov) | /lib/row[1]::title"),
+        "error SYNTAX (query): parse error: the options of 'session' are \
+         separated by a space, as in the shell, and take no ';' between them: \
+         'session(-opt --opt=value)' (at character 24)"
+    );
+    // the sentence is the one every command gives
+    assert_eq!(
+        refused("/lib/row[1]::pages @| pretty(--precision=2; --grouping)"),
+        "error SYNTAX (query): parse error: the options of 'pretty' are \
+         separated by a space, as in the shell, and take no ';' between them: \
+         'pretty(-opt --opt=value)' (at character 43)"
+    );
+    // what is no setting, after a setting, is told what a setting is
+    // (the first was told of the `;`), and a `;` before the closing
+    // parenthesis as it was
+    assert_eq!(
+        refused("session(--prov 5) | session"),
+        "error SYNTAX (query): parse error: 'session(…)' takes its settings \
+         as options: 'session(--pretty=always)', \
+         'session(--pretty=structures)', 'session(--pretty=off)', \
+         'session(--precision=n)' (at character 16)"
+    );
+    assert_eq!(
+        refused("session(--prov;) | session"),
+        "error SYNTAX (query): parse error: 'session(…)' takes its settings \
+         as options: 'session(--pretty=always)', \
+         'session(--pretty=structures)', 'session(--pretty=off)', \
+         'session(--precision=n)' (at character 9)"
+    );
+    // the canonical text
+    assert_eq!(
+        plain(&d, &["--expand", "session(--prov --precision=2) | session"]),
+        "session(--prov --precision=2) | session"
     );
     let _ = std::fs::remove_dir_all(&d);
 }

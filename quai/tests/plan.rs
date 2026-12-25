@@ -138,3 +138,87 @@ fn the_level_flags_and_the_colour_gate_reach_the_session() {
     );
     assert!(err.contains("error SYNTAX (query): "), "{err}");
 }
+
+/// A session under a model, with no source on the command line.
+fn quai_modelled(dir: &Path, args: &[&str], lines: &str) -> (String, String, bool) {
+    std::fs::write(dir.join("shelf.model"), "mount shelf=books.json;\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_quai"))
+        .args(["--model", "shelf.model"])
+        .args(args)
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lines.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.success(),
+    )
+}
+
+/// Under a model a line is planned through the model, as `qua
+/// --budget --model` plans it: a budget it is within lets it run, one
+/// it passes refuses it, and `:plan` answers. Until 0.80 every line
+/// of such a session was refused, "planning over a --model session is
+/// not supported yet" (the review of 2026-12-17, frontends B14).
+#[test]
+fn a_session_under_a_model_plans_its_lines() {
+    let dir = scratch();
+    let line = "/shelf/books/*/title::\n";
+    let (out, err, ok) = quai_modelled(&dir, &["--budget", "nodes=1000"], line);
+    assert_eq!(
+        (out.as_str(), err.as_str(), ok),
+        (
+            "quai — interactive Quarb over shelf=books.json (in-process).  :help for commands, \
+             :quit (or Ctrl-D) to leave.\nAnna Karenina\nIliad\n\n",
+            "",
+            true
+        )
+    );
+    let (out, err, _) = quai_modelled(&dir, &["--budget", "nodes=1"], line);
+    assert_eq!(
+        (out.as_str(), err.as_str()),
+        (
+            "quai — interactive Quarb over shelf=books.json (in-process).  :help for commands, \
+             :quit (or Ctrl-D) to leave.\n\n",
+            "error REFUSED (query): refused: the plan reaches at least 2 nodes; the budget \
+             allows 1\n"
+        )
+    );
+    let (out, err, ok) = quai_modelled(&dir, &[], ":plan /shelf/books/*/title::\n");
+    assert!(ok, "{err}");
+    assert!(out.contains("contract=quarb/plan"), "{out}");
+    assert!(out.contains("nodes-min="), "{out}");
+}
+
+/// A session through a daemon does not plan: the pair is refused
+/// where the session starts, before anything is opened.
+#[test]
+fn a_daemon_and_a_budget_are_refused_together() {
+    let dir = scratch();
+    let (out, err, ok) = quai(
+        &dir,
+        &["--daemon", "--budget", "nodes=1"],
+        "/books/*/title::\n",
+    );
+    assert!(!ok);
+    assert_eq!(
+        (out.as_str(), err.as_str()),
+        (
+            "",
+            "Error: --budget holds each line to its plan, and a session through --daemon does \
+             not plan: leave --daemon out (--budget is for a session in this process), or \
+             --budget\n"
+        )
+    );
+}

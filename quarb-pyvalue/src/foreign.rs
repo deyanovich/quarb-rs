@@ -17,7 +17,7 @@ const GLUE: &str = r#"
 import math
 
 class Table(list):
-    """A table as an answer hands it to Python: its rows, a record (a
+    """A table as a result hands it to Python: its rows, a record (a
     dict) each, or a list each where the table has no header. It is
     a list and compares as one; beside its rows it knows the table's
     `columns` (the header, None without one) and `index`, how many

@@ -50,7 +50,7 @@ fn a_query_that_reads_provenance_tracks() {
     let d = fixture("asks");
     assert_eq!(
         qua(&d, None, &["/row[2]::title | :%provenance:text", "lib.csv"]),
-        "?/row[2]::title"
+        "?lib:/row[2]::title"
     );
     assert_eq!(
         qua(
@@ -61,7 +61,7 @@ fn a_query_that_reads_provenance_tracks() {
                 "lib.csv"
             ]
         ),
-        "?/row[3]::title"
+        "?lib:/row[3]::title"
     );
     // forced off, the same query has nothing to read
     assert_eq!(

@@ -9,8 +9,11 @@
 //!   canonical rendering (`42`, `true`), so `/42/name` addresses
 //!   an integer-keyed entry. A float key is named as Quarb writes
 //!   the float (`2.0`, `1e+16`, `nan`).
-//! - Traits carry the CBOR type: `<map>`, `<list>`, `<string>`,
-//!   `<number>`, `<boolean>`, `<bytes>`, `<null>`, `<instant>`.
+//! - Traits carry the type of a value: `<string>`, `<number>`,
+//!   `<boolean>`, `<bytes>`, `<null>`, `<instant>`, each beside
+//!   `<scalar>`. An array carries `<list>`. A map carries no trait:
+//!   it is a node and nothing more, its kind reads `node`, and
+//!   `<!*>` selects it.
 //! - Byte strings are scalars whose value is the lowercase hex
 //!   rendering (Quarb's `hex` built-in speaks the same), with
 //!   `:::size` answering the raw byte count as a size in bytes.
@@ -19,14 +22,20 @@
 //!   `[::when > 2026-01-01]` is a calendar comparison. Other
 //!   tags are transparent — the node is its content — with the
 //!   tag number answering as `:::tag`.
-//! - `:::type` and `:::length` (a count) as in the JSON adapter.
+//! - `:::type` answers CBOR's own word, `map` and `array` for the
+//!   two containers, and `:::length` a count, as in the JSON adapter.
+//! - A file of several data items one after another (a CBOR
+//!   sequence, RFC 8742) mounts as their list: the root reads as a
+//!   CBOR array of the same items reads, each item a member in the
+//!   file's order, named by its ordinal. A file of one item is that
+//!   item.
 //!
 //! Map entries keep document order. A non-finite float is a float
 //! (`nan`, `inf`). A bignum (tags 2 and 3) is its bytes in hex,
 //! as any byte string, with the tag's number at `:::tag`.
 
 use ciborium::value::Value as Cbor;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 /// An error reading a CBOR document.
 #[derive(Debug, thiserror::Error)]
@@ -35,7 +44,7 @@ pub enum CborError {
     Decode(String),
 }
 
-/// The CBOR type of a node, used as its trait.
+/// The CBOR type of a node.
 #[derive(Clone, Copy)]
 enum Kind {
     Map,
@@ -49,10 +58,12 @@ enum Kind {
 }
 
 impl Kind {
-    fn name(self) -> &'static str {
+    /// The CBOR type, as `:::type` answers it: the source's own
+    /// word, `map` and `array` for the two containers.
+    fn cbor_type(self) -> &'static str {
         match self {
             Kind::Map => "map",
-            Kind::Array => "list",
+            Kind::Array => "array",
             Kind::String => "string",
             Kind::Number => "number",
             Kind::Boolean => "boolean",
@@ -62,13 +73,18 @@ impl Kind {
         }
     }
 
-    /// The CBOR type, as `:::type` answers it: the source's own
-    /// word, `array` where the node's trait is `list` (the trait
-    /// was `array` too until 0.79).
-    fn cbor_type(self) -> &'static str {
+    /// The trait a node of the type carries first, its kind: a
+    /// scalar's type, and `list` for an array (the trait was `array`
+    /// too until 0.79). A map carries none: the container that holds
+    /// its members under names is a node and nothing more (the
+    /// user's ruling of 2026-12-22: "CBOR's trait `map` leaves the
+    /// traits as well. The word stays in `:::type`"). It carried
+    /// `map` until 0.80.
+    fn trait_name(self) -> Option<&'static str> {
         match self {
-            Kind::Array => "array",
-            other => other.name(),
+            Kind::Map => None,
+            Kind::Array => Some("list"),
+            scalar => Some(scalar.cbor_type()),
         }
     }
 }
@@ -142,19 +158,32 @@ fn time_instant(tag: u64, inner: &Cbor) -> Option<Value> {
                 calendar: Default::default(),
             })
         }
-        // tag 1 is an epoch, a point of the timeline: `Z`
+        // tag 1 is an epoch, a point of the timeline: `Z`. One the
+        // instant's seconds cannot hold, and a float that is no
+        // number or is not finite, is no instant: the content is read
+        // as it stands, with the tag at `:::tag`, as a tag 0 over a
+        // text that is no date is. (The whole number was cast and
+        // wrapped, 2^64 - 1 to the second before 1970, and the float
+        // was cast too, NaN to 1970 itself: a wrong instant with no
+        // word. The review of 2026-12-17.)
         (1, Cbor::Integer(i)) => Some(Value::Instant {
-            secs: i128::from(*i) as i64,
+            secs: i64::try_from(i128::from(*i)).ok()?,
             nanos: 0,
             offset_min: Some(0),
             calendar: Default::default(),
         }),
-        (1, Cbor::Float(f)) => Some(Value::Instant {
-            secs: f.floor() as i64,
-            nanos: ((f - f.floor()) * 1e9) as u32,
-            offset_min: Some(0),
-            calendar: Default::default(),
-        }),
+        (1, Cbor::Float(f)) => {
+            let whole = f.floor();
+            // (2^63 is the first float past the range, -2^63 its
+            // first inside)
+            let held = whole >= -9_223_372_036_854_775_808.0 && whole < 9_223_372_036_854_775_808.0;
+            held.then(|| Value::Instant {
+                secs: whole as i64,
+                nanos: ((f - whole) * 1e9) as u32,
+                offset_min: Some(0),
+                calendar: Default::default(),
+            })
+        }
         _ => None,
     }
 }
@@ -374,10 +403,23 @@ fn property_value(value: &Cbor) -> Value {
 /// The property reading: containers are nodes, scalars are values
 /// on them — the JSON adapter's second reading, over CBOR
 /// (`cbor2:FILE`).
+///
+/// The nodes are numbered as the JSON adapter numbers the same data
+/// under its property reading (the user's ruling of 2026-12-10: "The
+/// node ids under the second reading are the same for the same data,
+/// whichever of `json2:`, `yaml2:`, `toml2:` and `cbor2:` reads
+/// it"). That adapter's streaming build cannot know that an array
+/// under a key is a node until a container shows among its items,
+/// and makes the array's node then, after every node of that item:
+/// the same order is kept here, `under_key` saying that the value is
+/// a map's. (The array's node was made before its items, so
+/// `/teams/1/members/1:id` answered 4 under `cbor2:` where the JSON
+/// file's answers 2.)
 fn build_property(
     value: &Cbor,
     name: Option<String>,
     parent: Option<NodeId>,
+    under_key: bool,
     nodes: &mut Vec<Node>,
 ) -> NodeId {
     let (tag, inner) = match value {
@@ -389,33 +431,53 @@ fn build_property(
         _ => Kind::Array,
     };
     let root_list = parent.is_none() && is_property_shaped(value);
+    // A scalar document: the root is the node the first reading makes
+    // of it, so its kind is read under the tag as its value is, and a
+    // byte string has its size. (The kind was taken from the content
+    // and the value from under the tag: a tagged time at the root was
+    // an instant of the kind `number`, and a bytes root had no size.
+    // The review of 2026-12-17.)
+    let scalar_root = (root_list && !matches!(inner, Cbor::Array(_))).then(|| {
+        let mut made = Vec::new();
+        build(value, None, None, None, &mut made);
+        made.swap_remove(0)
+    });
+    let (kind, scalar, bytes_len) = match scalar_root {
+        Some(root) => (root.kind, root.scalar, root.bytes_len),
+        None if root_list => (kind, property_value(value), None),
+        None => (kind, Value::Null, None),
+    };
+    // The first container among the items of an array under a key,
+    // built before the array's own node under a placeholder parent.
+    let first = match (inner, under_key) {
+        (Cbor::Array(arr), true) => arr.iter().position(is_container).map(|i| {
+            let placeholder = Some(NodeId(u64::MAX));
+            let child = build_property(
+                &arr[i],
+                Some(quarb::item_name(i)),
+                placeholder,
+                false,
+                nodes,
+            );
+            (i, child)
+        }),
+        _ => None,
+    };
     let id = NodeId(nodes.len() as u64);
     nodes.push(Node {
         name,
-        kind: if root_list && !matches!(inner, Cbor::Array(_)) {
-            // A scalar document: the root wears its type.
-            match inner {
-                Cbor::Text(_) => Kind::String,
-                Cbor::Integer(_) | Cbor::Float(_) => Kind::Number,
-                Cbor::Bool(_) => Kind::Boolean,
-                Cbor::Bytes(_) => Kind::Bytes,
-                _ => Kind::Null,
-            }
-        } else {
-            kind
-        },
-        scalar: if root_list {
-            property_value(value)
-        } else {
-            Value::Null
-        },
-        bytes_len: None,
+        kind,
+        scalar,
+        bytes_len,
         tag,
         parent,
         children: Vec::new(),
         fields: Vec::new(),
         items: Vec::new(),
     });
+    if let Some((_, child)) = first {
+        nodes[child.0 as usize].parent = Some(id);
+    }
     let mut children = Vec::new();
     let mut fields = Vec::new();
     let mut items = Vec::new();
@@ -425,17 +487,22 @@ fn build_property(
                 if is_property_shaped(v) {
                     fields.push((key_name(k), property_value(v)));
                 } else {
-                    children.push(build_property(v, Some(key_name(k)), Some(id), nodes));
+                    children.push(build_property(v, Some(key_name(k)), Some(id), true, nodes));
                 }
             }
         }
         Cbor::Array(arr) => {
             for (i, v) in arr.iter().enumerate() {
-                if is_container(v) {
+                if let Some((built, child)) = first
+                    && built == i
+                {
+                    children.push(child);
+                } else if is_container(v) {
                     children.push(build_property(
                         v,
                         Some(quarb::item_name(i)),
                         Some(id),
+                        false,
                         nodes,
                     ));
                 } else if !root_list {
@@ -453,8 +520,8 @@ fn build_property(
 }
 
 impl CborAdapter {
-    /// Decode `bytes` as a single CBOR item and build the
-    /// adapter.
+    /// Decode `bytes` and build the adapter: a file of one data item
+    /// is that item, and a file of several is their list.
     pub fn parse(bytes: &[u8]) -> Result<Self, CborError> {
         Self::parse_as(bytes, Reading::Node)
     }
@@ -462,56 +529,102 @@ impl CborAdapter {
     /// Decode under the given reading (the property reading is
     /// `cbor2:FILE`).
     pub fn parse_as(bytes: &[u8], reading: Reading) -> Result<Self, CborError> {
-        // A document is one data item. What is no such document is
-        // refused in words of its own: the decoder's error printed
-        // as its debug rendering (`Semantic(None, "invalid type:
-        // simple, …")`, `Io(Error { kind: UnexpectedEof, … })`), and
-        // a second item was passed over with no word (lang's finds of
-        // 2026-12-10; the user's ruling of that day: a second item is
-        // refused, naming it, until a sequence mounts as a list).
+        // A file holds one data item, or several one after another
+        // (a CBOR sequence, RFC 8742), and several mount as their list
+        // (the user's ruling AS240 of 2026-12-10: "a CBOR file of
+        // several items mounts as their list"): the document is the
+        // array of the items in the file's order, so the root and its
+        // members read as a CBOR array of the same items reads, in
+        // both readings. A file of one item is that item. (In 0.79 a
+        // second item refused the file, naming it, by his ruling of
+        // that day for the time until a sequence mounts; before that
+        // it was passed over with no word.)
+        //
+        // What is no data item is refused in words of its own, where
+        // the decoder's error was printed as its debug rendering
+        // (`Semantic(None, "invalid type: simple, …")`, `Io(Error {
+        // kind: UnexpectedEof, … })`: lang's finds of 2026-12-10). The
+        // refusal of an item after the first names the item, and
+        // counts its bytes in the file.
         if bytes.is_empty() {
             return Err(CborError::Decode(
                 "the file is empty, and a CBOR document is one data item".into(),
             ));
         }
+        let mut items: Vec<Cbor> = Vec::new();
         let mut rest: &[u8] = bytes;
-        let value: Cbor = ciborium::from_reader(&mut rest).map_err(|e| {
-            use ciborium::de::Error as E;
-            let at = |offset: usize| match bytes.get(offset) {
-                Some(b) => format!("byte {} (0x{b:02x})", offset + 1),
-                None => format!("byte {}", offset + 1),
-            };
-            CborError::Decode(match e {
-                E::Io(_) => format!(
-                    "the file ends inside a data item: its {} bytes open an item that wants more",
-                    bytes.len()
-                ),
-                E::Syntax(offset) => format!("{} begins no CBOR data item", at(offset)),
-                E::Semantic(offset, why) if why.contains("simple") => format!(
-                    "an unassigned simple value{}: CBOR defines false, true, null and undefined \
-                     among the simple values, and this reader has no value for another",
-                    offset.map(|o| format!(" at {}", at(o))).unwrap_or_default()
-                ),
-                E::Semantic(offset, why) => format!(
-                    "{why}{}",
-                    offset
-                        .map(|o| format!(" (at {})", at(o)))
-                        .unwrap_or_default()
-                ),
-                E::RecursionLimitExceeded => {
-                    "the document nests deeper than this reader follows".to_string()
-                }
-            })
-        })?;
-        if !rest.is_empty() {
-            let read = bytes.len() - rest.len();
-            return Err(CborError::Decode(format!(
-                "a second data item begins at byte {} of {}: the file is a CBOR sequence, and a \
-                 document is one data item (its first item ends at byte {read})",
-                read + 1,
-                bytes.len()
-            )));
+        // (the decoder's scratch space, of the size it takes for
+        // itself, one for all the items of a file)
+        let mut scratch = [0u8; 4096];
+        while !rest.is_empty() {
+            // (a decoder an item, so it counts its bytes from where
+            // the item begins)
+            let begins = bytes.len() - rest.len();
+            let decoded = ciborium::from_reader_with_buffer(&mut rest, &mut scratch);
+            let item: Cbor = decoded.map_err(|e| {
+                use ciborium::de::Error as E;
+                let at = |offset: usize| match bytes.get(begins + offset) {
+                    Some(b) => format!("byte {} (0x{b:02x})", begins + offset + 1),
+                    None => format!("byte {}", begins + offset + 1),
+                };
+                let why = match e {
+                    E::Io(_) if begins == 0 => format!(
+                        "the file ends inside a data item: its {} bytes open an item that wants \
+                         more",
+                        bytes.len()
+                    ),
+                    E::Io(_) => format!(
+                        "the file ends inside it: its last {} bytes open an item that wants more",
+                        bytes.len() - begins
+                    ),
+                    // (the decoder tells a text whose bytes are no UTF-8
+                    // by this variant too, at the text's head. That byte
+                    // begins a data item, a text of the length it names:
+                    // what is wrong is what the text holds. It was called
+                    // no data item. The review of 2026-12-17.)
+                    E::Syntax(offset)
+                        if matches!(bytes.get(begins + offset), Some(0x60..=0x7b)) =>
+                    {
+                        format!(
+                            "the text that begins at byte {} is not UTF-8",
+                            begins + offset + 1
+                        )
+                    }
+                    E::Syntax(offset) => format!("{} begins no CBOR data item", at(offset)),
+                    E::Semantic(offset, why) if why.contains("simple") => format!(
+                        "an unassigned simple value{}: CBOR defines false, true, null and \
+                         undefined among the simple values, and this reader has no value for \
+                         another",
+                        offset.map(|o| format!(" at {}", at(o))).unwrap_or_default()
+                    ),
+                    E::Semantic(offset, why) => format!(
+                        "{why}{}",
+                        offset
+                            .map(|o| format!(" (at {})", at(o)))
+                            .unwrap_or_default()
+                    ),
+                    E::RecursionLimitExceeded if begins == 0 => {
+                        "the document nests deeper than this reader follows".to_string()
+                    }
+                    E::RecursionLimitExceeded => {
+                        "it nests deeper than this reader follows".to_string()
+                    }
+                };
+                CborError::Decode(match begins {
+                    0 => why,
+                    _ => format!(
+                        "data item {} of the file, which begins at byte {}: {why}",
+                        items.len() + 1,
+                        begins + 1
+                    ),
+                })
+            })?;
+            items.push(item);
         }
+        let value = match items.len() {
+            1 => items.remove(0),
+            _ => Cbor::Array(items),
+        };
         // Two keys of one map under one name refuse the file, in both
         // readings: the same key twice, which is not valid CBOR, and
         // two different keys that are named alike (the user's rulings
@@ -525,7 +638,7 @@ impl CborAdapter {
         let mut nodes = Vec::new();
         match reading {
             Reading::Node => build(&value, None, None, None, &mut nodes),
-            Reading::Property => build_property(&value, None, None, &mut nodes),
+            Reading::Property => build_property(&value, None, None, false, &mut nodes),
         };
         Ok(CborAdapter {
             nodes,
@@ -641,7 +754,7 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-impl AstAdapter for CborAdapter {
+impl ArborAdapter for CborAdapter {
     /// A map's `$ref` is a reference, as the JSON adapter reads it:
     /// the JSON mapping's one reference syntax, over CBOR. (The
     /// reader resolved none, so a walk between two CBOR files was
@@ -726,10 +839,11 @@ impl AstAdapter for CborAdapter {
 
     /// The value type, and `scalar` over the primitive types
     /// (string, number, boolean, bytes, null, instant), as the
-    /// JSON adapter has it.
+    /// JSON adapter has it. An array carries `list`, and a map
+    /// carries no trait ([`Kind::trait_name`]).
     fn traits(&self, node: NodeId) -> Vec<String> {
         let kind = self.nodes[node.0 as usize].kind;
-        let mut out = vec![kind.name().to_string()];
+        let mut out: Vec<String> = kind.trait_name().map(str::to_string).into_iter().collect();
         if !matches!(kind, Kind::Map | Kind::Array) {
             out.push("scalar".to_string());
         }
@@ -757,6 +871,19 @@ impl AstAdapter for CborAdapter {
                 .iter()
                 .find(|(k, _)| k == name)
                 .map(|(_, v)| v.clone());
+        }
+        // A list's items are its children and no properties of the
+        // list, as the JSON, YAML and TOML readers have it (the page
+        // says that CBOR is read on the JSON mapping). The items of a
+        // list of scalars answered under their ordinals, `tags::1`,
+        // and were listed by `:props` and in the list's record,
+        // `%("1" = "tragedy"; "2" = "verse")`, where the three other
+        // readers answer `%()`: so the list's node digest, and every
+        // subtree digest above it, parted between a JSON file and its
+        // CBOR twin (the documents' session's finding of 2026-12-23,
+        // as old as 0.79.0).
+        if matches!(n.kind, Kind::Array) {
+            return None;
         }
         for &c in &n.children {
             let child = &self.nodes[c.0 as usize];
@@ -835,7 +962,7 @@ impl AstAdapter for CborAdapter {
         // (the trait a list node carried until 0.79, for the
         // engine's note: KIND_RENAMED)
         if key == quarb::adapter::KINDS_RENAMED {
-            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+            return (node == self.root()).then(|| quarb::adapter::container_traits_renamed("map"));
         }
         let n = &self.nodes[node.0 as usize];
         match key {
@@ -999,12 +1126,11 @@ mod tests {
         }
     }
 
-    /// What is no document of one data item is refused in words: an
-    /// empty file, a truncated one, an unassigned simple value, and
-    /// a second item, which was passed over with no word (the user's
-    /// ruling of 2026-12-10: refused, naming it, until a sequence
-    /// mounts as a list). The decoder's error was printed as its
-    /// debug rendering.
+    /// What is no data item is refused in words: an empty file, a
+    /// truncated one, an unassigned simple value. The decoder's error
+    /// was printed as its debug rendering. (A second item was refused
+    /// here too in 0.79; a file of several items mounts as their list
+    /// now: `a_file_of_several_items_mounts_as_their_list`.)
     #[test]
     fn what_is_no_document_is_refused_in_words() {
         let refused = |bytes: &[u8]| match CborAdapter::parse(bytes) {
@@ -1024,18 +1150,336 @@ mod tests {
             "cbor: an unassigned simple value: CBOR defines false, true, null and undefined among \
              the simple values, and this reader has no value for another"
         );
-        assert_eq!(
-            refused(&[0x01, 0x02]),
-            "cbor: a second data item begins at byte 2 of 2: the file is a CBOR sequence, and a \
-             document is one data item (its first item ends at byte 1)"
-        );
-        assert_eq!(
-            refused(&[0xa1, 0x61, 0x61, 0x01, 0xa1, 0x61, 0x62, 0x02]),
-            "cbor: a second data item begins at byte 5 of 8: the file is a CBOR sequence, and a \
-             document is one data item (its first item ends at byte 4)"
-        );
         // one item, to its last byte, is a document
         assert!(CborAdapter::parse(&[0xa1, 0x61, 0x61, 0x01]).is_ok());
+    }
+
+    /// The bytes of a file that holds `items` one after another: a
+    /// CBOR sequence (RFC 8742).
+    fn sequence(items: &[Cbor]) -> Vec<u8> {
+        items.iter().flat_map(encode).collect()
+    }
+
+    /// A file of several data items mounts as their list (the user's
+    /// ruling AS240 of 2026-12-10: "a CBOR file of several items
+    /// mounts as their list"): the root is a list node, each item a
+    /// member in the file's order, named by its ordinal, and the
+    /// whole reads as a CBOR array of the same items reads, in both
+    /// readings. (In 0.79 the second item refused the file: "a second
+    /// data item begins at byte 2 of 2: the file is a CBOR sequence,
+    /// and a document is one data item (its first item ends at byte
+    /// 1)".)
+    #[test]
+    fn a_file_of_several_items_mounts_as_their_list() {
+        let items = [
+            // {"title": "Iliad", "lines": 15693}
+            Cbor::Map(vec![
+                (text("title"), text("Iliad")),
+                (text("lines"), Cbor::Integer(15693.into())),
+            ]),
+            // ["Homer", {"name": "Herodotus"}]
+            Cbor::Array(vec![
+                text("Homer"),
+                Cbor::Map(vec![(text("name"), text("Herodotus"))]),
+            ]),
+            // 1(1700000000): a time
+            Cbor::Tag(1, Box::new(Cbor::Integer(1_700_000_000.into()))),
+        ];
+        // a file of two items and a file of three answer what the
+        // array of the same items answers
+        let queries = [
+            "^ | @(:kind; :traits; :::type; :::length)",
+            "^ | %",
+            "^ | json",
+            "*//*",
+            "*//* | %(:name; :kind; :::type; :::length; :::tag)",
+            "/*",
+            "/*[1]",
+            "/*[2..]",
+            "/1 | %",
+            "/1/title::",
+            "/1::title",
+            "/2 | @(:kind; :::length)",
+            "/2 | ::",
+            "/2/*",
+            "/2/2::name",
+            "/3::",
+            "^ | ::3",
+            "//*<!*>",
+            "//*<list>",
+        ];
+        for n in [2, 3] {
+            let file = sequence(&items[..n]);
+            let array = encode(&Cbor::Array(items[..n].to_vec()));
+            for reading in [Reading::Node, Reading::Property] {
+                let of_file = CborAdapter::parse_as(&file, reading).unwrap();
+                let of_array = CborAdapter::parse_as(&array, reading).unwrap();
+                for query in queries {
+                    assert_eq!(q(&of_file, query), q(&of_array, query), "{n}: {query}");
+                }
+            }
+        }
+        let nodes = CborAdapter::parse(&sequence(&items)).unwrap();
+        assert_eq!(
+            q(&nodes, "^ | @(:kind; :traits; :::type; :::length)"),
+            [r#"@("list"; @("list"); "array"; 3)"#]
+        );
+        assert_eq!(v(&nodes, "/*"), ["/1", "/2", "/3"]);
+        assert_eq!(
+            q(&nodes, "/* | %(:name; :kind; :::type)"),
+            [
+                r#"%(name = "1"; kind = "node"; type = "map")"#,
+                r#"%(name = "2"; kind = "list"; type = "array")"#,
+                r#"%(name = "3"; kind = "instant"; type = "instant")"#,
+            ]
+        );
+        assert_eq!(
+            v(&nodes, "*//*"),
+            [
+                "/",
+                "/1",
+                "/1/title",
+                "/1/lines",
+                "/2",
+                "/2/1",
+                "/2/2",
+                "/2/2/name",
+                "/3"
+            ]
+        );
+        assert_eq!(q(&nodes, "/1/title::"), [r#""Iliad""#]);
+        assert_eq!(q(&nodes, "/1::title"), [r#""Iliad""#]);
+        assert_eq!(q(&nodes, "/2/2::name"), [r#""Herodotus""#]);
+        assert_eq!(q(&nodes, "/3::"), ["2023-11-14T22:13:20Z"]);
+        assert_eq!(
+            v(&nodes, "^ | json"),
+            [
+                r#"[{"title": "Iliad", "lines": 15693}, ["Homer", {"name": "Herodotus"}], "2023-11-14T22:13:20Z"]"#
+            ]
+        );
+        // the property reading: the two containers are nodes, the
+        // time a value of the root under its ordinal
+        let properties = CborAdapter::parse_as(&sequence(&items), Reading::Property).unwrap();
+        assert_eq!(
+            q(&properties, "^ | @(:kind; :traits; :::type; :::length)"),
+            [r#"@("list"; @("list"); "array"; 3)"#]
+        );
+        assert_eq!(v(&properties, "*//*"), ["/", "/1", "/2", "/2/2"]);
+        assert_eq!(
+            q(&properties, "/1 | %"),
+            [r#"%(title = "Iliad"; lines = 15693)"#]
+        );
+        assert_eq!(q(&properties, "/2/2::name"), [r#""Herodotus""#]);
+        assert_eq!(q(&properties, "^ | ::3"), ["2023-11-14T22:13:20Z"]);
+        // two items of two bytes, the file 0.79 refused
+        let two = [0x01, 0x02];
+        let nodes = CborAdapter::parse(&two).unwrap();
+        assert_eq!(
+            q(&nodes, "/* | %(:name; value = ::)"),
+            [r#"%(name = "1"; value = 1)"#, r#"%(name = "2"; value = 2)"#]
+        );
+        assert_eq!(
+            q(&nodes, "^ | @(:kind; :::type; :::length)"),
+            [r#"@("list"; "array"; 2)"#]
+        );
+        let properties = CborAdapter::parse_as(&two, Reading::Property).unwrap();
+        assert_eq!(q(&properties, "^ | ::"), ["@(1; 2)"]);
+        for reading in [Reading::Node, Reading::Property] {
+            let of_file = CborAdapter::parse_as(&two, reading).unwrap();
+            let of_array = CborAdapter::parse_as(&[0x82, 0x01, 0x02], reading).unwrap();
+            for query in queries {
+                assert_eq!(q(&of_file, query), q(&of_array, query), "{query}");
+            }
+        }
+        // a `$ref` points into the list as into an array: a JSON
+        // Pointer counts the items from zero
+        let referring = sequence(&[
+            Cbor::Map(vec![(text("title"), text("Iliad"))]),
+            Cbor::Map(vec![(text("$ref"), text("#/0"))]),
+        ]);
+        for reading in [Reading::Node, Reading::Property] {
+            let a = CborAdapter::parse_as(&referring, reading).unwrap();
+            assert_eq!(v(&a, "/2-->"), ["/1"]);
+            assert_eq!(q(&a, "/2--> | ::title"), [r#""Iliad""#]);
+        }
+    }
+
+    /// A file of one data item is that item, as it was: a map is the
+    /// map, an array of two is an array and no file of two items, a
+    /// scalar is the scalar.
+    #[test]
+    fn a_file_of_one_item_is_that_item() {
+        let read = |bytes: &[u8], query: &str| {
+            let both = [Reading::Node, Reading::Property]
+                .map(|reading| q(&CborAdapter::parse_as(bytes, reading).unwrap(), query));
+            assert_eq!(both[0], both[1], "{query}");
+            both[0].clone()
+        };
+        // {"a": 1}
+        let map = [0xa1, 0x61, 0x61, 0x01];
+        assert_eq!(
+            read(&map, "^ | @(:kind; :::type; :::length)"),
+            [r#"@("node"; "map"; 1)"#]
+        );
+        assert_eq!(read(&map, "^ | ::a"), ["1"]);
+        assert_eq!(read(&map, "^ | json"), [r#""{\"a\": 1}""#]);
+        // [1, 2]
+        let array = [0x82, 0x01, 0x02];
+        assert_eq!(
+            read(&array, "^ | @(:kind; :::type)"),
+            [r#"@("list"; "array")"#]
+        );
+        // "Iliad"
+        let scalar = encode(&text("Iliad"));
+        assert_eq!(
+            read(&scalar, "^ | @(::; :kind; :::type)"),
+            [r#"@("Iliad"; "string"; "string")"#]
+        );
+    }
+
+    /// What is no data item refuses the file wherever it stands, and
+    /// the refusal of an item after the first names the item and
+    /// counts its bytes in the file. A map of a later item that
+    /// writes a key twice is refused at the item's place in the list.
+    /// An empty file holds no item and is refused as it was.
+    #[test]
+    fn a_damaged_item_of_a_file_of_several_is_refused_by_its_number() {
+        let refused = |bytes: &[u8]| {
+            let both =
+                [Reading::Node, Reading::Property].map(|reading| {
+                    match CborAdapter::parse_as(bytes, reading) {
+                        Ok(_) => panic!("{bytes:02x?} was read"),
+                        Err(e) => e.to_string(),
+                    }
+                });
+            assert_eq!(both[0], both[1]);
+            both[0].clone()
+        };
+        // a byte that begins no item, after one item and after two
+        assert_eq!(
+            refused(&[0x01, 0x1c]),
+            "cbor: data item 2 of the file, which begins at byte 2: byte 2 (0x1c) begins no CBOR \
+             data item"
+        );
+        assert_eq!(
+            refused(&[0x01, 0x02, 0x1c]),
+            "cbor: data item 3 of the file, which begins at byte 3: byte 3 (0x1c) begins no CBOR \
+             data item"
+        );
+        // {"a": 1}, then a map the file ends inside
+        assert_eq!(
+            refused(&[0xa1, 0x61, 0x61, 0x01, 0xa1, 0x61]),
+            "cbor: data item 2 of the file, which begins at byte 5: the file ends inside it: its \
+             last 2 bytes open an item that wants more"
+        );
+        // 1, 2, then a text of two bytes that are no UTF-8
+        assert_eq!(
+            refused(&[0x01, 0x02, 0x62, 0xff, 0xfe]),
+            "cbor: data item 3 of the file, which begins at byte 3: the text that begins at byte \
+             3 is not UTF-8"
+        );
+        // 1, then {"t": a text that is no UTF-8}
+        assert_eq!(
+            refused(&[0x01, 0xa1, 0x61, 0x74, 0x62, 0xff, 0xfe]),
+            "cbor: data item 2 of the file, which begins at byte 2: the text that begins at byte \
+             5 is not UTF-8"
+        );
+        // 1, then an unassigned simple value
+        assert_eq!(
+            refused(&[0x01, 0xf0]),
+            "cbor: data item 2 of the file, which begins at byte 2: an unassigned simple value: \
+             CBOR defines false, true, null and undefined among the simple values, and this \
+             reader has no value for another"
+        );
+        // {"a": 1}, then {"b": 1, "b": 2}
+        assert_eq!(
+            refused(&[
+                0xa1, 0x61, 0x61, 0x01, 0xa2, 0x61, 0x62, 0x01, 0x61, 0x62, 0x02
+            ]),
+            "cbor: the key 'b' is written twice in the map at /2: a CBOR map's keys are unique"
+        );
+        // the first item's refusal is as it was
+        assert_eq!(
+            refused(&[0x1c, 0x01]),
+            "cbor: byte 1 (0x1c) begins no CBOR data item"
+        );
+        assert_eq!(
+            refused(&[]),
+            "cbor: the file is empty, and a CBOR document is one data item"
+        );
+    }
+
+    /// A map carries no trait: it is a node and nothing more, so its
+    /// kind reads `node`, a word that is no trait, and `<!*>` selects
+    /// exactly such nodes (the user's ruling of 2026-12-22: "CBOR's
+    /// trait `map` leaves the traits as well. The word stays in
+    /// `:::type`"). A list keeps `list`, a scalar node its type and
+    /// `scalar`. A map carried `map` until 0.80: `:kind` answered
+    /// "map", `<map>` selected it and `<!*>` selected nothing.
+    #[test]
+    fn a_map_carries_no_trait() {
+        // {"shelf": {"title": "Iliad", "lines": 15693},
+        //  "authors": ["Homer", {"name": "Herodotus"}]}
+        let doc = encode(&Cbor::Map(vec![
+            (
+                text("shelf"),
+                Cbor::Map(vec![
+                    (text("title"), text("Iliad")),
+                    (text("lines"), Cbor::Integer(15693.into())),
+                ]),
+            ),
+            (
+                text("authors"),
+                Cbor::Array(vec![
+                    text("Homer"),
+                    Cbor::Map(vec![(text("name"), text("Herodotus"))]),
+                ]),
+            ),
+        ]));
+        let nodes = CborAdapter::parse(&doc).unwrap();
+        let properties = CborAdapter::parse_as(&doc, Reading::Property).unwrap();
+        for a in [&nodes, &properties] {
+            // the root, a map under a key and a map in an array
+            for map in ["^", "/shelf", "/authors/2"] {
+                assert_eq!(
+                    q(a, &format!("{map} | @(:kind; :traits; :::type)")),
+                    [r#"@("node"; @(); "map")"#],
+                    "{map}"
+                );
+            }
+            assert_eq!(
+                q(a, "/authors | @(:kind; :traits; :::type)"),
+                [r#"@("list"; @("list"); "array")"#]
+            );
+            assert_eq!(v(a, "//*<!*>"), ["/shelf", "/authors/2"]);
+            assert_eq!(v(a, "//*<list>"), ["/authors"]);
+            assert_eq!(
+                v(a, "//*<!list>[:kind = \"node\"]"),
+                ["/shelf", "/authors/2"]
+            );
+            // the old word and the kind's word are no traits
+            assert_eq!(v(a, "//*<map> @| count"), ["0"]);
+            assert_eq!(v(a, "//*<node> @| count"), ["0"]);
+            assert_eq!(v(a, "//*[:::type = \"map\"]"), ["/shelf", "/authors/2"]);
+        }
+        // a scalar node keeps its type and `scalar`
+        assert_eq!(
+            q(&nodes, "/shelf/* | :traits"),
+            [r#"@("string"; "scalar")"#, r#"@("number"; "scalar")"#]
+        );
+        assert_eq!(
+            v(&nodes, "//*<*>"),
+            [
+                "/shelf/title",
+                "/shelf/lines",
+                "/authors",
+                "/authors/1",
+                "/authors/2/name"
+            ]
+        );
+        // where scalars are read as properties, a list is the one
+        // node that carries a trait
+        assert_eq!(v(&properties, "//*<*>"), ["/authors"]);
     }
 
     /// The property reading: the map is a node, its scalar entries
@@ -1316,5 +1760,107 @@ mod tests {
         assert_eq!(refused(&ports(whole(80), Cbor::Float(80.5))), "read");
         assert_eq!(refused(&ports(whole(80), whole(-80))), "read");
         assert_eq!(refused(&ports(text("80"), text("8O"))), "read");
+    }
+
+    /// An epoch the instant cannot hold is no instant: the content is
+    /// read as it stands, with its tag. (2^64 - 1 was the second
+    /// before 1970, NaN was 1970 itself and infinity a year of twelve
+    /// digits, each with no word.)
+    #[test]
+    fn an_epoch_out_of_range_is_no_instant() {
+        let at = |content: Cbor| {
+            let doc = encode(&Cbor::Map(vec![(
+                text("t"),
+                Cbor::Tag(1, Box::new(content)),
+            )]));
+            let a = CborAdapter::parse(&doc).unwrap();
+            q(&a, "/t | @(::; :::type; :::tag)")
+        };
+        let read: Vec<String> = [
+            Cbor::Integer(1_700_000_000.into()),
+            Cbor::Float(1_700_000_000.5),
+            Cbor::Integer(u64::MAX.into()),
+            Cbor::Integer(9_223_372_036_854_775_808u64.into()),
+            Cbor::Integer(i64::MAX.into()),
+            Cbor::Float(f64::NAN),
+            Cbor::Float(f64::INFINITY),
+            Cbor::Float(-1e300),
+        ]
+        .into_iter()
+        .flat_map(at)
+        .collect();
+        assert_eq!(
+            read,
+            [
+                r#"@(2023-11-14T22:13:20Z; "instant"; 1)"#,
+                r#"@(2023-11-14T22:13:20.5Z; "instant"; 1)"#,
+                // past the seconds an instant holds: the number as it
+                // stands, under its tag
+                r#"@("18446744073709551615"; "number"; 1)"#,
+                r#"@("9223372036854775808"; "number"; 1)"#,
+                // the last second an instant holds
+                r#"@(292277026596-12-04T15:30:07Z; "instant"; 1)"#,
+                r#"@(nan; "number"; 1)"#,
+                r#"@(inf; "number"; 1)"#,
+                r#"@(-1e+300; "number"; 1)"#,
+            ]
+        );
+    }
+
+    /// A text whose bytes are no UTF-8 is told as that. Its head byte
+    /// begins a data item, and the refusal said it began none.
+    #[test]
+    fn a_text_that_is_no_utf8_is_told_as_that() {
+        let refused = |bytes: &[u8]| match CborAdapter::parse(bytes) {
+            Ok(_) => panic!("{bytes:02x?} was read"),
+            Err(e) => e.to_string(),
+        };
+        // {"t": a text of two bytes, ff fe}, and a byte that begins
+        // no data item, which is still told so
+        assert_eq!(
+            [
+                refused(&[0xa1, 0x61, 0x74, 0x62, 0xff, 0xfe]),
+                refused(&[0x1c])
+            ],
+            [
+                "cbor: the text that begins at byte 4 is not UTF-8",
+                "cbor: byte 1 (0x1c) begins no CBOR data item"
+            ]
+        );
+    }
+
+    /// A scalar document under the property reading: the root is the
+    /// node the first reading makes of it. (A tagged time was an
+    /// instant of the kind `number`, and a bytes root had no size.)
+    #[test]
+    fn a_scalar_document_reads_alike_in_both_readings() {
+        let both = |value: Cbor, query: &str| {
+            let doc = encode(&value);
+            (
+                q(&CborAdapter::parse(&doc).unwrap(), query),
+                q(
+                    &CborAdapter::parse_as(&doc, Reading::Property).unwrap(),
+                    query,
+                ),
+            )
+        };
+        let time = Cbor::Tag(1, Box::new(Cbor::Integer(1_700_000_000.into())));
+        let read = [
+            both(time, "^ | @(::; :kind; :::type; :::tag)"),
+            both(Cbor::Bytes(vec![0xc0, 0xff, 0xee]), "^ | @(::; :::size)"),
+            both(text("Iliad"), "^ | @(::; :kind)"),
+        ];
+        for (node, property) in &read {
+            assert_eq!(property, node);
+        }
+        let nodes: Vec<String> = read.into_iter().flat_map(|(node, _)| node).collect();
+        assert_eq!(
+            nodes,
+            [
+                r#"@(2023-11-14T22:13:20Z; "instant"; "instant"; 1)"#,
+                r#"@("c0ffee"; 3_B)"#,
+                r#"@("Iliad"; "string")"#,
+            ]
+        );
     }
 }

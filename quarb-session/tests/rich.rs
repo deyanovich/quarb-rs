@@ -43,8 +43,14 @@ fn a_table_value_renders_as_its_grid_under_the_setting() {
         html.contains("<span class=\"title\">Draught</span> <span class=\"type\">_m</span>"),
         "{html}"
     );
+    // (the draughts are a column of quantities of one unit: mark
+    // under mark, the cells filled and marked)
     assert!(
-        html.contains("<td class=\"index\">Piraeus</td><td class=\"num\">18.5_m</td>"),
+        html.contains("<td class=\"index\">Piraeus</td><td class=\"num aligned\">18.5_m</td>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<td class=\"index\">Koper</td><td class=\"num aligned\">14_m  </td>"),
         "{html}"
     );
     // the literal stays in the lines
@@ -55,7 +61,7 @@ fn a_table_value_renders_as_its_grid_under_the_setting() {
     );
     // two tables in a stream: two grids
     let (_, html) = s
-        .eval_rich("= @((//table[1] | #); (//table[1] | #))")
+        .eval_rich("^ | @((//table[1] | #); (//table[1] | #))")
         .unwrap();
     let html = html.expect("tables in a list render");
     assert_eq!(

@@ -86,7 +86,7 @@ fn a_capture_keeps_the_origins_of_its_subject() {
             "books=books.csv",
         ],
         r#"Huckleberry
-    /books/row[4]::title"#,
+    books:/row[4]::title"#,
         "",
         true,
     );
@@ -99,7 +99,7 @@ fn a_capture_keeps_the_origins_of_its_subject() {
             "books=books.csv",
         ],
         r#"Huckleberry
-    /books/row[4]::title"#,
+    books:/row[4]::title"#,
         "",
         true,
     );
@@ -112,7 +112,7 @@ fn a_capture_keeps_the_origins_of_its_subject() {
             "books=books.csv",
         ],
         r#"%(who = "Huckleberry")
-    /books/row[4]::title"#,
+    books:/row[4]::title"#,
         "",
         true,
     );
@@ -125,7 +125,7 @@ fn a_capture_keeps_the_origins_of_its_subject() {
             "books=books.csv",
         ],
         r#"Huckleberry
-    /books/row[4]::title"#,
+    books:/row[4]::title"#,
         "",
         true,
     );
@@ -138,9 +138,9 @@ fn a_capture_keeps_the_origins_of_its_subject() {
             "books=books.csv",
         ],
         r#"%(t = "Adventures of Huckleberry Finn"; w = "Huckleberry"; y = "1884")
-    t  /books/row[4]::title
-    w  /books/row[4]::title
-    y  /books/row[4]::year"#,
+    t  books:/row[4]::title
+    w  books:/row[4]::title
+    y  books:/row[4]::year"#,
         "",
         true,
     );
@@ -161,7 +161,7 @@ fn a_session_value_keeps_its_origins() {
             "books=books.csv",
         ],
         r#"Adventures of Huckleberry Finn
-    /books/row[4]::title"#,
+    books:/row[4]::title"#,
         "",
         true,
     );
@@ -176,10 +176,10 @@ fn a_session_value_keeps_its_origins() {
         r#"#(@(title; year);
   %("The Adventures of Tom Sawyer"; 1876);
   %("Adventures of Huckleberry Finn"; 1884))
-    [1]:title  /books/row[3]::title
-    [1]:year   /books/row[3]::year
-    [2]:title  /books/row[4]::title
-    [2]:year   /books/row[4]::year"#,
+    [1]:title  books:/row[3]::title
+    [1]:year   books:/row[3]::year
+    [2]:title  books:/row[4]::title
+    [2]:year   books:/row[4]::year"#,
         "",
         true,
     );
@@ -201,7 +201,7 @@ fn the_origin_id_is_the_nodes_id_under_a_role() {
             "books=books.csv",
             "authors=authors.csv",
         ],
-        r#"%(same = true; p = "/row[4]"; l = "?/books/row[4]")"#,
+        r#"%(same = true; p = "/row[4]"; l = "?books:/row[4]")"#,
         "",
         true,
     );
@@ -247,7 +247,7 @@ fn a_reduction_of_an_expression_names_what_it_read() {
             "books=books.csv",
         ],
         r#"7506
-    /books/row[1]::year;/books/row[2]::year;/books/row[3]::year;/books/row[4]::year"#,
+    books:/row[1]::year;books:/row[2]::year;books:/row[3]::year;books:/row[4]::year"#,
         "",
         true,
     );
@@ -260,7 +260,7 @@ fn a_reduction_of_an_expression_names_what_it_read() {
             "books=books.csv",
         ],
         r#"1884
-    /books/row[4]::year"#,
+    books:/row[4]::year"#,
         "",
         true,
     );
@@ -273,7 +273,7 @@ fn a_reduction_of_an_expression_names_what_it_read() {
             "books=books.csv",
         ],
         r#"1869
-    /books/row[1]::year"#,
+    books:/row[1]::year"#,
         "",
         true,
     );
@@ -286,7 +286,7 @@ fn a_reduction_of_an_expression_names_what_it_read() {
             "books=books.csv",
         ],
         r#"7506
-    /books/row[1];/books/row[2];/books/row[3];/books/row[4]"#,
+    books:/row[1];books:/row[2];books:/row[3];books:/row[4]"#,
         "",
         true,
     );
@@ -307,7 +307,7 @@ fn a_list_held_as_one_value_keeps_the_winner() {
             "books=books.csv",
         ],
         r#"1884
-    /books/row[4]::year"#,
+    books:/row[4]::year"#,
         "",
         true,
     );
@@ -320,7 +320,7 @@ fn a_list_held_as_one_value_keeps_the_winner() {
             "books=books.csv",
         ],
         r#"1869
-    /books/row[1]::year"#,
+    books:/row[1]::year"#,
         "",
         true,
     );
@@ -333,7 +333,7 @@ fn a_list_held_as_one_value_keeps_the_winner() {
             "books=books.csv",
         ],
         r#"1869
-    /books/row[1]::year"#,
+    books:/row[1]::year"#,
         "",
         true,
     );
@@ -346,7 +346,7 @@ fn a_list_held_as_one_value_keeps_the_winner() {
             "books=books.csv",
         ],
         r#"1884
-    /books/row[4]::year"#,
+    books:/row[4]::year"#,
         "",
         true,
     );
@@ -359,7 +359,7 @@ fn a_list_held_as_one_value_keeps_the_winner() {
             "books=books.csv",
         ],
         r#"1876.5
-    /books/row[1]::year;/books/row[2]::year;/books/row[3]::year;/books/row[4]::year"#,
+    books:/row[1]::year;books:/row[2]::year;books:/row[3]::year;books:/row[4]::year"#,
         "",
         true,
     );
@@ -372,7 +372,7 @@ fn a_list_held_as_one_value_keeps_the_winner() {
             "books=books.csv",
         ],
         r#"7506
-    /books/row[1]::year;/books/row[2]::year;/books/row[3]::year;/books/row[4]::year"#,
+    books:/row[1]::year;books:/row[2]::year;books:/row[3]::year;books:/row[4]::year"#,
         "",
         true,
     );
@@ -395,10 +395,10 @@ fn a_member_read_in_a_folds_record_keeps_the_winner() {
             "books=books.csv",
         ],
         r#"%(n = 4; m = 1884; f = "War and Peace"; s = 7506)
-    n  /books/row[1];/books/row[2];/books/row[3];/books/row[4]
-    m  /books/row[4]::year
-    f  /books/row[1]::title
-    s  /books/row[1]::year;/books/row[2]::year;/books/row[3]::year;/books/row[4]::year"#,
+    n  books:/row[1];books:/row[2];books:/row[3];books:/row[4]
+    m  books:/row[4]::year
+    f  books:/row[1]::title
+    s  books:/row[1]::year;books:/row[2]::year;books:/row[3]::year;books:/row[4]::year"#,
         "",
         true,
     );
@@ -411,13 +411,13 @@ fn a_member_read_in_a_folds_record_keeps_the_winner() {
             "books=books.csv",
         ],
         r#"%(g = "tolstoy"; m = 1877; t = "Anna Karenina")
-    g  /books/row[1]::author;/books/row[2]::author
-    m  /books/row[2]::year
-    t  /books/row[2]::title
+    g  books:/row[1]::author;books:/row[2]::author
+    m  books:/row[2]::year
+    t  books:/row[2]::title
 %(g = "twain"; m = 1884; t = "Adventures of Huckleberry Finn")
-    g  /books/row[3]::author;/books/row[4]::author
-    m  /books/row[4]::year
-    t  /books/row[4]::title"#,
+    g  books:/row[3]::author;books:/row[4]::author
+    m  books:/row[4]::year
+    t  books:/row[4]::title"#,
         "",
         true,
     );
@@ -430,10 +430,10 @@ fn a_member_read_in_a_folds_record_keeps_the_winner() {
             "books=books.csv",
         ],
         r#"%(l = @(1869; 1877; 1876; 1884))
-    l[1]  /books/row[1]::year
-    l[2]  /books/row[2]::year
-    l[3]  /books/row[3]::year
-    l[4]  /books/row[4]::year"#,
+    l[1]  books:/row[1]::year
+    l[2]  books:/row[2]::year
+    l[3]  books:/row[3]::year
+    l[4]  books:/row[4]::year"#,
         "",
         true,
     );
@@ -446,7 +446,7 @@ fn a_member_read_in_a_folds_record_keeps_the_winner() {
             "books=books.csv",
         ],
         r#"1884
-    /books/row[4]::year"#,
+    books:/row[4]::year"#,
         "",
         true,
     );
@@ -467,7 +467,7 @@ fn a_record_of_two_keeps_each_fields_part() {
             "books=books.csv",
         ],
         r#"%(title = "Anna Karenina"; n = 1)
-    title  /books/row[2]::title
+    title  books:/row[2]::title
     n"#,
         "",
         true,
@@ -481,9 +481,9 @@ fn a_record_of_two_keeps_each_fields_part() {
             "books=books.csv",
         ],
         r#"%(title = "Anna Karenina"; year = "1877"; shelf = "C1")
-    title  /books/row[2]::title
-    year   /books/row[2]::year
-    shelf  /books/row[2]::shelf"#,
+    title  books:/row[2]::title
+    year   books:/row[2]::year
+    shelf  books:/row[2]::shelf"#,
         "",
         true,
     );
@@ -496,9 +496,9 @@ fn a_record_of_two_keeps_each_fields_part() {
             "books=books.csv",
         ],
         r#"%(title = "Anna Karenina"; year = "1877"; shelf = "C1")
-    title  /books/row[2]::title
-    year   /books/row[2]::year
-    shelf  /books/row[2]::shelf"#,
+    title  books:/row[2]::title
+    year   books:/row[2]::year
+    shelf  books:/row[2]::shelf"#,
         "",
         true,
     );
@@ -511,9 +511,9 @@ fn a_record_of_two_keeps_each_fields_part() {
             "books=books.csv",
         ],
         r#"%(title = "Anna Karenina"; year = "1884"; shelf = "C1")
-    title  /books/row[2]::title
-    year   /books/row[4]::year
-    shelf  /books/row[2]::shelf"#,
+    title  books:/row[2]::title
+    year   books:/row[4]::year
+    shelf  books:/row[2]::shelf"#,
         "",
         true,
     );
@@ -526,8 +526,8 @@ fn a_record_of_two_keeps_each_fields_part() {
             "books=books.csv",
         ],
         r#"@("Anna Karenina"; "1877")
-    [1]  /books/row[2]::title
-    [2]  /books/row[2]::year"#,
+    [1]  books:/row[2]::title
+    [2]  books:/row[2]::year"#,
         "",
         true,
     );

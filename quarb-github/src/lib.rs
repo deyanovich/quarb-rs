@@ -37,7 +37,7 @@
 
 use quarb::base64_decode;
 use quarb::temporal::parse_iso;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use serde_json::Value as Json;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -361,9 +361,55 @@ impl GithubAdapter {
         Some(self.set_data(node, d))
     }
 
-    fn fetch_user(&self, login: &str) -> Option<NodeId> {
-        let n = self.user_node(login, None);
-        self.user_data(n, login).map(|_| n)
+    /// The user a step or a mount string names. The service finds a
+    /// login whatever its case and says its own spelling, and the
+    /// node is the one of that spelling: the name as it was typed
+    /// names no second user. (`/Ada` and `/ada` were two nodes of one
+    /// user in one run, each with its own identifier; the review of
+    /// 2026-12-17, adapters B12.)
+    fn fetch_user(&self, typed: &str) -> Option<NodeId> {
+        if let Some(n) = self.user_known(typed) {
+            let login = self.node_name(n)?;
+            return self.user_data(n, &login).map(|_| n);
+        }
+        let d = self.call(&format!("/users/{typed}")).ok()?;
+        let login = d
+            .get("login")
+            .and_then(Json::as_str)
+            .unwrap_or(typed)
+            .to_string();
+        let n = self.user_node(&login, None);
+        self.set_data(n, d);
+        Some(n)
+    }
+
+    /// The node of a user met already, by a login in any case.
+    fn user_known(&self, typed: &str) -> Option<NodeId> {
+        let users = self.users.borrow();
+        users.get(typed).copied().or_else(|| {
+            users
+                .iter()
+                .find(|(login, _)| login.eq_ignore_ascii_case(typed))
+                .map(|(_, n)| *n)
+        })
+    }
+
+    /// The node of a repository met already, by `owner/name` in any
+    /// case.
+    fn repo_known(&self, typed: &str) -> Option<(String, NodeId)> {
+        let repos = self.repos.borrow();
+        repos
+            .get_key_value(typed)
+            .or_else(|| {
+                repos
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(typed))
+            })
+            .map(|(key, n)| (key.clone(), *n))
+    }
+
+    fn node_name(&self, node: NodeId) -> Option<String> {
+        self.nodes.borrow()[node.0 as usize].name.clone()
     }
 
     /// The repo node for `owner/name`, interned once.
@@ -397,9 +443,21 @@ impl GithubAdapter {
         Some(self.set_data(node, d))
     }
 
-    fn fetch_repo(&self, key: &str) -> Option<NodeId> {
-        let n = self.repo_node(key, None);
-        self.repo_data(n, key, true).map(|_| n)
+    /// The repository a step or a mount string names, under the name
+    /// the service says (`full_name`), as a user is under its login.
+    fn fetch_repo(&self, typed: &str) -> Option<NodeId> {
+        if let Some((key, n)) = self.repo_known(typed) {
+            return self.repo_data(n, &key, true).map(|_| n);
+        }
+        let d = self.call(&format!("/repos/{typed}")).ok()?;
+        let key = d
+            .get("full_name")
+            .and_then(Json::as_str)
+            .unwrap_or(typed)
+            .to_string();
+        let n = self.repo_node(&key, None);
+        self.set_data(n, d);
+        Some(n)
     }
 
     /// An issue/pull/release node, interned by a repo-scoped key.
@@ -523,7 +581,7 @@ impl GithubAdapter {
     }
 }
 
-impl AstAdapter for GithubAdapter {
+impl ArborAdapter for GithubAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -617,14 +675,14 @@ impl AstAdapter for GithubAdapter {
                 if !anchored.is_empty() {
                     return anchored;
                 }
-                if let Some(&n) = self.users.borrow().get(name) {
+                if let Some(n) = self.user_known(name) {
                     return vec![n];
                 }
                 self.fetch_user(name).into_iter().collect()
             }
             Plan::User(login) => {
                 let key = format!("{login}/{name}");
-                if let Some(&n) = self.repos.borrow().get(&key) {
+                if let Some((_, n)) = self.repo_known(&key) {
                     return vec![n];
                 }
                 self.fetch_repo(&key).into_iter().collect()
@@ -663,24 +721,53 @@ impl AstAdapter for GithubAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// Every node here holds its children as a set under their names
+    /// (spec: Digests, "The chain and the nesting"): the forge its
+    /// users, a user the repositories, a repository its sections, a
+    /// section its items (an issue and a pull request under its
+    /// number, a release under its tag) and a directory its files. An
+    /// item and a file hold nothing.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root
+            | Kind::User { .. }
+            | Kind::Repo { .. }
+            | Kind::Section { .. }
+            | Kind::Dir { .. } => Some(quarb::adapter::ChildrenStand::Members),
+            _ => None,
+        }
+    }
+
     /// What GitHub itself calls the datum: a user's login, a
     /// repository's `owner/name`, an issue's and a pull request's
     /// reference (`owner/name#12`), a release by its tag
     /// (`owner/name@v1.0`). A file is named by its path, which the
     /// node's own path says. Nothing is asked of the service for it.
+    ///
+    /// The reference is one step, whole, written as a step writes a
+    /// name, so in quotes for its slash and its mark,
+    /// `"owner/name#12"` (the user's ruling of 2026-12-23, L123: "An
+    /// identifier is steps, and every step is written as a step
+    /// writes a name, in quotes where a bare name does not spell it,
+    /// whatever the source and whoever made the identifier: one that
+    /// a source keeps as a single text is one step"). Until 0.80 it
+    /// stood as the service writes it, `owner/name#12`, two steps and
+    /// a mark to a reader of the identifier.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         let nodes = self.nodes.borrow();
         let n = &nodes[node.0 as usize];
         let dpid = match &n.kind {
-            Kind::User { login } => Some(login.clone()),
-            Kind::Repo { key } => Some(key.clone()),
+            Kind::User { login } => Some(quarb::step_name(login)),
+            Kind::Repo { key } => Some(quarb::step_name(key)),
             Kind::Item => match n.parent.map(|p| &nodes[p.0 as usize].kind) {
                 Some(Kind::Section { repo, sec }) => {
                     let mark = match sec {
                         Sec::Releases => '@',
                         _ => '#',
                     };
-                    n.name.as_ref().map(|name| format!("{repo}{mark}{name}"))
+                    n.name
+                        .as_ref()
+                        .map(|name| quarb::step_name(&format!("{repo}{mark}{name}")))
                 }
                 _ => None,
             },

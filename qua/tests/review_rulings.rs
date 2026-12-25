@@ -32,11 +32,33 @@ fn fixture(tag: &str) -> PathBuf {
     dir
 }
 
+/// The command line of a run. A query that opens with an expression
+/// head reads no source, and the tool tells of one named beside it
+/// (SOURCE_UNREAD): such a query is run with none, the sources that
+/// follow it on the line left out.
+fn command_line<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let head = |a: &&str| {
+        let a = a.trim_start();
+        a.starts_with('=')
+            || ((a.starts_with("def ") || a.starts_with("macro ")) && quarb::opens_with_head(a))
+    };
+    // (an environment is no source: `sh=shell:`, `u=exec:DIR`)
+    let environment = |a: &str| a.contains("=shell:") || a.contains("=exec:");
+    match args.iter().rposition(head) {
+        Some(query) if args[query + 1..].iter().all(|a| !a.starts_with('-')) => {
+            let mut line = args[..=query].to_vec();
+            line.extend(args[query + 1..].iter().copied().filter(|a| environment(a)));
+            line
+        }
+        _ => args.to_vec(),
+    }
+}
+
 fn qua(dir: &Path, args: &[&str]) -> (bool, String, String) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
         .env("QUARB_LOCALE", "C")
         .current_dir(dir)
-        .args(args)
+        .args(command_line(args))
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -208,7 +230,7 @@ fn the_driver_register_in_the_drivers_pipeline_is_its_own_node() {
 #[test]
 fn a_forking_interpolation_is_refused() {
     let d = fixture("interp");
-    let e = refused(&d, &["= \"${/books/*::title}\"", "books.json"]);
+    let e = refused(&d, &["^ | \"${/books/*::title}\"", "books.json"]);
     assert!(
         e.contains("takes one value, and the expression forks into 3"),
         "{e}"
@@ -217,7 +239,7 @@ fn a_forking_interpolation_is_refused() {
     assert_eq!(
         ok(
             &d,
-            &["= \"${/books/*::title @| join(', ')}\"", "books.json"]
+            &["^ | \"${/books/*::title @| join(', ')}\"", "books.json"]
         ),
         "The Histories, Dracula, Anna Karenina"
     );
@@ -270,9 +292,17 @@ fn a_bare_read_at_the_head_has_nothing_to_project_from() {
         let e = refused(&d, &[q, "page.html"]);
         assert!(e.contains("nothing to project from"), "{q}: {e}");
     }
-    // a path as the operand is a subquery from the root; `^` is redundant
-    assert_eq!(ok(&d, &["= /html::lang", "page.html"]), "en");
-    assert_eq!(ok(&d, &["= ^/html::lang", "page.html"]), "en");
+    // a path as the operand reads a source, and the head has none:
+    // refused (the user's ruling of 2026-12-22; until 0.80 it was a
+    // subquery from the root). The query opens with its path.
+    for q in ["= /html::lang", "= ^/html::lang"] {
+        let e = refused(&d, &[q, "page.html"]);
+        assert!(
+            e.contains("reads no source and navigates nowhere"),
+            "{q}: {e}"
+        );
+    }
+    assert_eq!(ok(&d, &["/html::lang", "page.html"]), "en");
     // the projector stays an operand of the commands that take it
     assert_eq!(
         ok(&d, &["/books/* @| max(--of=::year)", "books.json"]),
@@ -494,7 +524,11 @@ fn two_quantities_multiply_and_divide_into_a_compound_unit() {
     // a quotient of one dimension is a bare number
     assert_eq!(ok(&d, &["= 10_km div 2_km"]), "5.0");
     assert_eq!(ok(&d, &["= 10_km div 2_m"]), "5000.0");
-    assert_eq!(ok(&d, &["= 10_km div 0_h"]), "null");
+    // (a zero divisor as the magnitudes divide, in the unit the
+    // operation gives: lang's reading of the text, 2026-12-18. It
+    // was null, which the rulings of 2026-10-11 on a number by zero
+    // had left unruled for a quantity.)
+    assert_eq!(ok(&d, &["= 10_km div 0_h"]), "inf_km/h");
 }
 
 #[test]

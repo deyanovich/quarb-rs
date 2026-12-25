@@ -58,7 +58,7 @@ fn every_word_the_openers_test_for_is_known_at_the_door() {
     for word in qua::OPENER_WORDS {
         let read = qua::read_mount_string(&format!("x={word}:target")).unwrap();
         assert_eq!(read.name.as_deref(), Some("x"), "{word}");
-        assert_eq!(read.target, format!("{word}:target"));
+        assert_eq!(read.target.raw(), format!("{word}:target"));
     }
     let e = qua::read_mount_string("zzz:target")
         .unwrap_err()
@@ -106,6 +106,6 @@ fn every_address_the_openers_test_for_is_held_by_the_offline_switch() {
     ] {
         assert!(quarb_open::offline::reach(target).is_some(), "{target}");
         let read = qua::read_mount_string(&format!("g={target}")).unwrap();
-        assert_eq!(read.target, target);
+        assert_eq!(read.target.raw(), target);
     }
 }

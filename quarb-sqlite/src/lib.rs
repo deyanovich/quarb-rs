@@ -14,7 +14,7 @@
 //! table-naming hint), and the metadata surface are documented on
 //! the shared model.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_relational::{RelationalModel, RowSpec, TableSpec};
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
@@ -31,6 +31,13 @@ pub enum SqliteError {
 /// A SQLite database, materialized as an arbor.
 pub struct SqliteAdapter {
     model: RelationalModel,
+    /// The file the adapter reads and its connection to it, for the
+    /// door of a session's line ([`SqliteAdapter::door`]); none for a
+    /// database loaded whole.
+    file: Option<(std::path::PathBuf, std::rc::Rc<Connection>)>,
+    /// The catalog as the adapter read it at the mount, for that door
+    /// ([`SqliteAdapter::hold_catalog`]).
+    catalog: std::cell::OnceCell<std::rc::Rc<Connection>>,
 }
 
 fn to_value(v: ValueRef<'_>) -> Value {
@@ -62,6 +69,15 @@ fn quote_ident(name: &str) -> String {
 /// the target container's key, unless the schema already declares
 /// one there.
 fn specs(conn: &Connection, refs: &[(String, String)]) -> Result<Vec<TableSpec>, SqliteError> {
+    Ok(specs_and_views(conn, refs)?.0)
+}
+
+/// [`specs`], and which of the specs are views: asked of nothing
+/// more, since the listing says of each name whether it is one.
+fn specs_and_views(
+    conn: &Connection,
+    refs: &[(String, String)],
+) -> Result<(Vec<TableSpec>, Views), SqliteError> {
     let named: Vec<(String, bool)> = conn
         .prepare(
             "SELECT name, type = 'view' FROM sqlite_master \
@@ -70,6 +86,13 @@ fn specs(conn: &Connection, refs: &[(String, String)]) -> Result<Vec<TableSpec>,
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
+    let views = Views(std::rc::Rc::new(
+        named
+            .iter()
+            .filter(|(_, is_view)| *is_view)
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect(),
+    ));
 
     let mut out = Vec::new();
     for (name, is_view) in named {
@@ -162,19 +185,194 @@ fn specs(conn: &Connection, refs: &[(String, String)]) -> Result<Vec<TableSpec>,
             fks,
             json_columns,
             column_types,
+            stored: None,
         });
     }
-    Ok(out)
+    Ok((out, views))
 }
 
-/// Stream one table's rows, optionally filtered (partial
-/// pushdown: the engine re-applies the pushed predicates).
+/// The views among a database's tables and views, by name in lower
+/// case. A row read of the reader's that names one keeps SQLite's own
+/// reading of a name in double quotes ([`NamesOnly`]).
+#[derive(Clone)]
+struct Views(std::rc::Rc<Vec<String>>);
+
+impl Views {
+    /// Whether a read of `table`'s rows names tables alone: `table`
+    /// is no view, and where the read has a condition, the
+    /// condition's text holds no view's name (a reference that the
+    /// condition follows into a view is a read of the view too). The
+    /// text is searched as it stands: a view whose name is also a
+    /// word of the condition counts, and such a read is read as it
+    /// always was.
+    fn none_in(&self, table: &str, where_sql: Option<&str>) -> bool {
+        if self.0.is_empty() {
+            return true;
+        }
+        let table = table.to_ascii_lowercase();
+        let condition = where_sql.map(str::to_ascii_lowercase);
+        !self.0.iter().any(|view| {
+            *view == table
+                || condition
+                    .as_deref()
+                    .is_some_and(|condition| condition.contains(view.as_str()))
+        })
+    }
+}
+
+/// For the life of one row read of the reader's own over a table, a
+/// name in double quotes is a name and nothing else.
+///
+/// SQLite reads a name in double quotes that is no column as a text
+/// (its double-quoted string setting, on in the builds this workspace
+/// ships). The reader writes every column in double quotes, and reads
+/// the columns its catalog lists: under a session whose catalog was
+/// stale, a column that another program had renamed was read as its
+/// own name, row after row, and the line answered it
+/// (`/works/1::kind` answered `kind`, and
+/// `/works/*[::kind = "epic"] @| count` answered 0). With the setting
+/// off SQLite refuses the statement, "no such column", as a server
+/// refuses it, and the session's line is refused in the words of a
+/// stale catalog.
+///
+/// The setting is the connection's, and it is off for these reads
+/// alone: never for a whole connection, never around a question of
+/// the catalog, never around a read that names a view. A view's body
+/// is resolved inside the statement that reads the view, and inside
+/// `PRAGMA table_info` of it, under this very setting: a view of the
+/// user's written with a text in double quotes
+/// (`SELECT "new" AS state …`) would be refused, and the whole
+/// database with it, since the reader lists every view's columns as
+/// it opens. A table's own declaration (a default, a generated
+/// column, a partial index) is read under the setting for DDL, which
+/// is left as it is. So a column of a VIEW that is gone still reads
+/// as a text: accepted for now (2026-12-23), a view's own texts and
+/// its gone columns being one case to SQLite.
+///
+/// The setting is off from before the statement is prepared until
+/// its rows are done ([`RowRead`]): SQLite prepares a statement
+/// again by itself where the schema has changed under it, at the
+/// statement's first step, and resolves the names again under the
+/// setting the connection has at that moment.
+struct NamesOnly<'c> {
+    conn: &'c Connection,
+    /// Whether the setting was on and is to be given back.
+    restore: bool,
+}
+
+/// SQLite's setting that reads a name in double quotes as a text in
+/// a statement that reads or writes rows (the one for DDL is
+/// another).
+const TEXTS_IN_DOUBLE_QUOTES: rusqlite::config::DbConfig =
+    rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML;
+
+impl<'c> NamesOnly<'c> {
+    fn over(conn: &'c Connection) -> Self {
+        // (a library that does not know the setting answers an
+        // error, and the read is read as it was)
+        let restore = conn.db_config(TEXTS_IN_DOUBLE_QUOTES).unwrap_or(false)
+            && conn.set_db_config(TEXTS_IN_DOUBLE_QUOTES, false).is_ok();
+        NamesOnly { conn, restore }
+    }
+}
+
+impl Drop for NamesOnly<'_> {
+    fn drop(&mut self) {
+        if self.restore {
+            let _ = self.conn.set_db_config(TEXTS_IN_DOUBLE_QUOTES, true);
+        }
+    }
+}
+
+/// A row read of the reader's own: its statement, and for a read
+/// that names tables alone the bracket it was prepared in
+/// ([`NamesOnly`]), which closes when the statement is gone. The
+/// statement cannot outlive the bracket, so no step of it, the first
+/// with the preparing-again it may do, runs under another setting
+/// than its prepare did. No row read of the reader's is kept from
+/// one call to the next.
+struct RowRead<'c> {
+    stmt: rusqlite::Statement<'c>,
+    // (after the statement, in the order the fields are dropped)
+    _names: Option<NamesOnly<'c>>,
+}
+
+impl<'c> RowRead<'c> {
+    fn prepare(conn: &'c Connection, sql: &str, names_only: bool) -> rusqlite::Result<Self> {
+        let names = names_only.then(|| NamesOnly::over(conn));
+        let stmt = conn.prepare(sql)?;
+        Ok(RowRead {
+            stmt,
+            _names: names,
+        })
+    }
+}
+
+/// A row read's refusal in the reader's words: SQLite's, up to the
+/// hint it adds where a name in double quotes is no column, "should
+/// this be a string literal in single-quotes?". The hint is for the
+/// writer of the statement, which is the reader: the writer of a
+/// Quarb line would look for a quote of their own to change. What
+/// follows the hint goes with it, the statement's text and the place
+/// in it, which a refusal at the prepare carries and one at a step
+/// does not: the two read alike, `no such column: "kind"`.
+fn read_refused(e: rusqlite::Error) -> SqliteError {
+    const HINT: &str = " - should this be a string literal in single-quotes?";
+    let said = e.to_string();
+    match said.find(HINT) {
+        Some(at) => SqliteError::Plan(format!("sqlite: {}", &said[..at])),
+        None => SqliteError::Sqlite(e),
+    }
+}
+
+/// The name a statement asks a table's row id under: `rowid`, or the
+/// next of SQLite's other two names for it where the table has a
+/// column of that name ("If a table contains a user defined column
+/// named 'rowid', 'oid' or '_rowid_', then that name always refers
+/// the explicitly declared column"). `None` where the table's columns
+/// take all three.
+///
+/// The statements asked for `rowid` alone, so a table with a text
+/// column of that name was refused by the scan ("Invalid column type
+/// Text at index: 0, name: rowid"), one with an integer column of
+/// that name had the column taken for its rows' identity (two rows
+/// under one path, the rows in the column's order), and the plan
+/// ordered by the column. (The review of 2026-12-17, bridges-sql
+/// B-P4.)
+fn rowid_name(columns: &[String]) -> Option<&'static str> {
+    ["rowid", "_rowid_", "oid"]
+        .into_iter()
+        .find(|id| !columns.iter().any(|c| c.eq_ignore_ascii_case(id)))
+}
+
+/// One table's rows, optionally filtered (partial pushdown: the
+/// engine re-applies the pushed predicates), as a vector.
 fn fetch_rows_where(
     conn: &Connection,
+    views: &Views,
     spec: &TableSpec,
     where_sql: Option<&str>,
     limit: Option<usize>,
 ) -> Result<Vec<RowSpec>, SqliteError> {
+    let mut out = Vec::new();
+    stream_rows_where(conn, views, spec, where_sql, limit, &mut |r| out.push(r))?;
+    Ok(out)
+}
+
+/// The same rows handed over one at a time, in the same order: a
+/// whole read gives the model each row as the statement steps to it,
+/// and holds no vector of the table.
+fn stream_rows_where(
+    conn: &Connection,
+    views: &Views,
+    spec: &TableSpec,
+    where_sql: Option<&str>,
+    limit: Option<usize>,
+    sink: &mut dyn FnMut(RowSpec),
+) -> Result<(), SqliteError> {
+    // (a read of a table: each column in double quotes is a column,
+    // or the statement is refused)
+    let names_only = views.none_in(&spec.name, where_sql);
     // a prefix: the first rows in the order the whole read uses
     let cut = limit.map(|k| format!(" LIMIT {k}")).unwrap_or_default();
     let cols = spec
@@ -193,21 +391,23 @@ fn fetch_rows_where(
     // ROWID tables have no rowid column, so `SELECT rowid` fails to
     // prepare; fall back to a positional ordinal (below), ordered by
     // the key for determinism.
-    let with_rowid = format!("SELECT rowid, {cols} FROM {table}{filter} ORDER BY rowid{cut}");
-    if let Ok(mut stmt) = conn.prepare(&with_rowid) {
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
+    let with_rowid = rowid_name(&spec.columns)
+        .map(|id| format!("SELECT {id}, {cols} FROM {table}{filter} ORDER BY {id}{cut}"));
+    if let Some(with_rowid) = with_rowid
+        && let Ok(mut read) = RowRead::prepare(conn, &with_rowid, names_only)
+    {
+        let mut rows = read.stmt.query([]).map_err(read_refused)?;
+        while let Some(r) = rows.next().map_err(read_refused)? {
             let rowid: i64 = r.get(0)?;
             let values: Vec<Value> = (0..spec.columns.len())
                 .map(|i| to_value(r.get_ref(i + 1).expect("column in range")))
                 .collect();
-            out.push(RowSpec {
+            sink(RowSpec {
                 rowid: Some(rowid),
                 values,
             });
         }
-        return Ok(out);
+        return Ok(());
     }
     // WITHOUT ROWID: no rowid column to select or order by. Order by
     // the single-column primary key (which names the rows) when
@@ -216,23 +416,25 @@ fn fetch_rows_where(
         Some(i) => quote_ident(&spec.columns[i]),
         None => cols.clone(),
     };
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {cols} FROM {table}{filter} ORDER BY {order}{cut}"
-    ))?;
-    let mut rows = stmt.query([])?;
-    let mut out = Vec::new();
+    let mut read = RowRead::prepare(
+        conn,
+        &format!("SELECT {cols} FROM {table}{filter} ORDER BY {order}{cut}"),
+        names_only,
+    )
+    .map_err(read_refused)?;
+    let mut rows = read.stmt.query([]).map_err(read_refused)?;
     let mut rowid = 0i64;
-    while let Some(r) = rows.next()? {
+    while let Some(r) = rows.next().map_err(read_refused)? {
         rowid += 1;
         let values: Vec<Value> = (0..spec.columns.len())
             .map(|i| to_value(r.get_ref(i).expect("column in range")))
             .collect();
-        out.push(RowSpec {
+        sink(RowSpec {
             rowid: Some(rowid),
             values,
         });
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Whether an index leads with column `col` of `spec`'s table: the
@@ -284,15 +486,26 @@ fn leads_an_index(conn: &Connection, spec: &TableSpec, col: usize) -> Option<boo
 /// assign).
 fn fetch_rows_keyed(
     conn: &Connection,
+    views: &Views,
     spec: &TableSpec,
     filter: Option<&str>,
     col: Option<usize>,
     values: &[Value],
 ) -> Result<Vec<RowSpec>, String> {
     use rusqlite::types::Value as Sql;
+    // (a read of a table: each column in double quotes is a column,
+    // or the statement is refused)
+    let names_only = views.none_in(&spec.name, filter);
+    // (the row id under a name no column of the table bears)
+    let Some(id) = rowid_name(&spec.columns) else {
+        return Err(format!(
+            "table '{}' has a column under each of the row id's three names",
+            spec.name
+        ));
+    };
     let column = match col.or(spec.pk) {
         Some(i) => quote_ident(&spec.columns[i]),
-        None => "rowid".to_string(),
+        None => id.to_string(),
     };
     let mut binds: Vec<Sql> = Vec::new();
     for v in values {
@@ -333,15 +546,17 @@ fn fetch_rows_keyed(
         None => String::new(),
     };
     let sql = format!(
-        "SELECT rowid, {cols} FROM {} WHERE {filter}{column} IN ({marks}) ORDER BY rowid",
+        "SELECT {id}, {cols} FROM {} WHERE {filter}{column} IN ({marks}) ORDER BY {id}",
         quote_ident(&spec.name)
     );
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let mut rows = stmt
+    let refused = |e: rusqlite::Error| read_refused(e).to_string();
+    let mut read = RowRead::prepare(conn, &sql, names_only).map_err(refused)?;
+    let mut rows = read
+        .stmt
         .query(rusqlite::params_from_iter(binds.iter()))
-        .map_err(|e| e.to_string())?;
+        .map_err(refused)?;
     let mut out = Vec::new();
-    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+    while let Some(r) = rows.next().map_err(refused)? {
         let rowid: i64 = r.get(0).map_err(|e| e.to_string())?;
         let values: Vec<Value> = (0..spec.columns.len())
             .map(|i| to_value(r.get_ref(i + 1).expect("column in range")))
@@ -420,7 +635,11 @@ impl SqliteAdapter {
     }
 
     /// [`open`], with one table's fetch filtered by a WHERE clause
-    /// (partial pushdown; the engine re-applies the predicates).
+    /// (partial pushdown; the engine re-applies the predicates). The
+    /// clause is the planner's: where the read names no view, a name
+    /// in double quotes in it is a name and nothing else
+    /// ([`NamesOnly`]), and a text is written in single quotes, as the
+    /// planner writes one.
     pub fn open_filtered(
         path: &std::path::Path,
         table: &str,
@@ -448,8 +667,17 @@ impl SqliteAdapter {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?);
-        let specs = specs(&conn, refs)?;
-        let (whole, keyed, stats, prefix, counting, indexes, listed) = (
+        let (specs, views) = specs_and_views(&conn, refs)?;
+        let (of_whole, of_stream, of_keys, of_prefix, of_listing) = (
+            views.clone(),
+            views.clone(),
+            views.clone(),
+            views.clone(),
+            views,
+        );
+        let file = Some((path.to_path_buf(), conn.clone()));
+        let (whole, streamed, keyed, stats, prefix, counting, indexes, listed) = (
+            conn.clone(),
             conn.clone(),
             conn.clone(),
             conn.clone(),
@@ -461,12 +689,18 @@ impl SqliteAdapter {
         let mut model = RelationalModel::lazy(
             specs,
             Box::new(move |_, spec| {
-                fetch_rows_where(&whole, spec, None, None).map_err(|e| e.to_string())
+                fetch_rows_where(&whole, &of_whole, spec, None, None).map_err(|e| e.to_string())
             }),
         )
+        // A whole read hands its rows over as the statement steps to
+        // them: no vector of the table stands beside the model.
+        .with_row_stream(Box::new(move |_, spec, sink| {
+            stream_rows_where(&streamed, &of_stream, spec, None, None, sink)
+                .map_err(|e| e.to_string())
+        }))
         // A step reads the rows it lands on, by key.
         .with_key_fetcher(Box::new(move |_, spec, col, values| {
-            fetch_rows_keyed(&keyed, spec, None, col, values)
+            fetch_rows_keyed(&keyed, &of_keys, spec, None, col, values)
         }))
         // What the catalog says of a column's index: a step that
         // reads a table by a column no index leads says so.
@@ -477,7 +711,7 @@ impl SqliteAdapter {
         // the exact count of a table not read (the pushdown scanning
         // round, 2026-11-06)
         .with_prefix_fetcher(Box::new(move |_, spec, k| {
-            fetch_rows_where(&prefix, spec, None, Some(k)).map_err(|e| e.to_string())
+            fetch_rows_where(&prefix, &of_prefix, spec, None, Some(k)).map_err(|e| e.to_string())
         }))
         .with_counter(Box::new(move |_, spec| {
             counting
@@ -534,16 +768,26 @@ impl SqliteAdapter {
         }));
         // The pushed-down WHERE filters the table's listing only:
         // steps into it go by key, unfiltered, so they stay exact.
+        // The source under a WHERE is the model's to keep as well: a
+        // session sets a line's filter on the model that stands
+        // (`RelationalModel::filter_listing`).
+        let listing: quarb_relational::WhereFetcher = std::rc::Rc::new(
+            move |_: usize, spec: &TableSpec, w: Option<&str>, k: Option<usize>| {
+                fetch_rows_where(&listed, &of_listing, spec, w, k).map_err(|e| e.to_string())
+            },
+        );
+        model = model.with_listing_source(listing.clone());
         if let Some((table, where_sql)) = filter {
             model = model.with_filtered_listing(
                 &table,
-                Box::new(move |_, spec| {
-                    fetch_rows_where(&listed, spec, Some(&where_sql), None)
-                        .map_err(|e| e.to_string())
-                }),
+                Box::new(move |t, spec| listing(t, spec, Some(&where_sql), None)),
             );
         }
-        Ok(SqliteAdapter { model })
+        Ok(SqliteAdapter {
+            model,
+            file,
+            catalog: Default::default(),
+        })
     }
 
     /// Open a database held entirely in memory — the bytes of a
@@ -568,12 +812,15 @@ impl SqliteAdapter {
         refs: &[(String, String)],
     ) -> Result<Self, SqliteError> {
         let mut input = Vec::new();
-        for spec in specs(conn, refs)? {
-            let rows = fetch_rows_where(conn, &spec, None, None)?;
+        let (specs, views) = specs_and_views(conn, refs)?;
+        for spec in specs {
+            let rows = fetch_rows_where(conn, &views, &spec, None, None)?;
             input.push((spec, rows));
         }
         Ok(SqliteAdapter {
             model: RelationalModel::build(input),
+            file: None,
+            catalog: Default::default(),
         })
     }
 
@@ -594,6 +841,114 @@ impl SqliteAdapter {
     pub fn locator(&self, node: NodeId) -> String {
         self.model.locator(node)
     }
+
+    /// The relational model behind the adapter, on which a session
+    /// sets a line's prefilter (`RelationalModel::filter_listing`).
+    pub fn model(&self) -> &RelationalModel {
+        &self.model
+    }
+
+    /// Hold the catalog as the adapter read it, for the doors of a
+    /// session's lines ([`SqliteAdapter::door`]): asked where a
+    /// session mounts the file, so that what a line's plan is made of
+    /// is what the session's tree was made of. "The tables and the
+    /// columns that a session knows of a source are the ones it read
+    /// at the mount, until remount, whatever the kind of the source"
+    /// (spec: The session's sources; the user's ruling of 2026-12-23,
+    /// L119). Nothing for a database loaded whole, which has no door.
+    pub fn hold_catalog(&self) -> Result<(), SqliteError> {
+        if self.catalog.get().is_some() {
+            return Ok(());
+        }
+        let Some((_, conn)) = &self.file else {
+            return Ok(());
+        };
+        let copy = schema_copy(conn, &self.model)?;
+        let _ = self.catalog.set(std::rc::Rc::new(copy));
+        Ok(())
+    }
+
+    /// The door of a session's line, over the adapter that stands: a
+    /// connection of its own to the file, for the line's statement
+    /// and what it asks of the rows, and for everything it asks of
+    /// the catalog the one the adapter read at the mount
+    /// ([`SqliteAdapter::hold_catalog`]). A table or a column made in
+    /// the file since is then unknown to a plan as it is to the
+    /// session's tree, and a statement over a name that is gone is
+    /// the database's to refuse, as over a server. (The door read the
+    /// file's own catalog at each line: a line over a column made
+    /// since the mount was answered by its statement, where over a
+    /// server the name is unknown.)
+    pub fn door(&self) -> Result<PlanDoor, SqliteError> {
+        let Some((path, _)) = &self.file else {
+            return Err(SqliteError::Plan(
+                "a database loaded whole has no file for a plan to ask".to_string(),
+            ));
+        };
+        self.hold_catalog()?;
+        let mut door = PlanDoor::open(path)?;
+        door.catalog = self.catalog.get().cloned();
+        Ok(door)
+    }
+}
+
+/// A database's catalog as a database of its own, in memory: the
+/// declarations of `conn`'s tables, views and indexes, and no row.
+/// The door of a session's line asks it what a one-shot run's door
+/// asks the file (the pragmas of a table's columns, keys and indexes,
+/// its statement in `sqlite_master`), so the catalog a session holds
+/// is asked by the same questions and answers them as the file did
+/// when it was read.
+///
+/// It lists what `model` lists, under the model's columns, and
+/// nothing else: a declaration the copy refuses (a virtual table
+/// whose module this build lacks) leaves its table out, and a table
+/// whose columns are not the model's, declared between the two
+/// readings, is taken out. No plan is made over a table the copy
+/// lacks, and the engine reads it as it did.
+///
+/// Each declaration is run as one statement, the first of its text
+/// and no more: the text SQLite itself read as a `CREATE` of a
+/// table, an index or a view when it loaded the file's schema, or
+/// the file would not have opened. Nothing else of a file's text is
+/// run, whatever a file made by hand holds after it.
+fn schema_copy(conn: &Connection, model: &RelationalModel) -> Result<Connection, SqliteError> {
+    let copy = Connection::open_in_memory()?;
+    let declared: Vec<String> = conn
+        .prepare(
+            "SELECT sql FROM sqlite_master \
+             WHERE sql IS NOT NULL AND type IN ('table', 'index', 'view') \
+             AND name NOT LIKE 'sqlite_%' \
+             ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, rowid",
+        )?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    for sql in declared {
+        // (`execute` prepares the first statement of a text and runs
+        // that one)
+        let _ = copy.execute(&sql, []);
+    }
+    let listed: Vec<(String, bool)> = copy
+        .prepare(
+            "SELECT name, type = 'view' FROM sqlite_master \
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (name, is_view) in listed {
+        let columns: Vec<String> = copy
+            .prepare(&format!("PRAGMA table_info({})", quote_ident(&name)))
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<Result<_, _>>()
+            })
+            .unwrap_or_default();
+        if model.columns_of(&name) != Some(columns.as_slice()) {
+            let kind = if is_view { "VIEW" } else { "TABLE" };
+            let _ = copy.execute_batch(&format!("DROP {kind} IF EXISTS {}", quote_ident(&name)));
+        }
+    }
+    Ok(copy)
 }
 
 /// The unique keys of `table` as its catalog lists them: the primary
@@ -692,21 +1047,37 @@ fn column_catalog_on(
 ) -> Result<Vec<(String, bool, bool, bool)>, SqliteError> {
     let mut catalog = Vec::new();
     for table in tables {
+        // The table as the arbor lists it ([`specs`]): a table or a
+        // view under this very spelling, and none of SQLite's own.
+        // SQLite finds a table whatever the case of its name, and
+        // `sqlite_master` by a name no listing holds. The scan finds
+        // neither, so neither has a column here, and a plan over
+        // such a name is not run (the review of 2026-12-17, bridges
+        // B-P2: `/T/* @| count` answered the 11 rows of `t`,
+        // `/sqlite_master/* | ::name` the database's own catalog).
+        let mut ask = conn.prepare(
+            "SELECT type = 'table', sql FROM sqlite_master \
+             WHERE type IN ('table', 'view') \
+             AND name NOT LIKE 'sqlite_%' AND name = ?1",
+        )?;
+        let listed = ask
+            .query_map([table], |r| {
+                Ok((r.get::<_, bool>(0)?, r.get::<_, Option<String>>(1)?))
+            })?
+            .next()
+            .transpose()?;
+        let Some((is_table, sql)) = listed else {
+            continue;
+        };
         // SQLite compares text by its bytes unless a column is
         // declared under a collation (NOCASE, RTRIM, one an
         // application registered). The catalog's pragmas do not say
         // which column is, the table's own statement does: where it
         // names a collation at all, no text of the table is taken
-        // to compare exactly.
-        let collated = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                [table],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .ok()
-            .flatten()
-            .is_none_or(|sql| sql.to_ascii_lowercase().contains("collate"));
+        // to compare exactly. (A view has no such statement to read,
+        // and none of its text is.)
+        let collated =
+            !is_table || sql.is_none_or(|sql| sql.to_ascii_lowercase().contains("collate"));
         let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", quote_ident(table)))?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
         for row in rows {
@@ -748,6 +1119,99 @@ fn holds_text(conn: &Connection, table: &str, column: &str) -> Result<bool, Sqli
         quote_ident(column)
     );
     Ok(conn.query_row(&sql, [], |r| r.get::<_, bool>(0))?)
+}
+
+/// Whether a declared type gives a column REAL affinity: by the
+/// same rules, after the names that give INTEGER, TEXT and BLOB. A
+/// column of INTEGER or NUMERIC affinity keeps a whole number as an
+/// INTEGER, and holds a REAL only where the value has a fraction or
+/// is past 64 bits. One of REAL affinity holds every number as a
+/// REAL.
+fn real_affinity(declared: &str) -> bool {
+    let d = declared.to_ascii_uppercase();
+    numeric_affinity(declared)
+        && !d.contains("INT")
+        && (d.contains("REAL") || d.contains("FLOA") || d.contains("DOUB"))
+}
+
+/// The pairs among `pairs` over which a plan and the scan would
+/// part, each as its whole column and its float column: the two
+/// columns are declared of two kinds, one whole and one float, and
+/// the whole one holds a number past 2^53
+/// (`quarb_sql::ColumnTypes::one_kind`). SQLite compares an INTEGER
+/// with a REAL exactly, and the engine compares the two as floats.
+/// Up to 2^53 a whole number is a float exactly and the two
+/// comparisons are one, so a pair of the two kinds is the plan's
+/// until the table holds such a number, which is asked of the table
+/// for a pair of the two kinds alone. Two columns of one kind
+/// compare alike on both sides. (One case is left: a REAL of exactly
+/// 2^63 in a column declared whole, beside a whole number within 512
+/// of it, which the engine calls equal.) A column that no table
+/// lists, or that is no number by its declaration, is left to the
+/// catalog's own question. The declarations are `catalog`'s (the
+/// file's own for a one-shot run, the session's for a session's
+/// line), the numbers are asked of the file, `conn`.
+fn of_two_kinds(
+    catalog: &Connection,
+    conn: &Connection,
+    tables: &[&str],
+    pairs: &[(String, String)],
+) -> Result<Vec<(String, String)>, SqliteError> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    // every numeric column of the tables, with its table and whether
+    // it is a float
+    let mut kinds: Vec<(&str, String, bool)> = Vec::new();
+    for table in tables {
+        let mut stmt = catalog.prepare(&format!("PRAGMA table_info({})", quote_ident(table)))?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        for row in rows {
+            let (name, declared) = row?;
+            if numeric_affinity(&declared) {
+                kinds.push((table, name, real_affinity(&declared)));
+            }
+        }
+    }
+    // (a name two tables hold under two kinds is of both)
+    let is = |column: &str, float: bool| {
+        kinds
+            .iter()
+            .any(|(_, name, f)| name == column && *f == float)
+    };
+    // whether a whole column holds a number that no float holds
+    // exactly: an INTEGER past 2^53 either way
+    let past = |column: &str| -> Result<bool, SqliteError> {
+        for (table, name, float) in &kinds {
+            if name != column || *float {
+                continue;
+            }
+            let c = quote_ident(name);
+            let sql = format!(
+                "SELECT EXISTS(SELECT 1 FROM {} WHERE typeof({c}) = 'integer' \
+                 AND ({c} > 9007199254740992 OR {c} < -9007199254740992))",
+                quote_ident(table)
+            );
+            if conn.query_row(&sql, [], |r| r.get::<_, bool>(0))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let mut parted = Vec::new();
+    for (a, b) in pairs {
+        let (whole, float) = if is(a, false) && is(b, true) {
+            (a, b)
+        } else if is(a, true) && is(b, false) {
+            (b, a)
+        } else {
+            continue;
+        };
+        if past(whole)? {
+            parted.push((whole.clone(), float.clone()));
+        }
+    }
+    Ok(parted)
 }
 
 /// SQLite's affinity rules (its "Datatypes" document, section 3.1),
@@ -847,8 +1311,12 @@ pub fn raw_query(
     PlanDoor::open(path)?.raw_query(sql, order, join_left)
 }
 
-/// [`raw_query`], over a connection that is open.
+/// [`raw_query`], over a connection that is open: `conn` runs the
+/// statement, and `catalog` answers for the keys (the same
+/// connection for a one-shot run; for a session's line the catalog
+/// the session read at the mount).
 fn raw_query_on(
+    catalog: &Connection,
     conn: &Connection,
     sql: &str,
     order: &quarb_relational::PlanOrder<'_>,
@@ -859,7 +1327,7 @@ fn raw_query_on(
     // Quarb's existential binding does not). Verify against the
     // catalog; refusing sends the caller back to the scan.
     if let Some((table, cols)) = join_left
-        && !unique_key(conn, table, cols)?
+        && !unique_key(catalog, table, cols)?
     {
         return Err(SqliteError::Plan(
             quarb_relational::not_bound_by_a_unique_key(table),
@@ -870,7 +1338,7 @@ fn raw_query_on(
     // read by its rowid), so the plan's rows are the scan's.
     let sql = match order.table {
         Some(_) => {
-            let catalog = specs(conn, &[])?;
+            let listed = specs(catalog, &[])?;
             // The whole read's own key (`fetch`): the rowid of every
             // table that has one, the primary key of a WITHOUT ROWID
             // table. The plan took the declared primary key first, so
@@ -880,29 +1348,49 @@ fn raw_query_on(
             // (An `INTEGER PRIMARY KEY` is the rowid under another
             // name, and the plan goes on naming it: it is the one
             // primary key SQLite keeps no index of its own for.)
-            let key_of = |t: &str| {
-                let has_rowid = conn
-                    .prepare(&format!("SELECT rowid FROM {} LIMIT 0", quote_ident(t)))
-                    .is_ok();
-                let key_is_indexed = conn
+            //
+            // A table without a rowid whose key is of several columns
+            // is read by every column, in the order declared, and the
+            // plan orders by them too. (It named `rowid` there, a
+            // column the table lacks: the statement was refused and
+            // the run scanned. Lang's finding of 2026-12-19, fix F52.)
+            let keys_of = |t: &str| {
+                // (the row id under a name no column of the table
+                // bears, as the scan asks for it)
+                let id = listed
+                    .iter()
+                    .find(|s| s.name == t)
+                    .map_or(Some("rowid"), |s| rowid_name(&s.columns));
+                let has_rowid = id.is_some_and(|id| {
+                    catalog
+                        .prepare(&format!("SELECT {id} FROM {} LIMIT 0", quote_ident(t)))
+                        .is_ok()
+                });
+                let key_is_indexed = catalog
                     .query_row(
                         "SELECT count(*) FROM pragma_index_list(?1) WHERE origin = 'pk'",
                         [t],
                         |r| r.get::<_, i64>(0),
                     )
                     .is_ok_and(|n| n > 0);
-                let declared = catalog
+                let declared = listed
                     .iter()
                     .find(|s| s.name == t)
                     .and_then(|s| s.pk.map(|i| s.columns[i].clone()));
-                Some(match (has_rowid, declared) {
-                    (true, Some(key)) if !key_is_indexed => key,
-                    (true, _) => "rowid".to_string(),
-                    (false, key) => key.unwrap_or_else(|| "rowid".to_string()),
-                })
+                match (has_rowid, declared) {
+                    (true, Some(key)) if !key_is_indexed => Some(vec![key]),
+                    (true, _) => Some(vec![id.unwrap_or("rowid").to_string()]),
+                    (false, Some(key)) => Some(vec![key]),
+                    // (each written as the scan writes it)
+                    (false, None) => listed
+                        .iter()
+                        .find(|s| s.name == t)
+                        .map(|s| s.columns.iter().map(|c| quote_ident(c)).collect()),
+                }
             };
-            let clause = quarb_relational::order_clause(order, &key_of, &|t, k| format!("{t}.{k}"))
-                .map_err(SqliteError::Plan)?;
+            let clause =
+                quarb_relational::order_clause_by(order, &keys_of, &|t, k| format!("{t}.{k}"))
+                    .map_err(SqliteError::Plan)?;
             format!("{sql}{clause}")
         }
         None => sql.to_string(),
@@ -946,6 +1434,11 @@ fn raw_query_on(
 /// s where the statement takes 0.04.)
 pub struct PlanDoor {
     conn: Connection,
+    /// The catalog a session read at the mount, for the door of one
+    /// of its lines ([`SqliteAdapter::door`]): everything the door
+    /// asks of the catalog is asked of it. None for a one-shot run's
+    /// door, which asks the file.
+    catalog: Option<std::rc::Rc<Connection>>,
     /// Where the database is, for the connections of the questions
     /// asked beside the statement.
     path: std::path::PathBuf,
@@ -968,9 +1461,101 @@ impl PlanDoor {
     pub fn open(path: &std::path::Path) -> Result<Self, SqliteError> {
         Ok(PlanDoor {
             conn: Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+            catalog: None,
             path: path.to_path_buf(),
             texts: Default::default(),
         })
+    }
+
+    /// The connection the door asks its catalog of: the one a session
+    /// read at the mount, or the file itself.
+    fn catalog(&self) -> &Connection {
+        self.catalog.as_deref().unwrap_or(&self.conn)
+    }
+
+    /// The table and the key column `column` of `table` refers to,
+    /// by the one foreign key the catalog declares for it
+    /// (`quarb_relational::reference_target`): for a plan that
+    /// follows the reference in its statement.
+    /// The references a file declares beside the database (`--refs`)
+    /// are none of the catalog's: a source that reads any asks no
+    /// target here.
+    pub fn reference_target(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Result<Option<(String, String)>, SqliteError> {
+        let specs = specs(self.catalog(), &[])?;
+        Ok(quarb_relational::reference_target(&specs, table, column))
+    }
+
+    /// For the prefilter of a `top` or `bottom` that answers rows
+    /// (`quarb_sql::top_rows_where`): the row id of `table` as a
+    /// statement asks for it, where the table has one. The whole
+    /// read is in the row id's order, so the ties of the command are
+    /// too. A view has no row id, and a table declared WITHOUT ROWID
+    /// is read by its key's columns: neither has a key here. Whether
+    /// the column the command orders by holds numbers alone is the
+    /// catalog's to say ([`PlanDoor::column_catalog`]); SQLite keeps
+    /// no nan.
+    pub fn top_rows_key(
+        &self,
+        table: &str,
+    ) -> Result<Option<(String, Option<&'static str>)>, SqliteError> {
+        let catalog = self.catalog();
+        let is_table = catalog.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |r| r.get::<_, i64>(0),
+        )? > 0;
+        if !is_table {
+            return Ok(None);
+        }
+        let columns: Vec<String> = catalog
+            .prepare("SELECT name FROM pragma_table_info(?1)")?
+            .query_map([table], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        let id = rowid_name(&columns).filter(|id| {
+            catalog
+                .prepare(&format!("SELECT {id} FROM {} LIMIT 0", quote_ident(table)))
+                .is_ok()
+        });
+        Ok(id.map(|id| (id.to_string(), None)))
+    }
+
+    /// The columns of `table` as the database lists them now, in
+    /// their order; none where it lists no such table or view. Read
+    /// as the adapter reads its own ([`specs`]), so that a session
+    /// holds the two lists against each other. Asked of the file
+    /// itself, whatever catalog the door holds.
+    pub fn columns_listed(&self, table: &str) -> Result<Vec<String>, SqliteError> {
+        let listed = self.conn.query_row(
+            "SELECT count(*) FROM sqlite_master \
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' AND name = ?1",
+            [table],
+            |r| r.get::<_, i64>(0),
+        )? > 0;
+        if !listed {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(&format!("PRAGMA table_info({})", quote_ident(table)))?;
+        let columns = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        Ok(columns)
+    }
+
+    /// The pairs of columns a plan compares as numbers over which it
+    /// would part from the scan, the whole one first: see
+    /// [`of_two_kinds`].
+    pub fn of_two_kinds(
+        &self,
+        tables: &[&str],
+        pairs: &[(String, String)],
+    ) -> Result<Vec<(String, String)>, SqliteError> {
+        of_two_kinds(self.catalog(), &self.conn, tables, pairs)
     }
 
     /// The catalog for a plan's column types: see [`column_catalog`].
@@ -981,7 +1566,7 @@ impl PlanDoor {
         tables: &[&str],
         numeric: &[String],
     ) -> Result<Vec<(String, bool, bool, bool)>, SqliteError> {
-        column_catalog_on(&self.conn, tables, numeric, |table, column| {
+        column_catalog_on(self.catalog(), tables, numeric, |table, column| {
             self.text_in(table, column)
         })
     }
@@ -998,7 +1583,7 @@ impl PlanDoor {
         tables: &[&str],
         numeric: &[String],
     ) -> Result<Vec<(String, bool, bool, bool)>, SqliteError> {
-        column_catalog_on(&self.conn, tables, numeric, |table, column| {
+        column_catalog_on(self.catalog(), tables, numeric, |table, column| {
             self.texts
                 .borrow_mut()
                 .entry((table.to_string(), column.to_string()))
@@ -1083,14 +1668,14 @@ impl PlanDoor {
         order: &quarb_relational::PlanOrder<'_>,
         join_left: Option<(&str, &[String])>,
     ) -> Result<(Vec<String>, Vec<Vec<Value>>), SqliteError> {
-        raw_query_on(&self.conn, sql, order, join_left)
+        raw_query_on(self.catalog(), &self.conn, sql, order, join_left)
     }
 }
 
-impl AstAdapter for SqliteAdapter {
+impl ArborAdapter for SqliteAdapter {
     // Every trait method, through the relational model: the search
     // fast paths, the plan and its estimate included.
-    quarb::forward_ast_adapter!(model);
+    quarb::forward_arbor_adapter!(model);
 }
 
 #[cfg(test)]
@@ -1130,5 +1715,111 @@ mod select_list_tests {
             &[],
             &[vec![Value::Null]]
         ));
+    }
+}
+
+#[cfg(test)]
+mod names_only_tests {
+    use super::*;
+
+    /// A file with a table of works, a connection that writes it and
+    /// one that reads it, opened as the reader opens its own.
+    fn works() -> (tempfile::TempDir, Connection, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("works.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE works (id INTEGER PRIMARY KEY, title TEXT, kind TEXT);
+                 INSERT INTO works VALUES (1, 'Iliad', 'epic'), (2, 'Works and Days', 'didactic');",
+            )
+            .unwrap();
+        let reader =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        (dir, writer, reader)
+    }
+
+    /// The whole read of the table as the reader writes it.
+    const READ: &str = r#"SELECT rowid, "id", "title", "kind" FROM "works" ORDER BY rowid"#;
+
+    /// What a statement's steps answer: the last cell of each row, or
+    /// the refusal in the reader's words.
+    fn stepped(stmt: &mut rusqlite::Statement<'_>) -> String {
+        let mut answer = || -> Result<Vec<String>, rusqlite::Error> {
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(r.get::<_, String>(3)?);
+            }
+            Ok(out)
+        };
+        match answer() {
+            Ok(cells) => format!("answered {cells:?}"),
+            Err(e) => format!("refused: {}", read_refused(e)),
+        }
+    }
+
+    /// A row read that is prepared while a column stands and stepped
+    /// after another program has renamed it. SQLite prepares the
+    /// statement again by itself at that step, and resolves its names
+    /// under the setting the connection has then: the bracket is
+    /// still open, the statement being inside it ([`RowRead`]), so
+    /// the name is no text and the read is refused. With the bracket
+    /// closed after the prepare the read answers the column's name
+    /// for each row, which is what the bracket is for.
+    #[test]
+    fn a_read_prepared_before_a_rename_and_stepped_after_it_is_refused() {
+        let (_dir, writer, reader) = works();
+        let as_opened = reader.db_config(TEXTS_IN_DOUBLE_QUOTES).unwrap();
+        let mut read = RowRead::prepare(&reader, READ, true).unwrap();
+        writer
+            .execute_batch("ALTER TABLE works RENAME COLUMN kind TO genre;")
+            .unwrap();
+        assert_eq!(
+            stepped(&mut read.stmt),
+            "refused: sqlite: no such column: \"kind\""
+        );
+        drop(read);
+        // the rows done, the setting is the connection's own again
+        assert_eq!(reader.db_config(TEXTS_IN_DOUBLE_QUOTES).unwrap(), as_opened);
+        // prepared anew after the rename, the read is refused at once
+        let anew = match RowRead::prepare(&reader, READ, true) {
+            Ok(_) => "prepared".to_string(),
+            Err(e) => format!("refused: {}", read_refused(e)),
+        };
+        assert_eq!(anew, "refused: sqlite: no such column: \"kind\"");
+        // What the bracket is against, in a library that takes a name
+        // in double quotes for a text: the same read prepared under
+        // the setting and stepped after the setting was given back.
+        if as_opened {
+            writer
+                .execute_batch("ALTER TABLE works RENAME COLUMN genre TO kind;")
+                .unwrap();
+            let mut loose = {
+                let _names = NamesOnly::over(&reader);
+                reader.prepare(READ).unwrap()
+            };
+            writer
+                .execute_batch("ALTER TABLE works RENAME COLUMN kind TO genre;")
+                .unwrap();
+            assert_eq!(stepped(&mut loose), "answered [\"kind\", \"kind\"]");
+        }
+    }
+
+    /// A read that names a view is no read of tables alone, by the
+    /// view's own name or in the condition's text.
+    #[test]
+    fn a_read_that_names_a_view_is_told_apart() {
+        let views = Views(std::rc::Rc::new(vec!["epics".to_string()]));
+        assert!(views.none_in("works", None));
+        assert!(views.none_in("works", Some("works.lines > 10000")));
+        assert!(!views.none_in("epics", None));
+        assert!(!views.none_in("Epics", None));
+        assert!(!views.none_in(
+            "notes",
+            Some("notes.work_id IN (SELECT epics.id FROM epics)")
+        ));
+        // (no view, nothing to tell apart)
+        assert!(Views(Default::default()).none_in("works", Some("epics")));
     }
 }

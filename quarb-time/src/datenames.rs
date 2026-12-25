@@ -6,7 +6,7 @@
 //! wide and abbreviated — and all of them parse; writing uses the
 //! form a date takes. Without a locale the fixed English names,
 //! as before. An unknown locale has no table. The locales shipped,
-//! by size of language: en, zh, es, ar, pt, ru, ja, de, fr, tr, it.
+//! by size of language: en, zh, es, ar, pt, ru, ja, de, fr, tr, it, hr.
 
 /// One locale's names. Of each entry's spellings the first is the
 /// date form (what `strftime` writes where the format carries a
@@ -579,9 +579,62 @@ pub static TR: Names = Names {
     periods: names![["ÖÖ"], ["ÖS"]],
 };
 
+// CLDR's forms for Croatian: a month in a date is in the genitive
+// (`siječnja`), its stand-alone form the nominative (`siječanj`); the
+// abbreviations and the weekdays have one form.
+pub static HR: Names = Names {
+    months: names![
+        ["siječnja", "siječanj"],
+        ["veljače", "veljača"],
+        ["ožujka", "ožujak"],
+        ["travnja", "travanj"],
+        ["svibnja", "svibanj"],
+        ["lipnja", "lipanj"],
+        ["srpnja", "srpanj"],
+        ["kolovoza", "kolovoz"],
+        ["rujna", "rujan"],
+        ["listopada", "listopad"],
+        ["studenoga", "studeni"],
+        ["prosinca", "prosinac"],
+    ],
+    months_abbr: names![
+        ["sij"],
+        ["velj"],
+        ["ožu"],
+        ["tra"],
+        ["svi"],
+        ["lip"],
+        ["srp"],
+        ["kol"],
+        ["ruj"],
+        ["lis"],
+        ["stu"],
+        ["pro"],
+    ],
+    days: names![
+        ["ponedjeljak"],
+        ["utorak"],
+        ["srijeda"],
+        ["četvrtak"],
+        ["petak"],
+        ["subota"],
+        ["nedjelja"],
+    ],
+    days_abbr: names![
+        ["pon"],
+        ["uto"],
+        ["sri"],
+        ["čet"],
+        ["pet"],
+        ["sub"],
+        ["ned"],
+    ],
+    periods: names![["AM"], ["PM"]],
+};
+
 /// The table for a BCP 47 locale: the language decides (`ru-RU`,
 /// `ru`, `ru_RU` alike). The locales shipped, by size of language:
-/// en, zh, es, ar, pt, ru, ja, de, fr, tr, it.
+/// en, zh, es, ar, pt, ru, ja, de, fr, tr, it, hr.
 pub fn names(locale: &str) -> Option<&'static Names> {
     // a region the CLDR tailors has its own names
     if let Some(r) = crate::regional::regional(locale) {
@@ -600,6 +653,7 @@ pub fn names(locale: &str) -> Option<&'static Names> {
         "fr" => &FR,
         "tr" => &TR,
         "it" => &IT,
+        "hr" => &HR,
         _ => return None,
     })
 }

@@ -110,6 +110,19 @@ pub static IT: DurationNames = DurationNames {
     ],
 };
 
+pub static HR: DurationNames = DurationNames {
+    lang: "hr",
+    forms: [
+        &[("one", "{0} dan"), ("other", "{0} dana")],
+        same!("{0} h"),
+        same!("{0} min"),
+        same!("{0} s"),
+        same!("{0} ms"),
+        same!("{0} μs"),
+        same!("{0} ns"),
+    ],
+};
+
 pub static TR: DurationNames = DurationNames {
     lang: "tr",
     forms: [
@@ -207,6 +220,7 @@ pub fn names(locale: &str) -> Option<&'static DurationNames> {
         "fr" => &FR,
         "tr" => &TR,
         "it" => &IT,
+        "hr" => &HR,
         _ => return None,
     })
 }
@@ -234,6 +248,18 @@ pub fn plural_category(lang: &str, n: u64) -> &'static str {
                 "few"
             } else {
                 "many"
+            }
+        }
+        // (Croatian: one and few as Russian has them, and other for
+        // the rest of the integers, CLDR's cardinal rules for hr)
+        "hr" => {
+            let (m10, m100) = (n % 10, n % 100);
+            if m10 == 1 && m100 != 11 {
+                "one"
+            } else if (2..=4).contains(&m10) && !(12..=14).contains(&m100) {
+                "few"
+            } else {
+                "other"
             }
         }
         "fr" | "pt" => {

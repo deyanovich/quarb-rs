@@ -305,12 +305,24 @@ fn qualified_callees_prefer_their_qualifier() {
 #[test]
 fn a_node_lists_the_properties_it_answers() {
     let m = model("rs");
-    assert_eq!(v(&m, "//lex:props"), ["signature, doc"]);
-    assert_eq!(
-        v(&m, "//lex | %"),
-        [r#"%(signature = "pub fn lex(input: &str) -> Vec<char>"; doc = "Scan the input.")"#]
+    // (a node's text is its default projection, the property with the
+    // empty name, first among the names and in the record: the user's
+    // ruling of 2026-12-22 on the digests, AT3; until 0.80 neither
+    // held it)
+    assert_eq!(v(&m, "//lex:props"), [", signature, doc"]);
+    // (the record opens with the function's whole text)
+    let record = v(&m, "//lex | %").remove(0);
+    assert!(
+        record.starts_with(r#"%("" = "pub fn lex(input: &str) -> Vec<char> {"#),
+        "{record}"
     );
-    assert_eq!(v(&m, "//call[1]:props"), ["callee"]);
+    assert!(
+        record.ends_with(
+            r#"; signature = "pub fn lex(input: &str) -> Vec<char>"; doc = "Scan the input.")"#
+        ),
+        "{record}"
+    );
+    assert_eq!(v(&m, "//call[1]:props"), [", callee"]);
     // the alias answers, and is no property
     assert_eq!(v(&m, "//lex::start-line"), v(&m, "//lex:::start-line"));
 }

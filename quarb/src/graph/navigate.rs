@@ -44,8 +44,9 @@ pub(crate) struct GraphExt {
     /// is, and differs in two things: a path written with no anchor
     /// goes on from the root without a word, that being the head's
     /// own rule and no restart, and a read of the thread's node is
-    /// told when the run ends (NOT_A_NODE), where a reduction's
-    /// answers null in silence. A navigation, a reduction and a
+    /// told in the head's words when the run ends (NOT_A_NODE),
+    /// where a reduction's is told in its own (it answered null in
+    /// silence until 0.80). A navigation, a reduction and a
     /// re-seating each make the attachment anew, so the mark ends
     /// with the first of them.
     pub(crate) head: bool,
@@ -53,10 +54,24 @@ pub(crate) struct GraphExt {
     /// quantified group's exit, read by the one command after it
     /// (`$iter`, `$steps`, `$total`, `@total`), cleared when that
     /// command has run.
-    pub(crate) walk: Option<WalkFacts>,
+    ///
+    /// Behind a pointer: the facts are four lists and a budget, set
+    /// on the threads of a group's exit alone, and every thread
+    /// carried their room through every command.
+    pub(crate) walk: Option<Box<WalkFacts>>,
     /// The thread's lineage for `@| threads` (spec: The Pipeline,
     /// the thread tree): None unless the run records it.
     pub(crate) trail: Option<std::sync::Arc<crate::graph::threads::Trail>>,
+    /// The groups the path's last pattern match bound, carried from
+    /// the step whose predicate matched to the thread made at the
+    /// path's end (spec: the pattern comparison, the captures are
+    /// "bound per thread and carried like the capsa"). A walk's
+    /// alone: a thread keeps its captures in its own field. They
+    /// were kept by node in the run, so a match on a step that is
+    /// not the path's last bound nothing, and a step of another
+    /// branch read a match it did not make (the review of
+    /// 2026-12-17, graph B9).
+    pub(crate) captured: Option<std::sync::Arc<crate::pipeline::Captured>>,
 }
 
 /// What a walk knows of the edge it crossed (spec: Edge facts): the
@@ -181,11 +196,11 @@ impl crate::thread::Attachment for GraphExt {
     type Crossing = EdgeCtx;
     type Walk = WalkFacts;
     fn walk_exit(&self) -> Option<(&EdgeCtx, &WalkFacts)> {
-        let facts = self.walk.as_ref()?;
+        let facts = self.walk.as_deref()?;
         self.arrived.first().map(|e| (e, facts))
     }
     fn walk_facts(&self) -> Option<&WalkFacts> {
-        self.walk.as_ref()
+        self.walk.as_deref()
     }
     fn end_walk(&mut self) {
         self.walk = None;
@@ -256,6 +271,7 @@ impl GraphExt {
             head: false,
             walk: None,
             trail: None,
+            captured: None,
         }
     }
 
@@ -334,17 +350,25 @@ pub(crate) fn references(register: &[Reg]) -> impl Iterator<Item = NodeId> + '_ 
 /// else the name path. A provenance path of `/` alone says the node
 /// is its source's root (a web page within its URL) and locates
 /// nothing in the arbor: the name path then. A node a model
-/// elevates is read from no mount, and its path stands alone.
+/// elevates is read from no mount: its provenance names the data its
+/// value was read from, which is no place of the node, and the
+/// reference is its own path in the arbor. No provenance is asked for
+/// it, so a run that refers to such a node finds no origin of it.
 ///
 /// Until 0.78 the locator was the path without the source, so under
 /// a named mount a reference printed `/books/2` where the same node
 /// as a result printed `/lib/books/2` (the node columns of
 /// `@| edges` and `@| nodes` among them).
-pub(crate) fn node_ref(adapter: &impl AstAdapter, node: NodeId) -> Value {
+pub(crate) fn node_ref(adapter: &impl ArborAdapter, node: NodeId) -> Value {
+    if adapter.elevated(node) {
+        return Value::Node(crate::value::NodeRef::new(
+            node.0,
+            locator_path(adapter, node),
+        ));
+    }
     let own = resolved_provenance(adapter, node).first();
     let locator = match own.path.as_deref() {
         None | Some("/") => ancestor_path(adapter, node, |a, n| a.name(n)),
-        Some(path) if own.is_derived() => path.to_string(),
         Some(path) => own.locator().unwrap_or_else(|| path.to_string()),
     };
     Value::Node(crate::value::NodeRef::new(node.0, locator))
@@ -352,7 +376,7 @@ pub(crate) fn node_ref(adapter: &impl AstAdapter, node: NodeId) -> Value {
 
 /// The regula a mark files: a reference to `node` under `name`
 /// (`.name` is `.name($$_)`), its provenance the node itself.
-pub(crate) fn mark_reg(adapter: &impl AstAdapter, node: NodeId, name: Option<String>) -> Reg {
+pub(crate) fn mark_reg(adapter: &impl ArborAdapter, node: NodeId, name: Option<String>) -> Reg {
     Reg {
         name,
         value: node_ref(adapter, node),
@@ -378,11 +402,95 @@ impl From<Position> for NodeId {
 /// graph's state attached.
 pub(crate) type GraphThread = Thread<GraphExt>;
 
+/// Whether a path is refused for want of a source, the run being of
+/// a query that opens with an expression head: such a query has no
+/// source, so no root and no node to step from, and it navigates
+/// nowhere (the user's rulings of 2026-12-22, "When a query starts
+/// with \"=\", it sees no source - no root, no navigation, nothing.
+/// All that query can do is work in value mode. No navigation. Not in
+/// an argument `sum(/books/...)`, not after a pipe, none", and of the
+/// way to hold it: "set the root and the position to null [...] that
+/// would immediately trigger an error"). The run is refused with the
+/// path as written, and the caller walks nothing.
+///
+/// A path is one that takes a step, from wherever it starts, or that
+/// starts at the root or at a node named by its identifier. A read
+/// of the thread's own node takes no step and is the reads' to
+/// answer (null, and told: NOT_A_NODE), and a mark read bare is a
+/// reference the thread holds.
+///
+/// Until 0.80 a path in a head or after it went on from the root of
+/// whatever source the run was given: `= sum(/books/*::stock)` read
+/// the source, and with no source answered null in silence.
+pub(crate) fn refused_without_source(anchor: &Anchor, steps: &[PathElem]) -> bool {
+    if !crate::pipeline::no_source() {
+        return false;
+    }
+    let path = crate::syntax::unparse::elems(steps);
+    let written = match anchor {
+        // (the root with no step is the placeholder a head opens
+        // with, or the root named: [`rootless`], [`refused_root`])
+        Anchor::Root if steps.is_empty() => return false,
+        Anchor::Root => format!("^{path}"),
+        // (an identifier with no step after it is refused where it
+        // names a node: [`anchor_nodes`], which first tells a value
+        // that is never an identifier, NOT_AN_ID)
+        Anchor::Id(_) if steps.is_empty() => return false,
+        Anchor::Id(_) => format!("(( ... )){path}"),
+        _ if !steps.is_empty() => path,
+        _ => return false,
+    };
+    refuse_without_source(&written);
+    true
+}
+
+/// The refusal of [`refused_without_source`], with the path as
+/// written.
+fn refuse_without_source(written: &str) {
+    crate::value::ambient::record_refusal(format!(
+        "'{written}': a query that opens with an expression head, '= ...', reads no \
+         source and navigates nowhere: it has no root and no node to step from. A query \
+         that navigates opens at the root, '^ | ...', or with its path"
+    ));
+}
+
+/// Whether the anchor is the root with no step in a run that has no
+/// source ([`refused_without_source`]). There is no root there. It
+/// is either the placeholder a head opens with, met again where a
+/// fragment that is a head stands as an operand (`def &three: = 3;
+/// = &three + 1`), and then the thread stands on no node as the
+/// head's own does; or it is the root named, `^::title`, `| ^`,
+/// which the caller that knows refuses ([`refused_root`]).
+pub(crate) fn rootless(anchor: &Anchor, steps: &[PathElem]) -> bool {
+    crate::pipeline::no_source() && matches!(anchor, Anchor::Root) && steps.is_empty()
+}
+
+/// Refuse the root named in a run that has no source, `^` with what
+/// is read of it (`::title`, or nothing where a command stands on
+/// it): `true` where it was the root and the run is refused.
+///
+/// What is read is written out only for the refusal. (It was handed
+/// over as a text, which every read of a property and every thread
+/// of a command that steps wrote first: an allocation and the
+/// printer for each row of a scan, about 1,200 instructions a row,
+/// and two of the nine counts 12% over 0.79.0.)
+pub(crate) fn refused_root(
+    anchor: &Anchor,
+    steps: &[PathElem],
+    read: impl FnOnce() -> String,
+) -> bool {
+    if !rootless(anchor, steps) {
+        return false;
+    }
+    refuse_without_source(&format!("^{}", read()));
+    true
+}
+
 /// The nodes a relative operand starts from: a
 /// group's members when the thread is a group and the anchor is
 /// the current node, else the anchor's own resolution.
 pub(crate) fn operand_from(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     anchor: &Anchor,
     current: NodeId,
     trace: &Trace,
@@ -401,7 +509,7 @@ pub(crate) fn operand_from(
 /// forks one thread per node); a miss yields nothing, never an
 /// error.
 pub(crate) fn anchor_nodes(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     anchor: &Anchor,
     current: NodeId,
     trace: &Trace,
@@ -481,10 +589,18 @@ pub(crate) fn anchor_nodes(
                     first,
                 );
             }
-            dedup(ids)
+            let nodes: Vec<NodeId> = dedup(ids)
                 .into_iter()
                 .filter(|&n| adapter.has_node(n))
-                .collect()
+                .collect();
+            // In a run that has no source an identifier names no node
+            // to stand on ([`refused_without_source`]): the run is
+            // refused where one would have.
+            if !nodes.is_empty() && crate::pipeline::no_source() {
+                refuse_without_source("(( ... ))");
+                return Vec::new();
+            }
+            nodes
         }
         // The node side of the capsa (spec: The Capsa): `$$.name`
         // is the latest regula under the name, dereferenced —
@@ -567,7 +683,7 @@ impl EdgeCtx {
 
     /// The edge's property `name`: the row's cell where the edge is
     /// a row, else what the adapter keeps on the link.
-    pub(crate) fn property(&self, adapter: &impl AstAdapter, name: &str) -> Option<Value> {
+    pub(crate) fn property(&self, adapter: &impl ArborAdapter, name: &str) -> Option<Value> {
         match self.row {
             Some(row) => adapter.property(row, name),
             None => adapter.link_property(self.source, &self.label, self.target, name),
@@ -575,7 +691,7 @@ impl EdgeCtx {
     }
 
     /// The names of the edge's properties, as `property`.
-    pub(crate) fn property_names(&self, adapter: &impl AstAdapter) -> Vec<String> {
+    pub(crate) fn property_names(&self, adapter: &impl ArborAdapter) -> Vec<String> {
         match self.row {
             Some(row) => adapter.property_names(row),
             None => adapter.link_property_names(self.source, &self.label, self.target),
@@ -584,7 +700,7 @@ impl EdgeCtx {
 
     /// The edge's declared weights (spec: the edge model), crossed
     /// `forward` from its source to its target or against it.
-    pub(crate) fn weights(&self, adapter: &impl AstAdapter, forward: bool) -> Vec<Value> {
+    pub(crate) fn weights(&self, adapter: &impl ArborAdapter, forward: bool) -> Vec<Value> {
         adapter.edge_weights(self.source, &self.label, self.target, self.row, forward)
     }
 }
@@ -597,6 +713,41 @@ pub(crate) const PARENT: &str = "[parent]";
 pub(crate) const NEXT: &str = "[next]";
 
 pub(crate) const PREV: &str = "[prev]";
+
+/// The default projection of `node` as a property: the property with
+/// the empty name (the user's ruling of 2026-12-22, AT3; spec:
+/// Digests). A node that lists a property under the empty name (a
+/// member of a JSON object whose key is the empty text) has that one,
+/// the two being one property.
+pub(crate) fn default_property(adapter: &impl ArborAdapter, node: NodeId) -> Option<Value> {
+    if let Some(own) = adapter
+        .default_value(node)
+        .filter(|v| !matches!(v, Value::Null))
+    {
+        return Some(own);
+    }
+    // A member under the empty name is that property (the bare `::`
+    // of `{"": "anon"}`). The node is asked for the one name and
+    // nothing else of it: what a node is, its traits or its children,
+    // a composing layer answers by opening a file under its notation,
+    // and a value that is null opens nothing.
+    adapter
+        .property(node, "")
+        .filter(|v| !matches!(v, Value::Null))
+}
+
+/// The names of a node's record, which `| %` reads and `:props`
+/// lists: the default projection under the empty name, first, where
+/// the node has one, then the properties its adapter lists. The
+/// record held the adapter's list alone, so a paragraph's was `%()`
+/// and an element's had its attributes and no text.
+pub(crate) fn record_names(adapter: &impl ArborAdapter, node: NodeId) -> Vec<String> {
+    let mut names = adapter.property_names(node);
+    if !names.iter().any(String::is_empty) && default_property(adapter, node).is_some() {
+        names.insert(0, String::new());
+    }
+    names
+}
 
 /// The core fields every node answers (`:fields`, as projection
 /// values), in the order
@@ -638,12 +789,15 @@ pub(crate) const CORE_FIELDS: &[&str] = &[
     "%origin",
     "@origin",
     "elided",
+    "node-digest",
+    "ancestry-digest",
+    "subtree-digest",
 ];
 
 /// The core fields (`:key`), the fields the engine gives every
 /// node, derived from the navigation surface and independent of the
 /// adapter's domain.
-pub(crate) fn core_meta(adapter: &impl AstAdapter, node: NodeId, key: &str) -> Option<Value> {
+pub(crate) fn core_meta(adapter: &impl ArborAdapter, node: NodeId, key: &str) -> Option<Value> {
     let index = || index_of(adapter, node);
     // A node outside the tree, or beneath one: the components that
     // locate a node from the root answer null for it, and it is no
@@ -690,8 +844,7 @@ pub(crate) fn core_meta(adapter: &impl AstAdapter, node: NodeId, key: &str) -> O
         // The inspection fields (draft 164): the names of the three
         // ladders, each listable from the node.
         "props" | "properties" => Some(Value::list(
-            adapter
-                .property_names(node)
+            record_names(adapter, node)
                 .into_iter()
                 .map(|k| Value::projection(2, k))
                 .collect(),
@@ -713,9 +866,12 @@ pub(crate) fn core_meta(adapter: &impl AstAdapter, node: NodeId, key: &str) -> O
             adapter.traits(node).into_iter().map(Value::Str).collect(),
         )),
         // The kind (spec: Traits): the first trait, the one word
-        // that says what the node is in its adapter's model. Every
-        // adapter owes every node one; a node without traits is
-        // the adapter's defect, answered as the bare word `node`.
+        // that says what the node is in its adapter's model. A node
+        // may carry no trait (the user's ruling of 2026-12-22: the
+        // container that holds its members under names, a JSON
+        // object, is the plain node): its kind is the word `node`,
+        // which is no trait, so `<node>` selects no such node and
+        // `<!*>` selects exactly such nodes.
         "kind" => Some(Value::Str(
             adapter
                 .traits(node)
@@ -746,12 +902,23 @@ pub(crate) fn core_meta(adapter: &impl AstAdapter, node: NodeId, key: &str) -> O
         // Data provenance: the layered, adapter-supplied triple and
         // its composite. Absent components answer null — a stated
         // absence, never the invocation clock.
-        "source" => Some(
-            resolved_provenance(adapter, node)
-                .first()
-                .source
+        // (the run's one source mounted alone has a name too, which
+        // no layer answers: `reader_source`. A node that its adapter
+        // made, from a value or outright, was read from no source:
+        // its entries are its value's and name their sources
+        // already, and where it has none, a node made from a literal
+        // and a model's container, its source is null. It answered
+        // the lone source's name there.)
+        "source" => {
+            let source = resolved_provenance(adapter, node).first().source;
+            Some(
+                match adapter.elevated(node) {
+                    true => source,
+                    false => super::host::reader_source(source),
+                }
                 .map_or(Value::Null, Value::Str),
-        ),
+            )
+        }
         "path" => Some(
             resolved_provenance(adapter, adapter.intrinsic(node))
                 .first()
@@ -784,14 +951,26 @@ pub(crate) fn core_meta(adapter: &impl AstAdapter, node: NodeId, key: &str) -> O
                 .map_or(Value::Null, Value::Str),
         ),
         // The composite: `?` and the node's locator, the instant
-        // after `@` and the identifier after `#`. A node has one
-        // entry, its own (spec: Data Provenance): where a record
-        // declares several sources of the datum, they are the data's
-        // claim and the entry is one still. Until 0.78 the line
-        // listed them, `?a@ts#x;b#y;+N`.
+        // after `@`, the identifier after `#` and the node's ancestry
+        // digest after `##`. A node has one entry, its own (spec:
+        // Data Provenance): where a record declares several sources
+        // of the datum, they are the data's claim and the entry is
+        // one still. Until 0.78 the line listed them,
+        // `?a@ts#x;b#y;+N`, and until 0.80 it bore no digest.
+        //
+        // A node made from a value, as a model elevates one, was read
+        // from no mount and answers as that value does, the three
+        // keys alike: an entry for each origin of the value, the
+        // record of the first with the whole string as its `text`,
+        // and nothing for a value that has no origin (spec: Elevation
+        // and aliasing; the user's ruling of 2026-12-23). Until 0.80
+        // it answered one entry, a derivation.
+        "provenance" | "%provenance" | "@provenance" if adapter.elevated(node) => {
+            origins_meta(adapter, &adapter.elevated_from(node), key)
+        }
         "provenance" => Some(
-            resolved_provenance(adapter, node)
-                .own()
+            own_entry(adapter, node)
+                .0
                 .canonical()
                 .map_or(Value::Null, Value::Str),
         ),
@@ -803,21 +982,18 @@ pub(crate) fn core_meta(adapter: &impl AstAdapter, node: NodeId, key: &str) -> O
         // bound dropped and the canonical text; spec: Data
         // Provenance. Until 0.77 a node's had the five alone.)
         "%provenance" => {
-            let list = resolved_provenance(adapter, node);
-            let own = list.own();
+            let (own, elided) = own_entry(adapter, node);
             let Value::Record(mut fields) = prov_record(&own) else {
                 unreachable!("prov_record builds a record")
             };
-            fields.push(("elided".to_string(), Value::Int(list.elided as i64)));
+            fields.push(("elided".to_string(), Value::Int(elided as i64)));
             fields.push((
                 "text".to_string(),
                 own.canonical().map_or(Value::Null, Value::Str),
             ));
             Some(Value::Record(fields))
         }
-        "@provenance" => Some(Value::list(vec![prov_record(
-            &resolved_provenance(adapter, node).own(),
-        )])),
+        "@provenance" => Some(Value::list(vec![prov_record(&own_entry(adapter, node).0)])),
         // (the node the thread stands for: a role's node answers the
         // source node it aliases, as `:id` does)
         "origin" => Some(Value::Int(adapter.intrinsic(node).0 as i64)),
@@ -827,6 +1003,20 @@ pub(crate) fn core_meta(adapter: &impl AstAdapter, node: NodeId, key: &str) -> O
             0,
         ))])),
         "elided" => Some(Value::Int(resolved_provenance(adapter, node).elided as i64)),
+        // The three digests (spec: Digests; the user's rulings of
+        // 2026-12-22, AT3), each computed here, where it is read,
+        // and nowhere else: a query that reads none computes none.
+        // Null where the digest is taken over a node whose record
+        // holds a value with no text.
+        "node-digest" => {
+            Some(super::digest::node_digest(adapter, node).map_or(Value::Null, Value::Str))
+        }
+        "ancestry-digest" => {
+            Some(super::digest::ancestry_digest(adapter, node).map_or(Value::Null, Value::Str))
+        }
+        "subtree-digest" => {
+            Some(super::digest::subtree_digest(adapter, node).map_or(Value::Null, Value::Str))
+        }
         _ => None,
     }
 }
@@ -835,7 +1025,7 @@ pub(crate) fn core_meta(adapter: &impl AstAdapter, node: NodeId, key: &str) -> O
 /// (a name, a 1-based index, or an id), `/`-joined with a leading
 /// slash. The unnamed root contributes no segment, so the path starts
 /// at its first named descendant, matching the adapter locators.
-pub(crate) fn ancestor_path<A: AstAdapter>(
+pub(crate) fn ancestor_path<A: ArborAdapter>(
     adapter: &A,
     node: NodeId,
     token: impl Fn(&A, NodeId) -> Option<String>,
@@ -858,7 +1048,7 @@ pub(crate) fn ancestor_path<A: AstAdapter>(
 /// Whether `node` stands outside the tree: the top of its chain of
 /// parents is not the root. (A non-tree node has no parent; what it
 /// holds has one, and is outside the tree with it.)
-pub(crate) fn outside_the_tree(adapter: &impl AstAdapter, node: NodeId) -> bool {
+pub(crate) fn outside_the_tree(adapter: &impl ArborAdapter, node: NodeId) -> bool {
     let mut top = node;
     while let Some(p) = adapter.parent(top) {
         top = p;
@@ -867,7 +1057,7 @@ pub(crate) fn outside_the_tree(adapter: &impl AstAdapter, node: NodeId) -> bool 
 }
 
 /// 1-based position of `node` among its parent's children.
-pub(crate) fn index_of(adapter: &impl AstAdapter, node: NodeId) -> Option<usize> {
+pub(crate) fn index_of(adapter: &impl ArborAdapter, node: NodeId) -> Option<usize> {
     let parent = adapter.parent(node)?;
     siblings_of(adapter, parent)
         .iter()
@@ -876,7 +1066,7 @@ pub(crate) fn index_of(adapter: &impl AstAdapter, node: NodeId) -> Option<usize>
 }
 
 /// Distance of `node` from the root (root is depth 0).
-pub(crate) fn depth_of(adapter: &impl AstAdapter, node: NodeId) -> usize {
+pub(crate) fn depth_of(adapter: &impl ArborAdapter, node: NodeId) -> usize {
     let mut depth = 0;
     let mut cur = adapter.parent(node);
     while let Some(p) = cur {
@@ -887,7 +1077,7 @@ pub(crate) fn depth_of(adapter: &impl AstAdapter, node: NodeId) -> usize {
 }
 
 /// Total number of proper descendants of `node`.
-pub(crate) fn n_descendants(adapter: &impl AstAdapter, node: NodeId) -> usize {
+pub(crate) fn n_descendants(adapter: &impl ArborAdapter, node: NodeId) -> usize {
     let mut n = 0;
     let mut stack = adapter.children(node);
     while let Some(c) = stack.pop() {
@@ -900,7 +1090,7 @@ pub(crate) fn n_descendants(adapter: &impl AstAdapter, node: NodeId) -> usize {
 /// Whether `node`'s name satisfies `matcher`. `Any` and the pattern
 /// dot match any node, even an unnamed one (e.g. the root); the other
 /// matchers require a name.
-pub(crate) fn matches_name(adapter: &impl AstAdapter, node: NodeId, matcher: &Matcher) -> bool {
+pub(crate) fn matches_name(adapter: &impl ArborAdapter, node: NodeId, matcher: &Matcher) -> bool {
     match matcher {
         Matcher::Any | Matcher::Dot => true,
         // A literal name asks the adapter (per-node
@@ -914,7 +1104,7 @@ pub(crate) fn matches_name(adapter: &impl AstAdapter, node: NodeId, matcher: &Ma
 }
 
 /// The sibling of `node` at the given offset (`+1` next, `-1` prev).
-pub(crate) fn sibling(adapter: &impl AstAdapter, node: NodeId, offset: isize) -> Option<NodeId> {
+pub(crate) fn sibling(adapter: &impl ArborAdapter, node: NodeId, offset: isize) -> Option<NodeId> {
     let parent = adapter.parent(node)?;
     let sibs = siblings_of(adapter, parent);
     let i = sibs.iter().position(|&s| s == node)? as isize + offset;
@@ -925,7 +1115,7 @@ pub(crate) fn sibling(adapter: &impl AstAdapter, node: NodeId, offset: isize) ->
 }
 
 /// The children of `parent`, memoized for the query.
-pub(crate) fn siblings_of(adapter: &impl AstAdapter, parent: NodeId) -> std::rc::Rc<Vec<NodeId>> {
+pub(crate) fn siblings_of(adapter: &impl ArborAdapter, parent: NodeId) -> std::rc::Rc<Vec<NodeId>> {
     if let Some(v) = with_graph_run(|s| s.children.get(&parent).cloned()) {
         return v;
     }

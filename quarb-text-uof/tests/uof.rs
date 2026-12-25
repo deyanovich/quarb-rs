@@ -7,7 +7,7 @@
 //! LibreOffice's import reads it.
 use std::io::Write;
 
-use quarb::{AstAdapter, QueryResult, Value};
+use quarb::{ArborAdapter, QueryResult, Value};
 
 const NS: &str = r#"xmlns:uof="http://schemas.uof.org/cn/2003/uof" xmlns:字="http://schemas.uof.org/cn/2003/uof-wordproc" xmlns:表="http://schemas.uof.org/cn/2003/uof-spreadsheet" xmlns:演="http://schemas.uof.org/cn/2003/uof-slideshow""#;
 
@@ -42,7 +42,7 @@ fn karenina() -> String {
     )
 }
 
-fn values(q: &str, a: &impl AstAdapter) -> Vec<String> {
+fn values(q: &str, a: &impl ArborAdapter) -> Vec<String> {
     match quarb::run(q, a).unwrap() {
         QueryResult::Values(vs) => vs.iter().map(Value::to_string).collect(),
         QueryResult::Nodes(ns) => ns.iter().map(|n| a.name(*n).unwrap_or_default()).collect(),

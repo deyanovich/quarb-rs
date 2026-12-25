@@ -93,12 +93,14 @@ fn what_the_option_is_refused_for() {
     // the command line's `--no-graft` wins, and the mount is refused
     let (ok, _, err) = run(&d, &["--no-graft", "/*", "docs?graft"]);
     assert!(!ok);
-    assert!(
-        err.contains(
-            "docs: the mount string asks for its documents to be grafted ('?graft'), and \
-             --no-graft holds every boundary of this run closed; drop one of the two"
-        ),
-        "{err}"
+    // (REFUSED at the mount: the source could be opened, and the run
+    // forbids it; lang's reading of 2026-12-23 on the specification's
+    // own word, "is refused". It was told as a source not opened.)
+    assert_eq!(
+        err.trim(),
+        "error REFUSED (mount): refused: docs: the mount string asks for its documents to be \
+         grafted ('?graft'), and --no-graft holds every boundary of this run closed; drop one \
+         of the two"
     );
     // a source that is one document grafts none
     let (ok, _, err) = run(&d, &["/*", "lib.json?graft"]);

@@ -384,8 +384,8 @@ fn a_source_languages_word_is_a_notations_name() {
         // an operand of `graft` and a mount's option: as the word
         for (a, b) in [
             (
-                format!(r#"= "x = 1" | graft({long}) | //* @| count"#),
-                format!(r#"= "x = 1" | graft({word}) | //* @| count"#),
+                format!(r#"^ | "x = 1" | graft({long}) | //* @| count"#),
+                format!(r#"^ | "x = 1" | graft({word}) | //* @| count"#),
             ),
             (
                 "/code.dat//* @| count".to_string(),
@@ -471,7 +471,7 @@ fn a_source_languages_word_is_a_notations_name() {
         "{err}"
     );
     assert_eq!(
-        quiet(&d, &[r#"= "fn main() {}" | graft(rs) | //* @| count"#]),
+        quiet(&d, &[r#"^ | "fn main() {}" | graft(rs) | //* @| count"#]),
         "4"
     );
 }

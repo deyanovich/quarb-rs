@@ -27,7 +27,7 @@ fn python_and_unknown_ext() {
 
 #[test]
 fn deeply_nested_does_not_overflow() {
-    use quarb::AstAdapter;
+    use quarb::ArborAdapter;
     // Thousands of nesting levels: interning the tree by recursion
     // would overflow the call stack. The iterative walk handles it,
     // and tree-sitter parses the nesting itself. `[[[…]]]` is a valid
@@ -105,13 +105,19 @@ fn a_node_lists_its_fields_as_its_properties() {
         quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
         quarb::QueryResult::Nodes(ns) => ns.iter().map(|&n| a.locator(n)).collect(),
     };
-    assert_eq!(v("/function_item[2]:props"), ["name, parameters, body"]);
+    // (a node's text is its default projection, the property with the
+    // empty name, first among the names and in the record: the user's
+    // ruling of 2026-12-22 on the digests, AT3; until 0.80 neither
+    // held it)
+    assert_eq!(v("/function_item[2]:props"), [", name, parameters, body"]);
     assert_eq!(
         v("/function_item[2] | %"),
-        [r#"%(name = "greet"; parameters = "(s: &str)"; body = "{}")"#]
+        [
+            r#"%("" = "fn greet(s: &str) {}"; name = "greet"; parameters = "(s: &str)"; body = "{}")"#
+        ]
     );
     assert_eq!(
         v("//call_expression | %"),
-        [r#"%(function = "greet"; arguments = "(\"hi\")")"#]
+        [r#"%("" = "greet(\"hi\")"; function = "greet"; arguments = "(\"hi\")")"#]
     );
 }

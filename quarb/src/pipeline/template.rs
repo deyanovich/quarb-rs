@@ -504,11 +504,11 @@ impl Filler {
                 self.pred(b);
             }
             PredExpr::Not(a) => self.pred(a),
-            PredExpr::Compare(l, _, r) => {
+            PredExpr::Compare(l, _, r, _) => {
                 self.operand(l);
                 self.operand(r);
             }
-            PredExpr::Chain(os, _) => {
+            PredExpr::Chain(os, _, _) => {
                 for o in os {
                     self.operand(o);
                 }
@@ -698,12 +698,20 @@ impl Filler {
                 self.operand(base);
                 match shape {
                     ProjShape::Value(v) | ProjShape::Key { key: v, .. } => self.operand(v),
-                    ProjShape::Columns { items, index, .. } => {
+                    ProjShape::Columns {
+                        items,
+                        index,
+                        casts,
+                        autoindex: _,
+                    } => {
                         for (_, item) in items {
                             self.operand(item);
                         }
                         if let Some(i) = index {
                             self.operand(i);
+                        }
+                        for c in casts {
+                            self.operand(c);
                         }
                     }
                 }

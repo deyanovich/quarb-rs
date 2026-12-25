@@ -184,3 +184,38 @@ def test_a_node_comes_back_under_its_whole_locator(tmp_path):
     # a locator names one node: read again as a query it finds that one
     for locator in whole:
         assert quarb.open(str(xml)).values(locator) == [locator]
+
+
+def test_no_refusal_prints_a_secret(tmp_path, monkeypatch):
+    """A target that is refused reaches Python with what is secret in
+    it masked: every `ValueError` of the module is raised in one
+    place, through the engine's mask. (Through 0.79.0 an opener's
+    refusal reached a notebook's cell as written, the password with
+    it; the review of 2026-12-17, front ends B2.)"""
+    import pytest
+
+    # nothing on the network is reached: each target is refused
+    # where it is mounted, or is a file that is not there
+    monkeypatch.setenv("QUARB_OFFLINE", "1")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "shelf.json").write_text('{"books": []}')
+    secret = "MadeUp7x"
+    for target in [
+        f"neo4j://virgil:{secret}@127.0.0.1:1/db",
+        f"neo4j://virgil:Zq#{secret}@127.0.0.1:1/db",
+        f"http://virgil:{secret}@127.0.0.1:1/x.json",
+        f"host=127.0.0.1 port=1 user=virgil password={secret} dbname=x",
+        f"shelf.json?password={secret}",
+        f"shelf.json?kee={secret}",
+        f"azz://127.0.0.1:1/c?sig={secret}",
+    ]:
+        with pytest.raises(ValueError) as refused:
+            quarb.open(target)
+        said = str(refused.value)
+        assert secret not in said, said
+        assert "Zq" not in said, said
+        with pytest.raises(ValueError) as refused:
+            quarb.mount([f"a--b={target}", "shelf.json"])
+        said = str(refused.value)
+        assert secret not in said, said
+        assert "Zq" not in said, said

@@ -65,3 +65,40 @@ fn a_file_with_a_cell_runs_as_it_did() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A notebook that `--run` names, and a definitions file, that
+/// cannot be opened: SOURCE_NOT_OPENED at a site of its own (the
+/// user's ruling of 2026-12-23 on L114, and lang's reading of it for
+/// the notebook). Each printed with no code, as `Error: reading
+/// FILE` and the cause under it.
+#[test]
+fn a_file_that_is_not_there_is_a_source_not_opened() {
+    let dir = scratch("absent");
+    std::fs::write(dir.join("d.json"), r#"{"a": 1}"#).unwrap();
+    for (args, line) in [
+        (
+            ["--run", "nosuch.quai", "d.json"],
+            "error SOURCE_NOT_OPENED (run): notebook 'nosuch.quai': No such file or directory (os \
+             error 2). Check the source: man SOURCE_NOT_OPENED",
+        ),
+        (
+            ["--defs", "nosuch.quarb", "d.json"],
+            "error SOURCE_NOT_OPENED (defs): definitions 'nosuch.quarb': No such file or \
+             directory (os error 2). Check the source: man SOURCE_NOT_OPENED",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_quai"))
+            .args(args)
+            .current_dir(&dir)
+            .env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).trim_end(),
+            line,
+            "{args:?}"
+        );
+    }
+}

@@ -404,9 +404,13 @@ fn a_model_gives_the_calculator_its_units() {
     // the calculator's refusals are its own under a model too
     let (ok, text) = qc(&["--model", rack, "/rows/*::x"]);
     assert!(!ok && text.contains("reads a document"), "{text}");
-    let (ok, text) = qc_in(&["--model", rack, "= $_ | ::x"], Some("a"));
+    let (ok, text) = qc_in(
+        &["--model", rack, "= $_ | .t | /rows/* @| count"],
+        Some("a"),
+    );
     assert!(
-        !ok && text.contains("qc is the calculator and has no source"),
+        !ok && text
+            .contains("qc is the calculator and has no source: a navigation command names a node"),
         "{text}"
     );
     // a model that mounts a source is qua's
@@ -417,8 +421,189 @@ fn a_model_gives_the_calculator_its_units() {
         !ok && text.contains("mounts a source ('mount lib.json'), which qc does not open"),
         "{text}"
     );
-    // a model file that is not there
+    // a model file that is not there: a file the run names and
+    // cannot open (the user's ruling of 2026-12-23 on L114; it was
+    // "Error: parsing model nosuch.model: reading nosuch.model: ...")
     let (ok, text) = qc(&["--model", "nosuch.model", "= 1"]);
-    assert!(!ok && text.contains("parsing model nosuch.model"), "{text}");
+    assert!(
+        !ok && text.contains(
+            "error SOURCE_NOT_OPENED (model): model 'nosuch.model': No such file or directory \
+             (os error 2). Check the source: qc man SOURCE_NOT_OPENED"
+        ),
+        "{text}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A read of the head's own thread is null and told, the bytes `qua`
+/// prints for the same query with no source (spec: Expression Head:
+/// "a read of the thread's node, a property or a core field, is null
+/// as well and is told when the run ends"). The calculator refused
+/// the property and the adapter's key, "a path names a node", and
+/// told the core field alone (the review of 2026-12-17, fix F39).
+#[test]
+fn a_read_of_the_heads_thread_is_null_and_told() {
+    let run = |query: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_qc"))
+            .arg(query)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("qc runs");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    for read in ["::title", ":::type", ":path", ":name"] {
+        let (ok, out, err) = run(&format!("= 3 | {read}"));
+        assert!(ok, "{read}: {err}");
+        assert_eq!(out, "null\n", "{read}");
+        assert!(
+            err.starts_with(&format!(
+                "warning NOT_A_NODE ({read}): '{read}' was read once after an expression \
+                 head, where the thread stands on no node, and answered null"
+            )),
+            "{read}: {err}"
+        );
+    }
+    // in a bracket the read keeps no thread, and is told the same
+    let (ok, out, err) = run("= 3 | [::x]");
+    assert!(ok, "{err}");
+    assert_eq!(out, "");
+    assert!(err.starts_with("warning NOT_A_NODE (::x): "), "{err}");
+    // the node of the thread: null
+    assert_eq!(
+        run("= 3 | $$_"),
+        (true, "null\n".to_string(), String::new())
+    );
+    // and its plural, with the table that holds it
+    let read: Vec<(bool, String, String)> = ["= 3 | @@_", "= 3 | #_", "= 3 | @@_::title"]
+        .into_iter()
+        .map(run)
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (true, "@(null)\n".to_string(), String::new()),
+            (
+                true,
+                "#(@(topic; position);\n  %(3; null))\n".to_string(),
+                String::new()
+            ),
+            (
+                true,
+                "@(null)\n".to_string(),
+                "warning NOT_A_NODE (::title): '::title' was read once after an expression head, \
+                 where the thread stands on no node, and answered null; the head reads no data, \
+                 and a query that reads the root opens at it ('^ | ::title'). Spell it another \
+                 way: qc man NOT_A_NODE\n"
+                    .to_string()
+            ),
+        ]
+    );
+    // a path that walks is refused as before
+    let (ok, _, err) = run("= sum(/books/*::year)");
+    assert!(!ok && err.contains("reads a document"), "{err}");
+}
+
+/// A switch that says how a source is read is refused, as the
+/// switches that open or translate one are: the calculator opens no
+/// source, and each of these was taken and did nothing (the review of
+/// 2026-12-17, frontends B15).
+#[test]
+fn a_switch_of_a_sources_reading_is_refused() {
+    for args in [
+        vec!["--yaml"],
+        vec!["--format", "yaml"],
+        vec!["--hidden"],
+        vec!["--no-ignore"],
+        vec!["--graft"],
+        vec!["--no-graft"],
+        vec!["--no-pushdown"],
+        vec!["--stream"],
+        vec!["--no-stream"],
+        vec!["--root", "/a"],
+        vec!["--refs", "nosuch.json"],
+    ] {
+        let flag = args[0];
+        let mut line = args.clone();
+        line.push("1 + 2");
+        assert_eq!(
+            qc(&line),
+            (
+                false,
+                format!(
+                    "Error: qc is the calculator: {flag} says how a source is read, and qc \
+                     opens none — run it with qua\n"
+                )
+            ),
+            "{flag}"
+        );
+    }
+    // the switches of the answer's form stay the calculator's
+    assert_eq!(qc(&["--json", "1 + 2"]), (true, "[3]\n".to_string()));
+}
+
+/// The calculator has `-g` for `--grouping`, as qua has (the user's
+/// words of 2026-12-23, "Make sure --grouping and --locale have short
+/// opts -g and -l"). Its `-l` is its lines, as it was (spec: Input to
+/// a calculator invocation, "A lines option, spelled -l or --lines"),
+/// where qua's `-l` is `--locale`: the locale stays long here.
+#[test]
+fn the_calculator_groups_by_g_and_keeps_l_for_its_lines() {
+    let grouped = qc(&["-g", "--locale", "hr-HR", "1234567.5"]);
+    assert_eq!(grouped, (true, "1.234.567,5\n".to_string()));
+    assert_eq!(
+        qc(&["--grouping", "--locale", "hr-HR", "1234567.5"]),
+        grouped
+    );
+    // `-l` is one thread per line, alone and bundled with the switch
+    let lines = qc_in(
+        &["-l", "--locale", "hr-HR", "-g", "$_ * 2"],
+        Some("1234567.5\n2\n"),
+    );
+    assert_eq!(lines, (true, "2.469.135,0\n4\n".to_string()));
+    assert_eq!(
+        qc_in(
+            &["-gl", "--locale", "hr-HR", "$_ * 2"],
+            Some("1234567.5\n2\n")
+        ),
+        lines
+    );
+}
+
+/// `-l` before a locale's tag, as on qua's command line, is told for
+/// what it is: on the calculator the letter is the lines option, so
+/// the tag is the expression's first word and no command. The line
+/// said "'hr-HR' is not a command" and no more; it keeps its code and
+/// those words, and names `--locale` after them. Only there: a word
+/// that is no tag, and a tag beside a `--locale` that is given, are
+/// told as they were.
+#[test]
+fn l_before_a_locales_tag_is_told_as_the_lines_option() {
+    let told = (
+        false,
+        "error SYNTAX (query): parse error: 'hr-HR' is not a command ('qc man' lists the commands); on the calculator '-l' is '--lines', one thread per line of the input: a locale is given there as '--locale hr-HR'\n"
+            .to_string(),
+    );
+    assert_eq!(qc(&["-gl", "hr-HR", "1234567.5"]), told);
+    assert_eq!(qc(&["-l", "hr-HR", "1234567.5"]), told);
+    assert_eq!(qc(&["-l", "hr-HR 1234567.5"]), told);
+    assert_eq!(
+        qc(&["-l", "nosuch", "1"]),
+        (
+            false,
+            "error SYNTAX (query): parse error: 'nosuch' is not a command ('qc man' lists the commands)\n"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        qc(&["-l", "--locale", "de-DE", "hr-HR", "1"]),
+        (
+            false,
+            "error SYNTAX (query): parse error: 'hr-HR' is not a command ('qc man' lists the commands)\n"
+                .to_string()
+        )
+    );
 }

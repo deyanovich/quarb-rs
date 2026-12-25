@@ -68,7 +68,15 @@ struct DiagInfo {
 }
 
 impl QuarbError {
+    /// Every error of the engine is made here, and its words pass
+    /// through the mask here ([`crate::target::masked`]): a refusal
+    /// that quotes a target prints no secret, whether or not the
+    /// line that wrote it remembered one could be there.
     fn new(kind: Kind, message: String) -> QuarbError {
+        let message = match crate::target::masked(&message) {
+            std::borrow::Cow::Owned(masked) => masked,
+            std::borrow::Cow::Borrowed(_) => message,
+        };
         QuarbError {
             kind,
             message,
@@ -88,7 +96,8 @@ impl QuarbError {
     /// With the site that raised it (a command, a step, a round, a
     /// mount, the query).
     pub fn with_site(mut self, site: impl Into<String>) -> QuarbError {
-        self.diag.get_or_insert_with(Default::default).site = Some(site.into());
+        let site = crate::target::masked(&site.into()).into_owned();
+        self.diag.get_or_insert_with(Default::default).site = Some(site);
         self
     }
 
@@ -177,7 +186,7 @@ impl QuarbError {
 
     /// With the way out, printed right after the message.
     pub fn with_hint(mut self, hint: impl Into<String>) -> QuarbError {
-        self.hint = Some(hint.into());
+        self.hint = Some(crate::target::masked(&hint.into()).into_owned());
         self
     }
 

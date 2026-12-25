@@ -28,12 +28,34 @@ fn shelf(tag: &str) -> PathBuf {
     dir
 }
 
+/// The command line of a run. A query that opens with an expression
+/// head reads no source, and the tool tells of one named beside it
+/// (SOURCE_UNREAD): such a query is run with none, the sources that
+/// follow it on the line left out.
+fn command_line<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let head = |a: &&str| {
+        let a = a.trim_start();
+        a.starts_with('=')
+            || ((a.starts_with("def ") || a.starts_with("macro ")) && quarb::opens_with_head(a))
+    };
+    // (an environment is no source: `sh=shell:`, `u=exec:DIR`)
+    let environment = |a: &str| a.contains("=shell:") || a.contains("=exec:");
+    match args.iter().rposition(head) {
+        Some(query) if args[query + 1..].iter().all(|a| !a.starts_with('-')) => {
+            let mut line = args[..=query].to_vec();
+            line.extend(args[query + 1..].iter().copied().filter(|a| environment(a)));
+            line
+        }
+        _ => args.to_vec(),
+    }
+}
+
 /// What `qua` printed, what it told, and whether it ran.
 fn qua(dir: &std::path::Path, args: &[&str]) -> (String, String, bool) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
         .env("QUARB_LOCALE", "C")
         .current_dir(dir)
-        .args(args)
+        .args(command_line(args))
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -60,7 +82,7 @@ fn refused(dir: &std::path::Path, args: &[&str]) -> String {
 fn nothing_to_project(read: &str) -> String {
     format!(
         "'{read}': the expression head stands on no node and holds no topic yet: nothing to \
-         project from — write the path ('= /html::lang'), read after a pipe ('= %(a = 1; b = 2) \
+         project from — open the query with its path ('/html::lang'), read after a pipe ('= %(a = 1; b = 2) \
          | :a'), or keep a projector in a quarq ('q(::lang)')"
     )
 }
@@ -115,8 +137,19 @@ fn what_the_head_keeps_and_what_reads_after_it() {
     ] {
         assert_eq!(ok(&d, &[query]), answer, "{query}");
     }
-    // a path as an operand is a subquery from the root
-    assert_eq!(ok(&d, &["= sum(/books/*::stock)", "books.json"]), "6");
+    // a path as an operand reads a source, and the head has none: it
+    // is refused, and the query that reads the stock opens with its
+    // path (the user's ruling of 2026-12-22; until 0.80 it was a
+    // subquery from the root, and answered 6)
+    let err = refused(&d, &["= sum(/books/*::stock)", "books.json"]);
+    assert!(
+        err.contains(
+            "'/books/*': a query that opens with an expression head, '= ...', reads no source \
+             and navigates nowhere"
+        ),
+        "{err}"
+    );
+    assert_eq!(ok(&d, &["/books/*::stock @| sum", "books.json"]), "6");
     // the root's own property is read from the root, and that query
     // prints as it was written (the tree tells a head from the root
     // since 0.78: it printed `= ::store`, a text the parser refuses)

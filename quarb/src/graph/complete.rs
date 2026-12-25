@@ -22,7 +22,7 @@
 //! surface yet — candidates come from `aliased_metadata` alone;
 //! an enumeration method is a 0.21 trait discussion.
 
-use crate::graph::adapter::{AstAdapter, NodeId};
+use crate::graph::adapter::{ArborAdapter, NodeId};
 use crate::stdlib;
 
 /// One completion candidate.
@@ -167,7 +167,7 @@ pub fn complete(text: &str, cursor: usize) -> Vec<Candidate> {
 
 /// Data-tier completion: the syntax tier plus candidates
 /// enumerated from a live adapter at the cursor's path prefix.
-pub fn complete_with(text: &str, cursor: usize, adapter: &dyn AstAdapter) -> Vec<Candidate> {
+pub fn complete_with(text: &str, cursor: usize, adapter: &dyn ArborAdapter) -> Vec<Candidate> {
     let (word, start) = word_before(text, cursor);
     let mut out = complete(text, cursor);
     match context(text, start) {
@@ -227,7 +227,7 @@ pub fn complete_with(text: &str, cursor: usize, adapter: &dyn AstAdapter) -> Vec
 /// root: `/a/b/` resolves to the b-nodes. Anything fancier than
 /// name steps (predicates, links, searches) falls back to the
 /// walked-so-far set — candidates stay real, just broader.
-fn resolve_prefix(text: &str, word_start: usize, adapter: &dyn AstAdapter) -> Vec<NodeId> {
+fn resolve_prefix(text: &str, word_start: usize, adapter: &dyn ArborAdapter) -> Vec<NodeId> {
     let head = &text[..word_start];
     // The last whitespace-delimited token holds the path.
     let path = head

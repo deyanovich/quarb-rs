@@ -178,6 +178,222 @@ pub struct Span {
     /// id outside the range is new for sure, and one inside it is
     /// counted, which makes the count an upper bound.
     runs: Option<Vec<Run>>,
+    /// What the paths of the data points share, kept from the moment
+    /// the span no longer tells them apart ([`Shared`]): `None` while
+    /// the runs hold, when a reader walks the points instead
+    /// ([`Span::points`]).
+    shared: Option<Shared>,
+}
+
+/// One step of a path as a node answers it: the mark before it (`/`,
+/// or `!` where the path enters a grafted document), the name as it
+/// is written, and the ordinal after it, `[2]` or nothing, kept
+/// while the data points agree in it.
+type Step = (char, String, Option<String>);
+
+/// The steps of a path as a node answers it: for each, the mark
+/// before it, the name as it is written, in its quotes where it has
+/// them, and the ordinal after it, `[2]`, where it has one. `None`
+/// for a text that is no such path.
+pub(crate) fn path_steps(path: &str) -> Option<Vec<(char, &str, &str)>> {
+    let mut steps = Vec::new();
+    let mut rest = path;
+    while !rest.is_empty() {
+        let mark = rest.chars().next().filter(|c| matches!(c, '/' | '!'))?;
+        let body = &rest[1..];
+        // the step's end: the next mark outside quotes
+        let mut quoted = false;
+        let mut escaped = false;
+        let mut end = body.len();
+        for (at, c) in body.char_indices() {
+            if quoted {
+                match c {
+                    '\\' if !escaped => escaped = true,
+                    '"' if !escaped => quoted = false,
+                    _ => escaped = false,
+                }
+            } else if c == '"' {
+                quoted = true;
+            } else if matches!(c, '/' | '!') {
+                end = at;
+                break;
+            }
+        }
+        let step = &body[..end];
+        // (the ordinal among siblings of one name is the path's and
+        // no part of the name)
+        let (name, ordinal) = match step.rfind('[') {
+            Some(at)
+                if at > 0
+                    && step.ends_with(']')
+                    && step.len() > at + 2
+                    && step[at + 1..step.len() - 1]
+                        .bytes()
+                        .all(|b| b.is_ascii_digit()) =>
+            {
+                step.split_at(at)
+            }
+            _ => (step, ""),
+        };
+        if !name.is_empty() {
+            steps.push((mark, name, ordinal));
+        }
+        rest = &body[end..];
+    }
+    Some(steps)
+}
+
+/// What the paths of a span's data points share (spec: Provenance of
+/// a Value; the user's rulings of 2026-12-23 on L126 and L127): step
+/// by step from the source's root while the points agree in the
+/// step's name, a step with its ordinal where they agree in that too.
+/// A span that tells its points apart keeps none of this, and a
+/// reader walks its points. From the moment it does not, the steps
+/// are kept here and cut as each further point comes in, so that the
+/// entry's path is what the paths share in every case, where it fell
+/// back to the nearest node above the points (L127, "agreed, (b)").
+///
+/// A point under the parent of the point before it differs from that
+/// one in its last step alone, so it is asked its parent and its
+/// name and no path: the rows of a file, of a table, the lines of a
+/// speech. A point under another parent is asked its path once.
+/// Where nothing is left to compare, nothing is asked.
+#[derive(Clone, Debug, PartialEq)]
+struct Shared {
+    steps: Vec<Step>,
+    /// The point met last: its id, its parent, the number of steps
+    /// of its path and its name.
+    last: Option<(u64, Option<u64>, usize, Option<String>)>,
+}
+
+impl Shared {
+    /// Nothing shared: the path of such a span is that of the node
+    /// above its points.
+    fn none() -> Shared {
+        Shared {
+            steps: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// What the paths of `ids` share, each asked of the run in
+    /// progress ([`crate::value::ambient::point`]): nothing where no
+    /// run answers.
+    fn walk(ids: impl Iterator<Item = u64>) -> Shared {
+        let mut shared: Option<Shared> = None;
+        for id in ids {
+            match &mut shared {
+                None => {
+                    let mut first = Shared::none();
+                    first.take_path(id);
+                    shared = Some(first);
+                }
+                Some(held) => held.meet(id),
+            }
+            if shared.as_ref().is_some_and(|held| held.steps.is_empty()) {
+                break;
+            }
+        }
+        shared.unwrap_or_else(Shared::none)
+    }
+
+    /// One more data point.
+    fn meet(&mut self, id: u64) {
+        if self.steps.is_empty() {
+            return;
+        }
+        if let Some((last, last_parent, last_len, last_name)) = &mut self.last {
+            if *last == id {
+                return;
+            }
+            let Some((parent, name, _)) = crate::value::ambient::point(id, false) else {
+                self.steps.clear();
+                return;
+            };
+            if parent.is_some() && parent == *last_parent {
+                // (a sibling of the point before: the same steps but
+                // the last, which has its name or another)
+                let at = last_len.saturating_sub(1);
+                if self.steps.len() > at {
+                    if name == *last_name {
+                        self.steps[at].2 = None;
+                    } else {
+                        self.steps.truncate(at);
+                    }
+                }
+                *last = id;
+                *last_name = name;
+                return;
+            }
+        }
+        self.take_path(id);
+    }
+
+    /// The point's own path, asked whole: the first point's, and
+    /// that of a point under another parent than the one before it.
+    fn take_path(&mut self, id: u64) {
+        let first = self.last.is_none();
+        let read = crate::value::ambient::point(id, true);
+        let Some((parent, name, Some(path))) = read else {
+            self.steps.clear();
+            return;
+        };
+        let Some(steps) = path_steps(&path) else {
+            self.steps.clear();
+            return;
+        };
+        if first {
+            self.steps = steps
+                .iter()
+                .map(|(mark, name, ordinal)| (*mark, name.to_string(), Some(ordinal.to_string())))
+                .collect();
+        } else {
+            let mut kept = 0;
+            for ((mark, held, ordinal), (m, n, o)) in self.steps.iter_mut().zip(&steps) {
+                if *mark != *m || held.as_str() != *n {
+                    break;
+                }
+                if ordinal.as_deref() != Some(*o) {
+                    *ordinal = None;
+                }
+                kept += 1;
+            }
+            self.steps.truncate(kept);
+        }
+        self.last = Some((id, parent, steps.len(), name));
+    }
+
+    /// What these points share with those of `other`.
+    fn cut(&mut self, other: &Shared) {
+        let mut kept = 0;
+        for ((mark, name, ordinal), (m, n, o)) in self.steps.iter_mut().zip(&other.steps) {
+            if *mark != *m || name != n {
+                break;
+            }
+            if ordinal != o {
+                *ordinal = None;
+            }
+            kept += 1;
+        }
+        self.steps.truncate(kept);
+        // (the next point is asked its path: the last one met is of
+        // one of the two)
+        self.last = None;
+    }
+
+    /// The shared steps as a path, `/` where there is none.
+    fn written(&self) -> String {
+        if self.steps.is_empty() {
+            return "/".to_string();
+        }
+        let mut out = String::new();
+        for (mark, name, ordinal) in &self.steps {
+            out.push(*mark);
+            out.push_str(name);
+            out.push_str(ordinal.as_deref().unwrap_or(""));
+        }
+        out
+    }
 }
 
 /// A run of evenly spaced ids: the first, the step, how many.
@@ -216,6 +432,7 @@ impl Span {
             hi: p.0,
             last: p.0,
             runs: Some(vec![(p.0, 1, 1)]),
+            shared: None,
         }
     }
 
@@ -263,8 +480,16 @@ impl Span {
                     if runs.len() < RUNS {
                         runs.push((id, 1, 1));
                     } else {
-                        // no longer a few runs: the range from here
+                        // no longer a few runs: the range from here,
+                        // and what the points' paths share, walked
+                        // once now and kept as the others come in
+                        let known: Vec<u64> = runs
+                            .iter()
+                            .flat_map(|&(start, step, len)| (0..len).map(move |k| start + step * k))
+                            .collect();
                         self.runs = None;
+                        self.shared =
+                            Some(Shared::walk(known.into_iter().chain(std::iter::once(id))));
                     }
                 }
             }
@@ -274,6 +499,9 @@ impl Span {
                 if id >= self.lo && id <= self.hi {
                     self.exact = false;
                 }
+                if let Some(shared) = &mut self.shared {
+                    shared.meet(id);
+                }
             }
         }
         self.lo = self.lo.min(id);
@@ -281,6 +509,22 @@ impl Span {
         self.count = self.count.saturating_add(1);
         self.last = id;
         self.ancestor = self.ancestor.and_then(|a| above(a, p));
+    }
+
+    /// The data points counted, each once, where the span still tells
+    /// them apart: `None` once it knows them by their range alone.
+    /// For a reader that asks something of each, the path they share
+    /// (spec: Provenance of a Value): the span itself keeps numbers
+    /// alone, so that a point costs a comparison as it comes in.
+    pub fn points(&self) -> Option<Vec<Position>> {
+        self.ids().map(|ids| ids.map(Position).collect())
+    }
+
+    /// What the paths of the data points share, where the span keeps
+    /// it: `None` while it tells its points apart, when a reader
+    /// walks them ([`points`](Self::points)).
+    pub fn shared_path(&self) -> Option<String> {
+        self.shared.as_ref().map(Shared::written)
     }
 
     /// The ids of the runs, each once.
@@ -320,6 +564,20 @@ impl Span {
             self.ancestor = mine.and(ancestor);
             return;
         }
+        // (what the points' paths share, of both: kept where a span
+        // no longer tells its points apart, walked once here where
+        // it still does)
+        let mine = match self.shared.take() {
+            Some(kept) => kept,
+            None => self.ids().map_or_else(Shared::none, Shared::walk),
+        };
+        let theirs = match &other.shared {
+            Some(kept) => kept.clone(),
+            None => other.ids().map_or_else(Shared::none, Shared::walk),
+        };
+        let mut shared = mine;
+        shared.cut(&theirs);
+        self.shared = Some(shared);
         self.exact = self.exact && other.exact && apart;
         self.count = self.count.saturating_add(other.count);
         self.lo = self.lo.min(other.lo);
@@ -450,6 +708,56 @@ impl Index {
     }
 }
 
+/// One more data point of a set past its bound, among the spans of
+/// its sources.
+///
+/// A node that its adapter made, as a model elevates one, is no data
+/// point of a source: the data points of the value it was made from
+/// are (the user's words of 2026-12-23, "Agreed on elevated nodes:
+/// resolve to actual sources", which avoids the model's layer). They
+/// are counted in its place as it comes in, each once where they are
+/// told apart, and where the node's own set is a count, its spans
+/// are taken ([`Span::take`]: to an upper bound where they may share
+/// a data point with what is held). So a set past its bound is of
+/// data points from the start, whatever a model made of them on the
+/// way, and what their paths share is kept as for any other. The run
+/// answers the node's origins ([`crate::value::ambient::made_from`]);
+/// outside a run a node counts as the point it is, and the reader of
+/// the entry leads it through where the span still tells it apart.
+/// Until then the count was of the model's nodes, at their
+/// container: `/genres×12`.
+fn count_point(spans: &mut Vec<Span>, p: Position) {
+    fn count(spans: &mut Vec<Span>, p: Position) {
+        match spans.iter_mut().find(|s| s.source == source_of(p)) {
+            Some(span) => span.count(p),
+            None => spans.push(Span::of(p)),
+        }
+    }
+    let Some(from) = crate::value::ambient::made_from(p.0) else {
+        return count(spans, p);
+    };
+    match &from.many {
+        Some(theirs) => {
+            for span in theirs.iter() {
+                match spans.iter_mut().find(|s| s.source == span.source) {
+                    Some(mine) => mine.take(span),
+                    None => spans.push(span.clone()),
+                }
+            }
+        }
+        None => {
+            for (i, k) in from.known.iter().enumerate() {
+                if !from.known[..i]
+                    .iter()
+                    .any(|held| held.position == k.position)
+                {
+                    count(spans, k.position);
+                }
+            }
+        }
+    }
+}
+
 impl Origins {
     pub fn at(position: Position, command: u32) -> Origins {
         Origins::of(Origin::at(position, command))
@@ -541,10 +849,7 @@ impl Origins {
         self.more = self.more.saturating_add(1);
         let spans = self.spans();
         if !node {
-            match spans.iter_mut().find(|s| s.source == source_of(o.position)) {
-                Some(span) => span.count(o.position),
-                None => spans.push(Span::of(o.position)),
-            }
+            count_point(spans, o.position);
         }
     }
 
@@ -560,11 +865,7 @@ impl Origins {
                     continue;
                 }
                 seen.push(k.position);
-                let p = k.position;
-                match spans.iter_mut().find(|s| s.source == source_of(p)) {
-                    Some(span) => span.count(p),
-                    None => spans.push(Span::of(p)),
-                }
+                count_point(&mut spans, k.position);
             }
             self.many = Some(std::sync::Arc::new(spans));
         }
@@ -833,7 +1134,16 @@ impl Parts {
             } => nodes
                 .get(at)
                 .map(|node| Prov::read(*node, *command, *field)),
-            Held::Named(_) | Held::Items(_) => self.get(&at.to_string()),
+            // The part AT the place, a record's field as a list's
+            // item: one part a field and one an item, in their
+            // order. (The place was looked up as a NAME, its decimal
+            // text: right for a list, whose items are keyed so, and
+            // for a record the field NAMED by the number, `$_[1]` on
+            // `%(a = …; "0" = …)` answering the origins of the
+            // second field, or no part at all, and then the whole
+            // record's origins for one field. The review of
+            // 2026-12-17, evaluation B4.)
+            Held::Named(parts) | Held::Items(parts) => parts.get(at).map(|(_, part)| part.clone()),
         }
     }
 

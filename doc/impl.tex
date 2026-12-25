@@ -102,12 +102,12 @@ evaluates by driving an \emph{adapter} over the target data:
 [query AST]             quarb::ast
       |  executor       quarb::exec
       v
-[node set]  <-- drives --  [AstAdapter]  --> [data source]
+[node set]  <-- drives --  [ArborAdapter]  --> [data source]
 \end{lstlisting}
 
 \noindent
 The executor never touches the data source directly. It knows only
-the \texttt{AstAdapter} trait (Chapter~\ref{ch:adapter}), so the same
+the \texttt{ArborAdapter} trait (Chapter~\ref{ch:adapter}), so the same
 query runs unchanged over any adapter.
 
 \section{Workspace Layout}
@@ -122,7 +122,7 @@ concerns\,---\,the core engine, one crate per adapter, and the CLI:
 \texttt{quarb} & The core engine, in layers (Section~\ref{sec:layers}):
   \texttt{value}, \texttt{syntax}, \texttt{stdlib},
   \texttt{pipeline}, \texttt{graph} (the \texttt{adapter}
-  module defining \texttt{AstAdapter} is its). No I/O. \\
+  module defining \texttt{ArborAdapter} is its). No I/O. \\
 \texttt{quarb-fs} & The filesystem adapter. Depends on \texttt{quarb}. \\
 \texttt{quarb-imap} & Remote IMAP mailboxes, queried in place:
   the maildir mapping over the wire (folders, messages by UID,
@@ -184,14 +184,29 @@ concerns\,---\,the core engine, one crate per adapter, and the CLI:
   (\texttt{| markdown}, \texttt{| html}) write such a list back
   as a table, a pipe table and a \texttt{table} element, with the
   columns \texttt{| \#} reads of it; plain text and litogramma
-  keep the list. The lowering lays a table out by its spans
-  (\texttt{lower\_table}): a cell is named by the column it
-  stands in, and the table's node keeps the grid, which it
-  answers under a metadata key no query can write
-  (\texttt{quarb::adapter::TABLE\_GRID}: the header, the rows
-  with a spanning cell repeated, a table of labeled rows turned)
-  for \texttt{| \#} and the two writers; metadata and no trait
-  method, since every wrapper hands a node's metadata on. A
+  keep the list. The lowering walks a table's columns by its
+  spans (\texttt{lower\_table}): a cell is named by the column
+  it stands in. The table's node keeps the table as handed
+  (\texttt{TableSource}: the header row, and each cell with its
+  spans and its node), and the grid is laid out from that when it
+  is asked for (\texttt{TableSource::laid\_out}) and kept
+  nowhere, so a document pays for a table's grid where a query
+  reads it. The node answers it under a metadata key no query can
+  write (\texttt{quarb::adapter::TABLE\_GRID}: the header, the
+  rows with a spanning cell repeated, a table of labeled rows
+  turned) for \texttt{| \#} and the two writers; metadata and no
+  trait method, since every wrapper hands a node's metadata on.
+  The columns a span from a row above still fills are kept as
+  runs (\texttt{Covered}), in the lowering and in the layout
+  alike, so a cell costs the same whatever it spans; the layout
+  by runs is held to the layout column by column over four
+  thousand drawn tables (\texttt{quarb-text/tests/table\_grid.rs}).
+  A writer needs each cell's node too, and is told it under a
+  second key (\texttt{TABLE\_CELLS}) as the cell's way down from
+  the table, the place among the children at every step, which it
+  walks through its own adapter (\texttt{koine::grid\_nodes}): a
+  node id in a value is the reading's own and no wrapper renumbers
+  it, where the children every wrapper hands on in their order. A
   \texttt{ref} keeps its place in its block where the reader
   says it (\texttt{Block::Ref.at}; HTML, Markdown, EPUB),
   answers it as \texttt{:::at}, and the writers put the link
@@ -488,7 +503,7 @@ concerns\,---\,the core engine, one crate per adapter, and the CLI:
   mount forwards both to the source under its own node. A step
   that names what it follows reads that reference alone: the
   engine asks for a node's links under the step's one label
-  (\texttt{AstAdapter::link\_rows\_by},
+  (\texttt{ArborAdapter::link\_rows\_by},
   \texttt{backlink\_rows\_by}; \texttt{graph::memo} keys its last
   list by the label too) and hints a sweep with the label or with
   a resolution's property (\texttt{prefetch\_links\_by},
@@ -539,7 +554,9 @@ concerns\,---\,the core engine, one crate per adapter, and the CLI:
   \texttt{BINARY\_FLOAT}/\texttt{DOUBLE} float, character
   family text, \texttt{DATE}/\texttt{TIMESTAMP} through an
   ISO-8601 \texttt{TO\_CHAR} into the temporal regime,
-  everything else \texttt{TO\_CHAR}. Target:
+  everything else \texttt{TO\_CHAR}. A name stored with no
+  lowercase letter is listed in lower case, and every statement
+  names what is stored (\texttt{TableSpec::stored}). Target:
   \texttt{oracle://USER:PASS@HOST[:PORT]/SERVICE}. Depends on
   \texttt{quarb-relational}. \\
 \texttt{quarb-ldap} & The LDAP directory driver: the DIT
@@ -706,9 +723,10 @@ concerns\,---\,the core engine, one crate per adapter, and the CLI:
   of their own containers, every hyperlink of the DOM resolved
   into \texttt{->link} / \texttt{<-link} (\texttt{->category},
   \texttt{->tag}, \texttt{<-page}, \texttt{<-category}), the
-  degrees, \texttt{::pagerank}, \texttt{::redlinks} (the distinct
+  degrees, \texttt{:::pagerank}, \texttt{:::redlinks} (the distinct
   content links to pages the site lacks, the chrome's rows never
-  counted), and \texttt{<orphan>} as columns; a page is no backlink
+  counted; annotations since 0.80, read at \texttt{:::} alone), and
+  \texttt{<orphan>} as columns; a page is no backlink
   of its own, its fragment links land on its sections; each page grafts at the text
   level on entry, and a prose \texttt{ref} that leaves its page
   resolves to the page it names. Rows answer to their kind
@@ -977,7 +995,7 @@ concerns\,---\,the core engine, one crate per adapter, and the CLI:
   \texttt{quarb} and \texttt{atrep}. \\
 \texttt{quarb-serve} & The \emph{serve protocol} — the
   extension surface for tools the engine never links: a tool
-  implements \texttt{AstAdapter} over its own model and hands it
+  implements \texttt{ArborAdapter} over its own model and hands it
   to \texttt{serve()} (three lines; non-Rust tools implement the
   protocol directly — nine operations over line-oriented JSON),
   and \texttt{qua serve:COMMAND} spawns it and mounts it beside
@@ -1066,7 +1084,7 @@ concerns\,---\,the core engine, one crate per adapter, and the CLI:
 
 Adapters are separate crates by design: \texttt{quarb-fs},
 \texttt{quarb-json}, \texttt{quarb-html}, and \texttt{quarb-xml}
-share nothing but the \texttt{AstAdapter} trait, and a consumer
+share nothing but the \texttt{ArborAdapter} trait, and a consumer
 pulls in only the adapters it needs. Each new adapter has confirmed
 the surface without changing it\,---\,the filesystem, a JSON tree,
 an HTML DOM, and an XML document are genuinely the same arbor to
@@ -1163,13 +1181,13 @@ the root attachment, a property of a node, the provenance at a
 position, a node's scalar, its rendering as JSON, XML or a table,
 the navigation of a step, the edges of a node. Every adapter is a
 host (\texttt{graph/host.rs} implements the trait for any
-\texttt{AstAdapter}), and so is the calculator's \texttt{Calc},
+\texttt{ArborAdapter}), and so is the calculator's \texttt{Calc},
 whose attachment is the unit and whose node questions are refused by
 name. The generic operand evaluator (\texttt{pipeline/operand.rs})
 runs on any host; the graph keeps the node-reading half
 (\texttt{graph/operand.rs}) and wraps the generic one with a witness
 slot for correlation. The registry tags every command with the
-layer its answer comes from (\texttt{Layer::Value} or
+layer its result comes from (\texttt{Layer::Value} or
 \texttt{Layer::Node}); the calculator's entry refuses a pipeline
 that names a node command before it runs, as it refuses a head that
 is not bare.
@@ -1234,7 +1252,7 @@ hold this), so the rungs trade only latency and transfer:
     same
     four compose every other order a plan owes, through
     \texttt{quarb\_relational::order\_clause}: the plan's own
-    sort (\texttt{order\_first}: \texttt{(n IS NULL), n} for
+    sort (\texttt{order\_first}: \texttt{(t.n IS NULL), t.n} for
     \texttt{sort\_by(::n)}, a null key last and the ties left to
     the keys, as the engine's stable sort leaves them), the keys
     turned for a reverse (\texttt{order\_desc}), the least key of
@@ -1242,7 +1260,7 @@ hold this), so the rungs trade only latency and transfer:
     they first appear), and the \texttt{LIMIT} of a head slice
     after them. \texttt{top(k; ::n)} and \texttt{bottom} are that
     sort and that cut over the rows whose key is not null
-    (\texttt{WHERE n IS NOT NULL}), as the commands leave a null
+    (\texttt{WHERE t.n IS NOT NULL}), as the commands leave a null
     key out. A sort, a fold and a distinct count go by a numeric
     column only (\texttt{Pushdown::keyed\_by}): to the engine a
     text keys and orders as it is written, to \texttt{GROUP BY},
@@ -1284,11 +1302,23 @@ hold this), so the rungs trade only latency and transfer:
     (\texttt{column\_catalog}: a \texttt{ColumnFact} per column,
     its name, whether it is numeric, whether it is declared json,
     whether its text compares exactly) before using a plan, full or
-    partial, on SQLite, MySQL, PostgreSQL and DuckDB; an unmet
+    partial, on SQLite, MySQL, PostgreSQL, DuckDB, SQL Server and
+    Oracle; an unmet
     assumption scans, and \texttt{--diagnostics=info} names the
     column. A door with no catalog relies on the typed engine to
     reject a mixed comparison, and does not take a plan that
     compares two columns, which no engine rejects.
+    A column's type is not the whole of it: SQLite keeps a text
+    in a column of numeric affinity, and PostgreSQL, Oracle and
+    DuckDB keep a nan in a float, which each orders above every
+    number (its \texttt{>} holds of it, a descending order begins
+    with it, \texttt{MAX} answers it) where the engine's
+    comparison is false and its order and reducers pass over it.
+    A column the plan takes for a number is numeric only where
+    the table holds no such value in it, asked once a column
+    (SQLite's \texttt{holds\_text}; \texttt{column\_catalog\_asked}
+    on the three doors, one statement that an index on the column
+    answers at once: 25\,ms on a million rows without one).
     A count of the rows reads none of its input
     (\texttt{COUNT(*)} whatever was read before it), so its
     statement holds no column the query named and no database
@@ -1297,6 +1327,40 @@ hold this), so the rungs trade only latency and transfer:
     catalog lists every one; a name it does not list scans, where
     the engine tells of it (\texttt{UNKNOWN\_PROPERTY}). A door
     with no catalog takes the count as before.
+    A name is the scan's exactly (the review of 2026-12-17). A
+    database finds a table and a column whatever the case of the
+    name, a view or its own catalog's tables that the arbor does
+    not list, and on SQLite \texttt{rowid} on any table that has
+    one; the scan finds no such table and no such property. So a
+    plan keeps every column it writes
+    (\texttt{ColumnTypes::named}), the catalog is read for every
+    plan at a door that has one (\texttt{SqlSource::catalog\_of}),
+    a table has columns there only where the arbor lists it under
+    that spelling, and a name that is not listed scans
+    (\texttt{STATEMENT\_NOT\_PUSHED}).
+    A column of a plan's one table is written under the table's
+    name, \texttt{SELECT log.current\_date FROM log}, in a
+    statement and in a prefilter's condition
+    (\texttt{Exporter::own}). A bare word is the database's own
+    where it reads the word as a value that takes no parentheses
+    (\texttt{current\_date}, \texttt{user}, \texttt{sysdate}), and
+    a column of that name answered the clock; under the table's
+    name the word is the column, or the statement fails and the
+    query scans. A prefilter's condition takes the name as the
+    door's own fetch writes the table
+    (\texttt{quarb\_sql::TableQuoting}, \texttt{SqlSource::QUOTING}):
+    bare where the database reads the bare word as the quoted one,
+    in the fetch's quotes elsewhere (a table of PostgreSQL with a
+    capital in its name). Oracle's arbor lists a name the server
+    folded in lower case, a statement writes it bare, and the
+    server reads it back in capitals; a listed name that only
+    quotes can write (a reserved word, a name with a space, a name
+    stored with a small letter) is told before any statement is
+    made (\texttt{SqlSource::not\_written\_bare},
+    \texttt{NAME\_NOT\_PUSHED}). Over
+    a join each side is named as it always was. The export
+    (\texttt{quarb2sql}) prints its statement for a reader and
+    keeps the bare names.
     Text against a text literal is the engine's comparison of
     characters (case, accents and trailing spaces tell; an order is
     the order of UTF-8 bytes), written per dialect: as it stands on
@@ -1347,8 +1411,10 @@ hold this), so the rungs trade only latency and transfer:
     \texttt{STATEMENT\_NOT\_PUSHED}).
     What remains outside: a SQLite cell that violates its column's
     declared type; a column of DuckDB declared under a collation;
-    a \texttt{CHAR} of Oracle, compared without its padding; a
-    PostgreSQL column under a nondeterministic collation.
+    a PostgreSQL column under a nondeterministic collation. (A
+    \texttt{CHAR} of Oracle, which the server compares without its
+    padding, is no exact text in the door's catalog, and a text
+    set equal to one scans.)
     Measured: COUNT over 500k PostgreSQL rows, 2.57\,s scanned
     vs.\ 0.018\,s pushed.
   \item \textbf{Partial pushdown}
@@ -1359,10 +1425,29 @@ hold this), so the rungs trade only latency and transfer:
     set — the engine re-applies the pushed predicates, a no-op on
     pre-filtered rows, so there is no query rewriting. Gates:
     leading run only (a positional predicate before an expression
-    one sees unfiltered rows), a single \texttt{/table/*} branch
-    with no correlations, the table reached exactly once, no
-    crosslink/resolution axes, no \texttt{:}/\texttt{:::}
-    metadata (each would observe the filtering). Since the
+    one sees unfiltered rows), a single \texttt{/table/*} branch,
+    the table's name once among the steps. Beyond those the gate
+    states what it admits (the review of 2026-12-17), since the
+    table then holds the kept rows alone and the query runs again
+    over them: a step downward (a child, a descendant) or, where
+    steps are read by key, a crosslink; a path that begins on a
+    row of the query (the branch itself, a path in one of its
+    predicates, a read of a bound row) or with a child step by a
+    name; a field that does not tell a node's place
+    (\texttt{FIELDS\_OF\_PLACE}: \texttt{:index},
+    \texttt{:n-siblings}, \texttt{:id} and their kin answer among
+    the rows that were fetched). A sibling, parent or ancestor
+    step, a path from the root that begins with no name (a reduced
+    thread reads a relative path from the root too), a node read
+    by its id, a mark before the rows and \texttt{:::} metadata
+    are refused (\texttt{CONDITION\_NOT\_PUSHED}), and a new axis
+    or anchor is refused until it is admitted there
+    (\texttt{Exporter::partial}, \texttt{begins\_clear\_of}). A
+    trait on a step is a filter no statement writes: the one
+    reader of a path into a column (\texttt{plain\_steps}) and
+    the two steps of \texttt{/table/*} refuse it, in a whole plan
+    too, \texttt{<json>} alone on a column's own step excepted.
+    Since the
     JSON-column round (2026-07-31), refused predicates in the
     leading run degrade to \emph{superset prefilters} instead
     of aborting the plan: fixed-path JSON comparisons emit
@@ -1411,6 +1496,85 @@ hold this), so the rungs trade only latency and transfer:
     Measured: unpushable grouping over a 1\%-selective filter,
     2.31\,s vs.\ 0.081\,s; JSON numeric compare over 200k
     rows, 1.46\,s scanned vs.\ 0.25\,s prefiltered.
+    A \texttt{top} or \texttt{bottom} at the pipeline's head
+    that answers rows (\texttt{/t/* @| top(k; ::n)}, with
+    anything after it), and a sorted prefix there
+    (\texttt{@| sort\_by(::n) @| [..k]}), has no statement to
+    answer for it, and its table was read whole. Its rows are fetched alone
+    (\texttt{quarb\_sql::top\_rows\_pushdown}, qua's
+    \texttt{top\_rows\_prefilter}): the condition is the
+    table's key among the first $k$ keys by the command's order,
+    under the row step's conditions, in each dialect's words for
+    the first rows of a subquery (\texttt{top\_rows\_where};
+    MySQL reads the limit through a derived table), and the
+    engine's own \texttt{top} runs over the $k$ rows. Here a
+    superset will not do, since the first $k$ of more rows are
+    not the first $k$ of the query's: every condition of the
+    row step must be one the database takes exactly, and the
+    door must say that the scan reads the command's column as a
+    number, with the key the rows are named by
+    (\texttt{SqlSource::top\_rows\_key}: one key column, on
+    SQLite the row id; a decimal is read as its text on the
+    servers, which the command orders as a text, and has no key
+    there). A float that is nan is kept out of the order by the
+    database's own test, as the command passes over it; a sort
+    keeps a null key, last, and a nan before it after every
+    number, whichever way the numbers run, and its statement's
+    order says so. The
+    rows that come back are held to it once more
+    (\texttt{top\_rows\_ordered\_alike}), and the table is
+    read whole where a key among them is no number, which
+    changes no result. Measured on a million rows of
+    PostgreSQL: 5.04\,s and 2,574\,MB read whole, 0.11\,s and
+    136\,MB with the rows fetched alone.
+    A reference compared in a condition of the row step
+    (\texttt{[::fk-->::col = "x"]}) is a semi-join: the
+    comparison is written as one of the far table's column,
+    under a name of its own, inside the \texttt{EXISTS} that
+    joins the far key to the column that refers
+    (\texttt{Exporter::semi\_join}, \texttt{RefUse}). A row
+    whose reference is null or lands on no row fails every
+    comparison, the \texttt{!=} too, as in the engine, and a
+    negation, a negated ordering among them, stands outside the
+    \texttt{EXISTS}. The plan is written from the query and the
+    far table is the schema's to name, so the statement holds a
+    place for the far table and its key until the door's catalog
+    names them (\texttt{pushdown\_resolving},
+    \texttt{Pushdown::resolve\_refs};
+    \texttt{SqlSource::reference\_target}, by
+    \texttt{quarb\_relational::reference\_target}: the one
+    foreign key declared for the column). The two keys are held
+    to numbers, since the engine follows a reference by the
+    key's value and the statement joins as the database compares;
+    a reference by a text key, a chain of two, a reference with
+    no comparison and one inside arithmetic stay the engine's,
+    under \texttt{RESOLUTION\_NOT\_PUSHED} as before, with a
+    reason that names the column the catalog declares no such
+    key for, or says what a plan does follow. (The old reason,
+    that the targets are the schema's and the plan the query's,
+    is still the one the shown translation and a door with no
+    catalog give.) The prefilter takes the same
+    condition. Measured on PostgreSQL, a million rows referring
+    to a thousand, \texttt{[::user\_id-->::city = "city7"] @|
+    count}: 2.24\,s, 979\,MB and 79 statements, against
+    0.09\,s and 5 statements. Where the reference stays the
+    engine's, the step that holds the condition tells the
+    adapter of it for all the nodes it is about to judge
+    (\texttt{reference\_starts}, \texttt{prefetch\_hint}),
+    and the far rows come in one keyed statement where they
+    came a key at a time.
+    A cut of the first or the last rows after conditions is
+    fetched the same way (\texttt{/t/*[cond] @| [..k]},
+    \texttt{@| first(k)}, the step's own
+    \texttt{[cond][..k]}, and \texttt{[-k..]}, \texttt{last}):
+    the conditions went ahead with no limit, and every row they
+    keep was read for the $k$ the query takes (50,000 for 5).
+    Its condition orders by the key alone
+    (\texttt{head\_rows\_where}), which is the table's order
+    whatever the key's type, so no column is held to a number;
+    the conditions must be exact as for a \texttt{top}. A cut
+    with no condition before it is the engine's to ask a prefix
+    for, as before.
   \item \textbf{Lazy scan}: catalog-eager, rows-lazy per table
     (Section on \texttt{quarb-relational}); correct for
     everything, always the fallback.
@@ -1495,9 +1659,9 @@ root-anchored sequence of steps, each an axis followed by a name:
     \texttt{expand\_group}: one brace, no floor, a rule other than
     \texttt{min}, one-step alternatives that record nothing, a
     guard that reads the node alone) and ends at the first total
-    past the answer's; any other form runs the exact walk and keeps
+    past the result's; any other form runs the exact walk and keeps
     its lightest survivors. A walk cut at the quantifier bound below
-    the answer's total refuses \\
+    the result's total refuses \\
 \texttt{| upper}, \texttt{@| count}, \texttt{| .n}, \texttt{| \$.n}
   & \live per-capsa transform, whole-context aggregation, register
     push and recall \\
@@ -1829,7 +1993,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     \texttt{row\_fold\_command} partitions the table's rows in the
     order their keys are first met, runs the command over each
     partition as over a table without the key's columns
-    (\texttt{Table::take\_part}) and binds the answers under the
+    (\texttt{Table::take\_part}) and binds the results under the
     key (\texttt{FoldAnswer}: a record a row, a table its rows,
     one value a column named by
     \texttt{row\_fold\_value\_name}). The windowed read is
@@ -1999,10 +2163,18 @@ root-anchored sequence of steps, each an axis followed by a name:
     (\texttt{value/yaml.rs}, behind \texttt{decode-formats}), in
     place of three routes: a serde visitor into the JSON value
     with each key named by the text it is written as, a tag of
-    the file's own dropped, the merge keys applied after (AS237,
-    \texttt{merge\_keys}, a source applying its own first: an
-    alias is a copy of what its anchor was written as), a stream
-    the list of its documents. A key written twice in one mapping
+    the file's own dropped, the merge keys applied (AS237), a
+    stream the list of its documents. The merge is the reading's,
+    mapping by mapping when a mapping's own keys are all read
+    (\texttt{Node::visit\_map}, the value under the key held in
+    \texttt{merge}), so a source's own merge is applied when the
+    source is read. A merge key is the plain scalar \texttt{<<}
+    and the same text in quotes names a member (the review of
+    2026-12-17, values B5). The parser hands a key's text with no
+    word of how it is written. It lends the text from the source
+    where it can, always so for a plain scalar of one line, and
+    \texttt{Met::plain\_in\_source} looks at the source on either
+    side of what was lent. A key written twice in one mapping
     refuses the file (AS245, \texttt{Failure::Twice}, the key, the
     mapping's path and its first line): the parser hands a key as
     its text or as its type and never both, so keys that resolve
@@ -2011,11 +2183,28 @@ root-anchored sequence of steps, each an axis followed by a name:
     type says whether they are one key to YAML, \texttt{0x1F}
     beside \texttt{31}, or two under one name, a text beside the
     number it spells (refused in its own words, AS247 awaited). A
-    file with a key that is a list or a mapping goes to the
-    parser's own value as before. \texttt{decode(yaml)} reads
-    through it, and \texttt{quarb\_yaml::front\_matter} raises
-    \texttt{YAML\_HEADER\_UNREAD} for a header that writes a key
-    twice (AS246). The CBOR reader refuses a map with two keys of
+    key that is a list or a mapping is no text the parser hands,
+    and the first pass ends on it: a pass over the keys alone
+    (\texttt{Keys::Kinds}) finds which keys those are
+    (\texttt{Met::structures}, each by its mapping's ordinal and
+    its own among that mapping's keys), and the reading by names
+    is made again with each of them named as YAML writes it
+    (\texttt{Met::readings} holds the order of the passes). Such
+    a file went to the parser's own value, which spelled every key
+    by its type and kept the last of two keys of one name (values
+    W3, R3). One reading builds either of two models
+    (\texttt{Model}): the JSON value, and the parser's own value
+    for a text's header (\texttt{quarb::yaml::single}), which
+    keeps a float that is no finite number. \texttt{decode(yaml)}
+    reads through \texttt{document}, and
+    \texttt{quarb\_yaml::front\_matter} through \texttt{single}
+    (adapters W1: the header had the parser's own value for its
+    reader, a key named by its type and a merge key left a key),
+    raising \texttt{YAML\_HEADER\_UNREAD} for a header that
+    writes a key twice (AS246) or two keys of one name (AS247).
+    Tests: \texttt{qua/tests/yaml\_one\_reader.rs}, the module's
+    own, \texttt{quarb-yaml/tests/front\_matter.rs}. The CBOR
+    reader refuses a map with two keys of
     one name, the same data item twice (AS248) or two different
     items that are named alike (AS247), by one walk of the decoded
     value before the nodes are built
@@ -2176,7 +2365,8 @@ root-anchored sequence of steps, each an axis followed by a name:
     the run's own: \texttt{Provenance::source} is the mount's NAME,
     which \texttt{quarb-mount} answers for every node beneath it
     whatever an adapter says (none at the apex; a node a model
-    elevates keeps its derivation, \texttt{derivation\_source}), and
+    elevates answers the sources of the value it was made from
+    since 0.80, \texttt{elevated\_from}), and
     the path is the locator path (\texttt{locator\_path} in
     \texttt{graph/identity.rs}): a step a node, the name written as
     a query writes it (\texttt{written\_name}), \texttt{[k]} where
@@ -2195,8 +2385,35 @@ root-anchored sequence of steps, each an axis followed by a name:
     source (a kaiv line, a stored page's address) is
     \texttt{Provenance::claim}, which the kaiv export declares and
     no key reads yet. A node has one entry
-    (\texttt{ProvenanceList::own}), and the provenance string is
-    \texttt{?LOCATOR@instant\#dpid} (\texttt{Provenance::canonical}).
+    (\texttt{ProvenanceList::own}), and the provenance string is its
+    parts, each after its mark (\texttt{Provenance::canonical}, from
+    0.80): \texttt{?} and the place, the source's name, a colon and
+    the path under the source, \texttt{@} the instant, \texttt{\#}
+    the identifier, and \texttt{*}, \texttt{**}, \texttt{***} the
+    node, the ancestry and the subtree digest, a part the entry does
+    not hold absent with its mark. A list has one \texttt{?}, before
+    its first entry. Until 0.80 it was
+    \texttt{?LOCATOR@instant\#dpid}, the place being the node's
+    locator in the run's arbor. \texttt{Provenance::read\_list} reads
+    a string back (\texttt{decode(provenance)}). A source mounted
+    alone has a name in a provenance all the same: the host says it
+    (\texttt{Run::apex\_source}, made by
+    \texttt{target::source\_name}: the default name, \texttt{stdin},
+    or seven characters of the SHA-256 of the mount string), and it
+    is filled in where an entry is handed to a reader
+    (\texttt{reader\_source}), never in
+    \texttt{resolved\_provenance}, so a printed locator stays the
+    arbor's path. A digest of a node (\texttt{graph/digest.rs}) is
+    64 hexadecimal characters with no word before them, inside the
+    texts that are hashed too, and an entry bears one only where the
+    run asks for it (\texttt{Run::entry\_digests}, the tool's
+    \texttt{--node-digest}, \texttt{--ancestry-digest},
+    \texttt{--subtree-digest}, and the session's settings of those
+    names): a run that asks for a digest and for no provenance has a
+    provenance layer of digests (\texttt{Layer::digests\_alone}).
+    An entry that stands for many keeps its count there, and its
+    path is what its data points' paths share, taken when the entry
+    is read (\texttt{shared\_path}).
     (``The provenance string'' is the user's term of 2026-12-09
     for what \texttt{:provenance} answers and \texttt{--prov}
     prints under a value. It was ``the line'' until then.)
@@ -2268,7 +2485,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     The provenance layer (\texttt{graph/layer.rs}, rulings D26 to
     D29) is made from the traced door's results.
     \texttt{provenance\_layer} answers for a result a
-    \texttt{Layer}, the lists of entries in the answer's shape: a
+    \texttt{Layer}, the lists of entries in the result's shape: a
     record has one for each field, a list one for each item, a table
     whose cells were each read one for each cell, and a scalar and a
     value that a command computed as a whole have one list.
@@ -2342,13 +2559,36 @@ root-anchored sequence of steps, each an axis followed by a name:
     target wrote it (AS112, AS126). The syntax level and the kaiv adapter
     print \texttt{locator\_path} as every mount does (AS113,
     AS114). In the line a name that holds one of the line's own
-    marks, \texttt{@}, \texttt{\#}, \texttt{;} or \texttt{×}, is
+    marks, \texttt{:}, \texttt{@}, \texttt{\#}, \texttt{*},
+    \texttt{;} or \texttt{×}, is
     written in quotes (\texttt{in\_line} in
     \texttt{Provenance::canonical}, AS125), so a mark outside
     quotes is the line's. The path and the printed locator go by
     the parser's rule alone. An adapter's \texttt{locator} is
     \texttt{locator\_path} of the node, so the print, the line and
-    a reference held in a value are one by construction; what a
+    a reference held in a value are one by construction. (Eight
+    writers of their own stood until 0.80, in HTML, XML whole and
+    streamed, the maildir, CSV, the lines reading, the archive and
+    metatheca, and printed a tag or a file's name bare, an ordinal
+    on a lone row, two entries of one name as one path: the review
+    of 2026-12-17, the adapters' W2.) Outside a run
+    \texttt{locator\_path} lists a parent's children for every
+    node it is asked about, so an adapter over a document held in
+    memory holds a \texttt{SiblingOrdinals} of its own and answers
+    \texttt{locator\_path\_held}: 60,000 siblings printed in eleven
+    seconds without it. A reader that holds no nodes writes the
+    same text from what it has, a CSV row and a line from their
+    number and the file's count, a streamed XML child from its tag
+    and its ordinal among the children of that tag
+    (\texttt{XmlStream::nth}). The document a step grafts from a
+    named property is located through its node,
+    \texttt{/row[1]/meta!/geo/city} and the root
+    \texttt{/row[1]/meta}, by one writer for the print and the path
+    (\texttt{ComposeAdapter::property\_path}).
+    \texttt{every\_adapter\_prints\_the\_path}
+    (\texttt{qua/tests/printed\_locator.rs}) holds each node's
+    print against \texttt{:path} and reads each printed line back
+    as a query. What a
     source knows of a node beside its path is a key's to answer
     (LDAP's \texttt{:::dn}, a document store's \texttt{:::path} of
     the names as the source has them). The identifier a source
@@ -2362,10 +2602,23 @@ root-anchored sequence of steps, each an axis followed by a name:
     \texttt{\_rid}, an \texttt{id} being one of a partition); an
     LDAP entry its names below the base; a graph store's node the
     store's internal id (Neo4j the whole \texttt{elementId});
-    an object its key below the mounted prefix; a mail its
-    \texttt{Message-ID} or, over IMAP, its UID; a log entry the id
-    the service gives it. What stands inside a record answers the
-    record's. An adapter that knows a
+    an object its key below the mounted prefix; a mail the name
+    its store gives it (L18, from 0.80): in a Maildir the name of
+    the message's file without the flags written after it, over
+    IMAP the UID, the mailbox a step before it where the mount
+    holds more than one, and none for a message of an mbox file,
+    which gives its messages no names (a Maildir and an mbox
+    answered the \texttt{Message-ID}, which two copies of one
+    message share); a log entry the id
+    the service gives it. From 0.80 every identifier has one form
+    (L123): steps parted by \texttt{/}, each written by
+    \texttt{quarb::step\_name}, in quotes where a bare step does not
+    spell it, and a text that the source keeps whole is one step:
+    Neo4j's \texttt{"4:abc:12"}, a SPARQL resource's IRI, a Redis
+    key, an LDAP entry's names below the base, a forge's reference
+    (\texttt{"ada/boiler\#3"}). So an identifier reads back from a
+    provenance string as \texttt{:dpid} answers it. What stands
+    inside a record answers the record's. An adapter that knows a
     place the names do not give says it in
     \texttt{Provenance::path}: the log adapters, whose entries are
     all named \texttt{entry}, say \texttt{/entry[3]}, and
@@ -2394,7 +2647,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     name with \texttt{.prov} before its extension
     (\texttt{prov\_beside}) or under the name \texttt{--prov=FILE}
     gives, the entries in a \texttt{.json} file and the lines in a
-    SQLite table of the answer's name and columns, with the sidecar
+    SQLite table of the result's name and columns, with the sidecar
     beside the layer. What stands in the way of either file is
     asked before anything is written (\texttt{save\_taken}), and a
     save of files has no layer yet. Tests:
@@ -2439,7 +2692,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     pushes --- \texttt{| .:pr} and \texttt{| .:\%} do
     (\texttt{Command::Attach} with \texttt{name: None} attaches
     every regula the fields push filed). New trait method
-    \texttt{AstAdapter::edge\_rows} (default \texttt{link\_rows}; in
+    \texttt{ArborAdapter::edge\_rows} (default \texttt{link\_rows}; in
     the forwarding macro): the edges \texttt{edges} collects, which
     the web level reports page to page where a fragment link lands
     navigation on a section. The bare \texttt{@| pagerank} table of
@@ -2460,10 +2713,10 @@ root-anchored sequence of steps, each an axis followed by a name:
     predecessor of smaller index on a tie. The cost: before a
     library command computes, \texttt{Host::graph\_size} counts the
     induced subgraph and the sum (the product for betweenness)
-    against the graph bound (\texttt{AstAdapter::graph\_bound},
+    against the graph bound (\texttt{ArborAdapter::graph\_bound},
     ten million; \texttt{Run::graph\_bound} /
     \texttt{qua --graph-bound}), refusing as \texttt{GRAPH\_BOUND}.
-    The declared graph: \texttt{AstAdapter::graph\_declarations}
+    The declared graph: \texttt{ArborAdapter::graph\_declarations}
     (quarb-model's \texttt{graph} statements, \texttt{GraphDecl}; the
     web level's own \texttt{//page(->link) \{ pagerank; \}}),
     \texttt{graph\_measure} (the source's answer, \texttt{None}
@@ -2524,7 +2777,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     numbers the parts by first appearance, a null its own part, and
     \texttt{Host::graph\_reduce} answers one float for the context.
     The inventory carries the four rows (lang 4a1b01db) \\
-\texttt{AstAdapter::may\_hold\_below}
+\texttt{ArborAdapter::may\_hold\_below}
   & \live a pruning hint for the deep walk (2026-11-01, cost only):
     whether a walk for a name and trait set may still find a match
     below a node, true by default; the engine's
@@ -2657,7 +2910,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     a list of texts the same way (\texttt{clean\_text}). The column
     names ride unevaluated, as \texttt{autocast}'s do. Tests:
     \texttt{qua/tests/document\_tables.rs}. \\
-\texttt{AstAdapter::surface}; \texttt{UNKNOWN\_LABEL}, \texttt{UNKNOWN\_PROPERTY}
+\texttt{ArborAdapter::surface}; \texttt{UNKNOWN\_LABEL}, \texttt{UNKNOWN\_PROPERTY}
   & \live a name the surface a source declares lacks is told (the
     user's ruling of 2026-11-10: a misspelled label or property was
     silent). An adapter that declares every property its members
@@ -2710,7 +2963,46 @@ root-anchored sequence of steps, each an axis followed by a name:
     (\texttt{unknown\_label\_among}): a container that bears the
     label the way asked answers for all of it. No answer changes.
     Tests: \texttt{qua/tests/surface.rs} \\
-\texttt{AstAdapter::not\_in\_notation}, \texttt{graft\_node},
+\texttt{ArborAdapter::declared\_children}; \texttt{UNKNOWN\_TABLE}
+  & \live a child step that names a table a database has not, or a
+    sheet a workbook has not, is told (the user's ruling of
+    2026-12-22, ``L105: agreed, (a) - warning'':
+    \texttt{/books/* @| count} over a database whose table is
+    \texttt{book} answered 0 in silence). Where the children of a
+    node are a whole, closed list, the adapter says so for that
+    node: \texttt{declared\_children(node)} answers
+    \texttt{DeclaredChildren \{ one, many, names \}}, the word for
+    one child and for several (\texttt{table}, \texttt{tables}) and
+    every name. quarb-relational answers for its root, the tables
+    of the catalog, which is read whole at the open, and so for
+    every database that goes through it; quarb-xlsx answers the
+    same list in its own words (\texttt{sheet}, \texttt{sheets});
+    the mount forwards to the source that holds the node, so a
+    database's root under a name declares its tables and the root
+    of the mounts declares none (its sources are
+    \texttt{mount\_names}); compose forwards to the adapter that
+    owns the node, a leaf that holds a grafted document standing
+    for the document's root; the model and the reflection forward
+    for the base's and the data's own nodes, their own nodes
+    declaring none; the forwarding macro to its inner one. The
+    default is \texttt{None}, a node whose children are data: a
+    key that a document lacks and a row that a table lacks are
+    ordinary answers. One place asks, the child step
+    (\texttt{steps::apply\_step}, which every walk goes through,
+    the counted one too): a literal name under which no child
+    stands calls \texttt{steps::unknown\_child}, which asks the
+    adapter for the node, then, once a node and name
+    (\texttt{ambient::surface\_asked}, under a key no property
+    has), asks the name again by itself, a plan's result being
+    empty too where its tests left nothing of a child that
+    stands, and warns with the step's path and the names there,
+    the nearest first where they are many
+    (\texttt{surface\_names}). A wildcard, a pattern and a
+    descendant step name nothing and ask nothing; a table that is
+    there and has no rows is no miss. A warning, so the exit
+    stays 0 and no result changes. Tests:
+    \texttt{qua/tests/unknown\_table.rs} \\
+\texttt{ArborAdapter::not\_in\_notation}, \texttt{graft\_node},
   \texttt{graft\_property}; \texttt{NOT\_IN\_NOTATION}
   & \live a notation the query asserts reads what it names and tells
     what it cannot (the user's rulings of 2026-11-29). A step that
@@ -2729,7 +3021,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     provenance), so a CSV's cell is reached by its column.
     \texttt{graft\_node(node, operand)} is the command's on a thread
     that stands on a node: a leaf grafts where it lies under a
-    notation's name, or what it declares, and the answer is the
+    notation's name, or what it declares, and the result is the
     node; any other operand reads the leaf's text as
     \texttt{graft\_text} reads a topic's. \texttt{graft\_text}
     answers \texttt{GraftRefusal}: \texttt{NotWritten \{ notation,
@@ -2744,7 +3036,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     macro, the mount and the model's two wrappers forward the three
     methods; the model's trait test asks the base for a trait it
     does not list. Tests: \texttt{qua/tests/notation\_asserted.rs} \\
-\texttt{AstAdapter::judged\_by\_the\_run}; \texttt{UNKNOWN\_PROPERTY}
+\texttt{ArborAdapter::judged\_by\_the\_run}; \texttt{UNKNOWN\_PROPERTY}
   & \live a source that declares nothing is judged by the run (the
     user's ruling of 2026-11-25: a mistyped property on a schemaless
     document printed its nulls and nothing else, where a CSV names
@@ -2804,7 +3096,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     \texttt{qua/tests/unbound.rs}. \\
 \texttt{UNBOUND\_CAPTURE}, \texttt{NOT\_A\_NODE}
   & \live two warnings of 0.78 (rulings 2026-12-07, AS146 and
-    AS149), neither of which moves an answer. A capture read on a
+    AS149), neither of which moves a result. A capture read on a
     thread that holds no match answers null and is tallied under
     the capture as written (\texttt{ambient::unbound\_capture},
     from the two arms of \texttt{eval\_operand} that read
@@ -2834,22 +3126,33 @@ root-anchored sequence of steps, each an axis followed by a name:
     and the run knew a head by that shape. \texttt{run\_query\_caps}
     opens the thread unplaced with \texttt{GraphExt::head}, which a
     navigation, a reduction and a re-seating end, each making the
-    attachment anew. Two things tell it from a reduction's thread
+    attachment anew. One thing tells it from a reduction's thread
     (\texttt{Host::at\_head}): a path with no anchor goes on from
-    the root without \texttt{NAVIGATION\_RESTARTED}, and a read of
+    the root without \texttt{NAVIGATION\_RESTARTED}. A read of
     the thread's node is tallied for \texttt{NOT\_A\_NODE}
-    (\texttt{ambient::read\_off\_node}), from the three places a
-    relative read finds no node (\texttt{told\_at\_head} in
+    (\texttt{ambient::read\_off\_node}) on both, with what the
+    thread stands after (\texttt{ambient::OffNode}, which
+    \texttt{Host::off\_node} answers), from the three places a
+    relative read finds no node (\texttt{told\_off\_node} in
     \texttt{graph/host.rs}, a cold call inside the branch that has
-    already answered nothing, so a thread on a node pays nothing)
+    already answered nothing, so a thread on a node pays nothing),
+    from the plural read of the peers' nodes
     and from the two arms that read a core field
     (\texttt{core\_field\_here}, asked only of a read that
-    answered null). A reduction's thread answers null in silence, as
-    before. The printer writes \texttt{= expr} by the mark. The
-    calculator's host answers
-    \texttt{at\_head} for every thread. A head whose expression is
+    answered null). A reduction's thread answered null in silence
+    until 0.80 (the user's ruling of 2026-12-23, IM16: ``agreed,
+    warn''): its line says ``after a reduction'' where the head's
+    says ``after an expression head''. In a run that has no source
+    the head's line is every such thread's, a reduction's among
+    them (\texttt{standing\_off}), as the calculator's is. A
+    neighbour that is not there (\texttt{GraphExt.absent}) is
+    read in silence still. The printer writes \texttt{= expr} by
+    the mark. The calculator's host answers
+    \texttt{at\_head} for every thread, and the head for
+    \texttt{off\_node}. A head whose expression is
     left out, \texttt{= .f(0) | \ldots}, opens the root's thread
-    (AS169 is open). Tests: \texttt{qua/tests/head\_on\_no\_node.rs}. \\
+    (AS169 is open). Tests: \texttt{qua/tests/head\_on\_no\_node.rs},
+    \texttt{qua/tests/not\_a\_node\_after\_a\_reduction.rs}. \\
 \texttt{Token::SlashSpace}
   & \live the division's slash (0.79; ruling AS174 of 2026-12-08,
     ``a slash followed by white space after a value is div'',
@@ -3032,7 +3335,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     projection among its items keeps the one its shape was
     written in, \texttt{v:(\%(n = count))}: bare, each would read
     back in head position. The faults of the printer were found by
-    running each canonical text and comparing the answers
+    running each canonical text and comparing the results
     (\texttt{scripts/roundtrip.py}): do that again when a reading
     moves. Until 0.79 a call in a
     field took its first item for its input whatever their number
@@ -3217,27 +3520,59 @@ root-anchored sequence of steps, each an axis followed by a name:
     as quai (\texttt{mounting::read\_again\_info}, one text for
     every host). Tests: \texttt{quai/tests/mount\_line.rs}, the
     session's own in \texttt{quai-wasm}. \\
+\texttt{Lowering}; where a mark stands
+  & \live one home for the block a mark of a text is filed on, the
+    part of it the mark stands in and the text its place is read in
+    (the review of 2026-12-17, text R1 and R2, closing B4 to
+    B11). \texttt{TextModel::build} is a loop over
+    \texttt{Lowering::block}: the state that was nineteen locals
+    of one function is the type's fields, \texttt{fold} moves a
+    place from the text as handed to the text as folded, and
+    \texttt{measured} names the text a mark of a host is measured
+    in (the part \texttt{Block::AtPart} named, a section's lemma,
+    else the block's text), for a span, inline code, a hidden
+    span, a milestone, a callout and a reference alike. A new kind
+    of mark asks the two and writes neither. \texttt{Block::AtCell}
+    for a cell that is no node makes the row the home, with no
+    place. The producers keep one path each for what a stretch of
+    text met: quarb-text-html's run of bare text holds
+    \texttt{Note}s as a block's flow does and \texttt{flush}
+    emits them through \texttt{emit\_notes} (\texttt{Met} is
+    gone); quarb-text-latex's five counters are
+    \texttt{Counters}, handed to an argument's scanner and taken
+    back by \texttt{Lower::held\_scan}, which the heading, the
+    note's body, a line of verse and the argument of any other
+    command (\texttt{Lower::unwrapped}) all call; quarb-text-koine
+    files the marks of a line of nothing (a callout closes the
+    line before it, said to the lowering by an empty
+    \texttt{Block::Text} after \texttt{Block::AtLine}; a
+    milestone waits for the next line) and sets \texttt{carry}
+    aside while a note's body is read. Tests:
+    \texttt{qua/tests/text\_marks.rs}. The check that the
+    lowering's move changed nothing else: every node, property,
+    edge and print of 1200 targets (300 files under four readings)
+    before and after. \\
 \texttt{Block::Code}; a link wherever it stands
   & \live inline code and links in the text readings and their
     writers (the user's rulings of 2026-12-08, AS152, AS155 and
     AS157; the Readings, draft 26). \texttt{Block::Code} is the
     stretch of the block's text the source sets as code, at byte
     offsets into the text as handed: the lowering folds its two
-    ends through \texttt{flow\_raw} as it folds a reference's
+    ends (\texttt{Lowering::fold}) as it folds a reference's
     place and makes a \texttt{Kind::Span} named \texttt{code},
-    measured in the part its marks stand in (a heading's text is
-    its section's lemma). \texttt{mark\_outside\_spans} puts it
+    measured in the part its marks stand in
+    (\texttt{Lowering::measured}: a heading's text is its
+    section's lemma). \texttt{mark\_outside\_spans} puts it
     outside the tree, so no tree and no count of nodes moves for
     it. quarb-text-html marks \texttt{code} in
     \texttt{text\_and\_notes\_in} (the walk's stack holds the
     element's end) and keeps a link in a run of bare text
-    (\texttt{Met}, filed by \texttt{flush}), in a cell
+    (the run's \texttt{Note}s, filed by \texttt{flush}), in a cell
     (\texttt{cell\_notes}, the place folded) and in a term
     (\texttt{dl\_groups}, emitted after the item's opening under
     \texttt{Block::AtPart}). A verbatim block and a table's title
-    keep their callouts alone (\texttt{callouts\_of}). A callout
-    or an id under inline markup of a bare run is not read, as
-    before. quarb-text-markdown marks \texttt{Event::Code} and no
+    keep their callouts alone (\texttt{callouts\_of}).
+    quarb-text-markdown marks \texttt{Event::Code} and no
     longer takes the place off a body cell's reference. The writers
     (\texttt{graph/koine.rs}): \texttt{code\_spans} finds a
     block's spans by what leads to it as a \texttt{start}, to the
@@ -3254,9 +3589,10 @@ root-anchored sequence of steps, each an axis followed by a name:
     the text (found on 14 pages of the site, 2026-12-08). A
     table's cell is
     written by \texttt{Ctx::flow} from
-    its node, which the reading's grid names beside each text
-    (\texttt{TableGrid::nodes}, answered under the internal key
-    \texttt{TABLE\_GRID}), and a header cell's link, the table's
+    its node, which the reading names by its way down from the
+    table (answered under the internal key
+    \texttt{TABLE\_CELLS} and walked by
+    \texttt{koine::grid\_nodes}), and a header cell's link, the table's
     own, in the first header cell that holds its words. Tests:
     \texttt{qua/tests/inline\_code\_and\_links.rs}, and the page
     written and read back in
@@ -3280,7 +3616,11 @@ root-anchored sequence of steps, each an axis followed by a name:
     a def's splice and at the close of the outermost quarq literal
     (\texttt{freshen\_private}; a nested literal shares the outer's
     number), only where the tokens hold one (\texttt{private\_seen},
-    \texttt{Def::private}). A quarq literal keeps its written
+    \texttt{Def::private}). At a splice the body is named before
+    its arguments are substituted, so a name an argument brings is
+    the caller's and waits for the caller's own splice: named
+    after, a caller's \texttt{\$.\&t} took the callee's number (the
+    review of 2026-12-17, syntax B1). A quarq literal keeps its written
     spelling as its source, so the value prints as written and reads
     back; \texttt{--expand} shows an expansion's fresh names.
     Refused in a query's bare text (\texttt{refuse\_private\_outside})
@@ -3289,7 +3629,24 @@ root-anchored sequence of steps, each an axis followed by a name:
     name, the name as written (\texttt{ast::written\_private});
     vocabulary 6, with the splice kind's \texttt{as}. The renaming
     walk carries a mark's read with its binder
-    (\texttt{rename\_anchor}). Tests:
+    (\texttt{rename\_anchor}). It names every variant of an
+    operand, an anchor, an argument and a bracket
+    (\texttt{rename\_in\_operand}, \texttt{rename\_in\_predicate}),
+    as the walk for a leftover parameter does, so one added to the
+    tree does not compile until the renamer has placed it: a
+    table's cells and a record array's fell into the wildcard the
+    match ended in, and a binder read there kept its written name
+    (B8). What a read's name is made of has one home in the lexer
+    (\texttt{is\_regula\_name\_char}, \texttt{opens\_regula\_name},
+    \texttt{is\_regula\_name}), for \texttt{\$.name},
+    \texttt{:.name} and the braces (\texttt{reg\_ref}, the two
+    \texttt{Capsa} readers, \texttt{hole\_source}): each reads the
+    private sigil and the middle dot of a fresh name, so what
+    \texttt{--expand} prints reads back (B2, B9). A string's bare
+    \texttt{\$.name} keeps its narrower rule
+    (\texttt{bare\_expansion}: the middle dot after it is the
+    text's, and the printer writes a fresh name in braces), and a
+    fold's selector its own test, pending IM51. Tests:
     \texttt{qua/tests/private\_binder.rs},
     \texttt{quarb/tests/vocabulary.rs}. \\
 \texttt{agreed\_keys}; \texttt{INDEX\_CAST}, \texttt{TRANSPOSE\_CAST}
@@ -3502,7 +3859,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     over grams answered base kilograms as bare numbers): a sample of
     quantities of one dimension — the stream a Python library command
     receives, a list or a one-column table — computes on the
-    magnitudes in the FIRST value's written unit, and the answer wears
+    magnitudes in the FIRST value's written unit, and the result takes
     the unit again by the field's (or the command's) name: the moments
     that carry it (\texttt{mean}, \texttt{min}, \texttt{max}, \texttt{median},
     \texttt{std}, \texttt{sem}, the quantiles, a sum) in the unit, a
@@ -3514,7 +3871,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     convert first''). One place for every Python library: the glue
     (\texttt{PyGlue::call}) and the reflective road
     (\texttt{Reflective::call}) lift the sample through
-    \texttt{dress::lift} before Python sees it and dress the answer
+    \texttt{dress::lift} before Python sees it and dress the result
     through \texttt{Dress::apply}; a sample of bare numbers crosses
     untouched. Tests: the scipy crate's
     \texttt{a\_quantity\_sample\_answers\_in\_its\_written\_unit}. \\
@@ -3537,7 +3894,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     cell is its literal text. \texttt{rich::css()} is the one
     stylesheet (\texttt{TABLE\_CSS} with the \texttt{.index}/\texttt{.type}
     rules and the diagnostics block's), \texttt{rich::diagnostics\_html}
-    the block under an answer (warnings as lines, infos behind a
+    the block under a result (warnings as lines, infos behind a
     \texttt{<details>}), \texttt{rich::document} the three together for an
     export. The one-cell bug: \texttt{table\_rows\_of} expands a TABLE
     value among the rendered values into its rows'
@@ -3608,7 +3965,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     \texttt{<dir>} row answers \texttt{::name}, and a page reference
     held in a value prints its arbor path (a root-only provenance
     path falls back to the name path) \\
-\texttt{AstAdapter::property\_withheld}, \texttt{withheld\_properties}, \texttt{nodes\_withheld}; \texttt{OMITTED}
+\texttt{ArborAdapter::property\_withheld}, \texttt{withheld\_properties}, \texttt{nodes\_withheld}; \texttt{OMITTED}
   & \live omitted data (2026-11-01; spec: omitted data, draft.192):
     data a source withholds from the caller. Three hooks, all
     defaulting to silence: \texttt{property\_withheld(node, name)}
@@ -3644,7 +4001,7 @@ root-anchored sequence of steps, each an axis followed by a name:
 \texttt{((!7))}, \texttt{((!\$.v:\%origin:id))}
   & \live the node-id anchor (2026-09-07): \texttt{Anchor::Id} takes
     an expression; a number, a \texttt{\%origin} record (by
-    \texttt{id}), a list forks. \texttt{AstAdapter::has\_node}
+    \texttt{id}), a list forks. \texttt{ArborAdapter::has\_node}
     guards it (default: probe parent/name under
     \texttt{catch\_unwind}, since most adapters index a Vec by
     id). Ids must be deterministic across runs --- minted from the
@@ -3757,7 +4114,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     one value into several (\texttt{man::always\_spreads}: every
     signature of its inventory row answers with the ellipsis) is
     stood as the one item of a list literal by
-    \texttt{spread\_as\_list}, so its answer under a bracket is the
+    \texttt{spread\_as\_list}, so its result under a bracket is the
     list of what it spread, of one item too. After \texttt{@|} the
     bracket is taken on a command that answers one value
     (\texttt{reduces\_to\_one\_value}, from the inventory's typed
@@ -3826,7 +4183,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     once per stage when the run ends, with the count, the first
     node's path (\texttt{:name-path}) and the projection to write
     before it. Three hooks: \texttt{func\_command}, for a command
-    that answers from a value and has no answer of its own to null
+    that answers from a value and has no result of its own to null
     (\texttt{reads\_a\_value}, from the registry's layer and
     \texttt{OnNull}) where it answered null or no thread, and for a
     reducer of values after a plain pipe; \texttt{expr\_command\_at},
@@ -3888,8 +4245,14 @@ Section~\ref{sec:planned} falls into this category today.
 An \emph{adapter} maps a data source onto the Quarb arbor model\,---\,a
 tree backbone whose edges carry \emph{names}, enriched with
 non-hierarchical crosslinks. The engine drives all navigation through
-the \texttt{AstAdapter} trait, so this trait \emph{is} the contract
-between the language and the world.
+the \texttt{ArborAdapter} trait, so this trait \emph{is} the contract
+between the language and the world. (Until 0.80 the trait was
+\texttt{AstAdapter} and its forwarding macro
+\texttt{forward\_ast\_adapter!}, names from the engine's first
+year, when the arbor was a syntax tree. Both old names stay for one
+release: \texttt{quarb::AstAdapter} is a re-export of the trait, so
+an adapter written against it compiles as it is, and the old macro
+forwards to the new one and is told as deprecated where it is used.)
 
 One clause of that contract concerns the values an adapter mints
 (spec: adapter responsibilities, draft 155): a property that
@@ -3924,7 +4287,7 @@ from \texttt{quarb/src/graph/adapter.rs}:
 /// adapter that produced it.
 pub struct NodeId(pub u64);
 
-pub trait AstAdapter {
+pub trait ArborAdapter {
     /// The root node -- the initial navigation context.
     fn root(&self) -> NodeId;
 
@@ -4127,6 +4490,32 @@ pub trait AstAdapter {
     /// name none carries is told (UNKNOWN_SOURCE). `None` for a
     /// source of its own, an apex mount.
     fn mount_names(&self) -> Option<Vec<String>> { None }
+    /// How the children of `node` stand in the source's own model
+    /// (`ChildrenStand`), two facts that are the reader's to say:
+    /// whether the source orders them, and whether it names them.
+    /// `Elements` are ordered and named, `Items` ordered and not
+    /// named, `Members` named and not ordered, `Unordered` neither;
+    /// `Sources` is the root of an arbor of named mounts, whose
+    /// children stand as unordered ones and whose chains begin
+    /// beneath it. A subtree digest is taken by it. `None` says
+    /// nothing, and the engine reads the node's traits: `list` is
+    /// `Items`, no trait `Members`, any other `Elements`
+    /// (`ChildrenStand::of_traits`). A layer over another adapter
+    /// answers for the adapter that owns the node. Members of one
+    /// name stand by their digests. A child whose name is its
+    /// store's own handle on it, or the reader's count, answers the
+    /// metadata key `NAME_IS_HANDLE` where its parent's reader said
+    /// `Members` or `Elements`: its line bears no name, and it
+    /// stands before the named members, or keeps its place among
+    /// the elements.
+    fn children_stand(&self, _node: NodeId) -> Option<ChildrenStand> { None }
+    /// The children the source declares for `node`, where they are
+    /// a whole, closed list (a database's tables, a workbook's
+    /// sheets): a child step under a name none of them carries is
+    /// told (UNKNOWN_TABLE). `None` for a node whose children are
+    /// data.
+    fn declared_children(&self, _node: NodeId)
+        -> Option<DeclaredChildren> { None }
     /// The node `node` stands for (identity is intrinsic, ruling
     /// 2026-11-06): a model's role node answers the source it aliases.
     fn intrinsic(&self, node: NodeId) -> NodeId { node }
@@ -4207,14 +4596,55 @@ Three observations that the filesystem work has already forced:
   \texttt{None} through any wrapper that does not forward it.
   The plain wrappers (those that override at most a method or
   two) write their forwarding with
-  \texttt{quarb::forward\_ast\_adapter!(FIELD; except m, \ldots)},
+  \texttt{quarb::forward\_arbor\_adapter!(FIELD; except m, \ldots)},
   whose method table is checked against the trait by a test in
   \texttt{adapter.rs}, and a probe adapter is run through each
   shipped wrapper -- so a new trait method is forwarded by all
   of them once it is added to the table. The composing wrappers
   (\texttt{MountAdapter}, \texttt{ModelAdapter}, the graft, the
-  reflection views) still forward by hand: when adding to the
-  trait, sweep those. The
+  reflection views) still forward by hand, a node's id translated
+  on the way in and on the way out. The mount, the model and the
+  adapter the body of a data-aware macro runs on
+  (\texttt{ExpansionAdapter}, the expansion arbor with the dataset
+  under its root as \texttt{data}) are held to the macro's table by
+  a test each
+  (\texttt{every\_method\_of\_the\_trait\_is\_forwarded}): the
+  table is the constant \texttt{quarb::adapter::ARBOR\_ADAPTER\_METHODS},
+  and \texttt{methods\_left\_to\_defaults(source, head)} reads the
+  wrapper's \texttt{impl} block from its source and answers the
+  methods it does not define, which the test holds against the
+  names left on purpose, each with its reason
+  (\texttt{metadata\_catalogue} in all three, a list read through
+  \texttt{metadata\_keys}, which goes to the adapter that holds
+  the node. The expansion's adapter leaves \texttt{mount\_names}
+  too, which is asked of a root of mounts: its root holds the
+  macro's parameters beside the data, and the data's own mounts
+  stand below \texttt{data}). A method added to the trait fails those tests until
+  it is forwarded or named there. A method that names no node is
+  answered over the open mounts by its own rule: the three bounds
+  by the most permissive mount, \texttt{withheld\_properties} by
+  every name any mount withholds, \texttt{nodes\_withheld} where
+  any mount says so. The promise \texttt{acyclic\_link(node,
+  label)} is asked at a node for that reason: a source's own word
+  is about its own links, a mount's links never leave it, and the
+  mount that holds the node answers, so a history mounted by name
+  keeps its promise beside a source that makes none. The engine
+  asks for each link step, at the node the path stands on
+  (\texttt{steps.rs}, \texttt{step\_promise}). The promise is
+  of a link walked one way, so each path keeps what it needs to
+  tell a return the data breaks a promise by from any other
+  (\texttt{GPath::unpromised}, the nodes a return to which
+  closes over a step with no promise: a link that carries none,
+  a tree step, a turn of the way; \texttt{GPath::way}): the
+  first is refused, the second is no walk, as with no promise.
+  A walk read by node goes by node and round while every step of
+  it was promised and all went one way
+  (\texttt{merge\_by\_position}), its paths' grounds united; a
+  path with a united ground that meets a return it does not
+  refuse cannot tell which of its histories stood on the node,
+  so the fold is given up and the group that stands in no other
+  is walked again from its start, every history kept
+  (\texttt{take\_group}, a line at the debug level). The
   case in point (2026-09-07): \texttt{Dyn} had never forwarded
   \texttt{answers\_to}, so a web level behind the session's
   boxed door answered \texttt{//page} with nothing -- its rows
@@ -4286,7 +4716,7 @@ Three observations that the filesystem work has already forced:
   catalog's \texttt{estimated\_size}; Athena the table's
   crawler properties; SQLite \texttt{sqlite\_stat1} after
   \texttt{ANALYZE}, unknown without it. The SQL adapters forward
-  the whole trait through \texttt{forward\_ast\_adapter!}, so
+  the whole trait through \texttt{forward\_arbor\_adapter!}, so
   \texttt{select}, \texttt{count}, \texttt{select\_plan} and
   \texttt{estimate} reach the model.
 
@@ -4455,11 +4885,11 @@ Three observations that the filesystem work has already forced:
   \texttt{warn\_once\_from\_source}: a second warning of the code
   whose message opens as the first does is dropped, so the first
   failure is the one told. In a run the warning is the run's.
-  Outside one, a host reading the source to print an answer, it
+  Outside one, a host reading the source to print a result, it
   waits with what the mounts raised (\texttt{AT\_MOUNT}) and is
   told with the next run reported. What the sources told since the
   outermost run began is kept (\texttt{SOURCES\_TOLD}), so a host
-  that reads the source again after the run, to print its answer,
+  that reads the source again after the run, to print its result,
   is not told a second time. Tests:
   \texttt{qua/tests/served\_program\_gone.rs} and the crate's own.
 
@@ -4573,7 +5003,28 @@ nothing about encodings.
   \texttt{?delimiter=} off the mount (\texttt{CsvOptions}), else an
   Excel \texttt{sep=X} first line, else the extension's default; a
   header without the decided delimiter but another candidate
-  throughout is refused naming the option. Numbers in text read in
+  throughout is refused naming the option. The header is the first
+  record, or the record on the line \texttt{?headerrow=N} names
+  (the user's ruling of 2026-12-22, L107): the file's line, counted
+  from one as an editor counts, an empty line a line
+  (\texttt{line\_start}; a line past the file's last is refused
+  with the number of lines there are), and the lines above it are
+  no rows. A workbook takes the same option for every sheet
+  (\texttt{XlsxAdapter::open\_at}): the sheet's row, the rows
+  below it named by their numbers in the sheet. The option's name
+  is one constant, \texttt{quarb::adapter::HEADER\_ROW\_OPTION},
+  and its value one reading, \texttt{quarb::adapter::header\_row};
+  the opener keeps the row beside the delimited file's options
+  (\texttt{SourceCtx::header\_row}) and refuses it on a source
+  whose reader did not ask for it, as it refuses a
+  \texttt{schema=} that no database took. A record longer than
+  the header keeps its cells: the table is as wide as the last
+  cell of any record that holds a text, and each column past the
+  header is named by its place and told at the mount
+  (\texttt{COLUMN\_RENAMED}, through \texttt{header\_names} over
+  the header widened with empty names), as a sheet's cell past its
+  header is; the whole reader and the stream find the width in the
+  pass that reads the records. Numbers in text read in
   the canonical form (\texttt{quarb::number}: digits, sign,
   \texttt{.}, exponent; grouped thousands under the default
   convention); a source that writes decimal commas declares
@@ -4587,7 +5038,7 @@ nothing about encodings.
   LOCALE)} / \texttt{tp} and \texttt{strftime(fmt; LOCALE)} /
   \texttt{tfmt} read and write the \texttt{\%B \%b \%A \%a} names
   from \texttt{quarb::datenames}, a small embedded CLDR table (by size
-  of language: en, zh, es, ar, pt, ru, ja, de, fr, tr, it) listing every form a locale writes
+  of language: en, zh, es, ar, pt, ru, ja, de, fr, tr, it, hr) listing every form a locale writes
   (the date form \texttt{октября}, the stand-alone
   \texttt{октябрь}, the abbreviations); every form parses, case
   folded, longest first, and writing takes the date form where
@@ -4615,7 +5066,7 @@ nothing about encodings.
   \texttt{timex(LOCALE)} (\texttt{quarb::timex}) is an
   expanding scalar command like \texttt{words}: one record
   per expression. Recognition is a list of templates per
-  locale (\texttt{timexdata.rs}, the eleven locales of the
+  locale (\texttt{timexdata.rs}, the twelve locales of the
   date names), each a regular expression over slots
   (numeral, unit, month, weekday, day, year, clock, part of
   day) compiled once per locale. The earliest match wins,
@@ -4978,11 +5429,95 @@ a read under another number is refused
 has one arbor for the life of its memory and nothing is checked.
 And a path whose first step names no mounted source is told of
 (\texttt{UNKNOWN\_SOURCE}): the adapter says what its root holds
-through \texttt{AstAdapter::mount\_names}, which the mount table
+through \texttt{ArborAdapter::mount\_names}, which the mount table
 answers and a layer over it forwards; the query's own branches are
 held against it before any walk
 (\texttt{correlate::unknown\_sources}), a path inside a body by
 the step's walk (\texttt{steps::apply\_step}).
+
+\section{What May Be Said of a Target}\label{sec:target-secrets}
+
+A target carries credentials: the password of an address
+(\texttt{neo4j://ada:pw@db/app}), an option whose value is a secret
+(\texttt{firebase://db?auth=\ldots}), the password of a connection
+written in keywords (\texttt{host=db password=\ldots}). A text that
+quotes a target would print them, in a terminal, a log, a gate's
+transcript. So what is secret is replaced by \texttt{***} before a
+target is quoted anywhere, and the rule is kept where no text has
+to remember it (\texttt{quarb/src/graph/target.rs}):
+
+\begin{itemize}
+\item \textbf{The mask}, \texttt{quarb::target::masked}, reads any
+  text and replaces what is secret in it. A password runs to the
+  \emph{last} \texttt{@} of its address, whatever it holds: nobody
+  escapes the \texttt{/}, the \texttt{\#} or the \texttt{?} of a
+  generated password. An option's value is kept where its name is
+  one of the plain ones (\texttt{PLAIN\_OPTIONS}) and replaced under
+  every other name, since a secret's option that is misspelt has no
+  name a pattern could know. A page's own address
+  (\texttt{https://\ldots?v=2}) keeps its query but for the secrets'
+  own names: its vocabulary is the site's, and it says which page.
+\item \textbf{The texts of the engine pass through the mask where
+  they are made}: \texttt{QuarbError::new},
+  \texttt{Diagnostic::new}, the model's \texttt{Refusal}, the
+  refusals of \texttt{mount\_into}. A new error type that may quote
+  a target gets the same one line in its constructor.
+\item \textbf{A host passes what it prints through the mask once
+  more}, for the context it lays in front of an error and for the
+  words of an adapter's driver (an HTTP client's error opens with
+  the URL it asked): \texttt{report\_top\_error} in \texttt{qua},
+  the \texttt{Refusal} impls and \texttt{main} in \texttt{quai},
+  \texttt{value\_error} in \texttt{quarb-py},
+  \texttt{js\_error} and \texttt{envelope\_full} in the browser's
+  two builds, \texttt{main} in \texttt{qm}. A new host does the
+  same at the one place it tells an error.
+\item \textbf{A target is held in a type that prints masked},
+  \texttt{quarb::target::Target}: a mount string's
+  (\texttt{MountString}), a session's standing source
+  (\texttt{Standing}), a model's mount. Both \texttt{\{\}} and
+  \texttt{\{:?\}} print it masked. What an opener takes is asked for
+  by name, \texttt{target.raw()}, and a line that writes
+  \texttt{.raw()} into a text a person reads is the line to look
+  at. A mount string prints masked too, and
+  \texttt{MountString::raw\_text} is the form that reads back.
+\end{itemize}
+
+\noindent
+Three rules for an adapter follow.
+
+\begin{itemize}
+\item An error that quotes its target holds a
+  \texttt{quarb::target::Quoted}, never a \texttt{String}.
+\item An option the adapter does not take is refused through
+  \texttt{quarb::target::unknown\_option}, which names the option
+  and never writes its value, and prints nothing where what stands
+  for a name is no name.
+\item An address is parted from its options by
+  \texttt{quarb::target::address\_and\_options}: the options open
+  at the first \texttt{?} \emph{after} the userinfo. An adapter that
+  cut at the first \texttt{?} of the whole address read the tail of
+  a password as an option, refused it by name, and left the
+  password no spelling that connects.
+\end{itemize}
+
+\noindent
+The rule that reads where a userinfo ends is written twice, in
+\texttt{quarb::target::userinfo} and in
+\texttt{quarb\_http::url\_hosts} (the HTTP crate does not depend on
+the engine's), and the test \texttt{the\_hosts\_of\_an\_address} in
+\texttt{quarb-open} holds the two to one answer. What leaves a run
+is another form again: \texttt{without\_credentials} for the table
+of mounts of a provenance layer, \texttt{target\_source} for
+\texttt{:source} and an export's header, both with the userinfo
+and every secret's option taken out whole.
+
+The tests that hold the rule plant one made-up secret in every form
+a mount string carries one and search every refusal for it:
+\texttt{no\_refusal\_prints\_a\_secret} in
+\texttt{qua/tests/target\_secrets.rs} (each form by each way
+\texttt{qua} comes to quote it), \texttt{quai/tests/target\_secrets.rs},
+\texttt{quarb-model/tests/mount\_secrets.rs}. A new way to refuse
+a mount is a row there.
 
 \section{Worked Example: the Filesystem Adapter}
 
@@ -4992,7 +5527,7 @@ materializes the tree once, at construction, into arrays indexed by
 trivial lookups:
 
 \begin{lstlisting}[language=rust]
-impl AstAdapter for FsAdapter {
+impl ArborAdapter for FsAdapter {
     fn root(&self) -> NodeId { self.root }
     fn children(&self, node: NodeId) -> Vec<NodeId> { self.children[node].clone() }
     fn name(&self, node: NodeId) -> Option<String> {
@@ -5109,7 +5644,7 @@ are compared by asking them, not by checksum. What is compiled in
 is read from the features (\texttt{qua::compiled\_in}): the
 adapters and the Python command libraries. \texttt{quai} answers
 with \texttt{qua}'s lines, whose library it is built on. The word
-is outside the language on purpose: no query reads it, so no answer
+is outside the language on purpose: no query reads it, so no result
 depends on the build. The one-shot browser build
 (\texttt{quarb-wasm}) takes neither word.
 
@@ -5191,7 +5726,7 @@ environment of its own.
 
 \chapter{Planned Integration Paths}
 
-Beyond the direct \texttt{AstAdapter} implementation shown above,
+Beyond the direct \texttt{ArborAdapter} implementation shown above,
 these integration paths are described in the specification but
 \planned\ (none is implemented yet):
 
@@ -5201,7 +5736,7 @@ these integration paths are described in the specification but
   into a graph once and query it at speed. See
   \texttt{petgraph-adapter.md} in this project for the design note.
 \item \textbf{Python bindings.} A \texttt{quarb} Python package
-  exposing the engine and an \texttt{AstAdapter} base class.
+  exposing the engine and an \texttt{ArborAdapter} base class.
 \item \textbf{C FFI.} A C ABI for embedding the engine in other
   languages.
 \end{itemize}

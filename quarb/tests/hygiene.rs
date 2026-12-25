@@ -71,3 +71,27 @@ fn a_template_born_binder_is_renamed_unless_invited() {
         "/row | .w·1(1) | .x(2) | %."
     );
 }
+
+#[test]
+fn a_name_made_fresh_inside_an_invoked_macro_shows_both_numbers() {
+    // The inner macro's binder is made fresh where the outer's quarq
+    // invokes it, and again at each expansion of the outer. It showed
+    // the inner mark raw, in quotes (`."\u{3}1\u{3}v·2"`).
+    assert_eq!(
+        exp("macro &inner: q(| .v(9)); macro &outer: q(| ::name | &inner); /*[1] | &outer"),
+        "/*[1] | ::name | .v·1·2(9)"
+    );
+    // two invocations inside, two expansions outside: four names
+    let out = exp(
+        "macro &inner: q(| .v(9) | $.v + 1); macro &outer: q(| ::name | &inner | &inner); \
+         /*[1] | &outer | &outer",
+    );
+    assert_eq!(
+        out,
+        "/*[1] | ::name | .v·1·3(9) | $.v·1·3 + 1 | .v·2·3(9) | $.v·2·3 + 1 | ::name | .v·1·4(9) | \
+         $.v·1·4 + 1 | .v·2·4(9) | $.v·2·4 + 1"
+    );
+    assert!(!out.contains('\u{3}') && !out.contains('"'), "{out}");
+    // the expanded text reads again, each of its names one name
+    assert_eq!(exp(&out), out);
+}

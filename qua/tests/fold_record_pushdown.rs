@@ -82,8 +82,8 @@ fn the_folds_record_is_one_statement() {
         );
         assert_eq!(
             notes,
-            "info PUSHED (query): pushdown: SELECT order_id, COUNT(*) AS n FROM items GROUP \
-             BY order_id ORDER BY MIN(items.id)",
+            "info PUSHED (query): pushdown: SELECT items.order_id, COUNT(*) AS n FROM items GROUP \
+             BY items.order_id ORDER BY MIN(items.id)",
             "{q}"
         );
     }
@@ -91,8 +91,8 @@ fn the_folds_record_is_one_statement() {
     let (_, old) = agreed(&d, "/items/* | .::order_id @|{.order_id} count | .n | %.");
     assert_eq!(
         old,
-        "info PUSHED (query): pushdown: SELECT order_id, COUNT(*) AS n FROM items GROUP BY \
-         order_id ORDER BY MIN(items.id)"
+        "info PUSHED (query): pushdown: SELECT items.order_id, COUNT(*) AS n FROM items GROUP BY \
+         items.order_id ORDER BY MIN(items.id)"
     );
     // several reducers, each of one column
     let (out, notes) = agreed(
@@ -108,9 +108,9 @@ fn the_folds_record_is_one_statement() {
     );
     assert_eq!(
         notes,
-        "info PUSHED (query): pushdown: SELECT order_id, COUNT(*) AS n, SUM(qty) AS total, \
-         MAX(unit_price) AS dear, AVG(qty) AS avg, MIN(qty) AS low FROM items GROUP BY \
-         order_id ORDER BY MIN(items.id)"
+        "info PUSHED (query): pushdown: SELECT items.order_id, COUNT(*) AS n, SUM(items.qty) AS total, \
+         MAX(items.unit_price) AS dear, AVG(items.qty) AS avg, MIN(items.qty) AS low FROM items GROUP BY \
+         items.order_id ORDER BY MIN(items.id)"
     );
     // the key under a name of the record's, the key alone, a
     // reducer alone
@@ -120,7 +120,9 @@ fn the_folds_record_is_one_statement() {
     );
     assert_eq!(out, "%(of = 10; n = 3) %(of = 11; n = 2) %(of = 12; n = 1)");
     assert!(
-        notes.contains("SELECT order_id AS of, COUNT(*) AS n FROM items GROUP BY order_id"),
+        notes.contains(
+            "SELECT items.order_id AS of, COUNT(*) AS n FROM items GROUP BY items.order_id"
+        ),
         "{notes}"
     );
     assert!(
@@ -140,8 +142,8 @@ fn the_folds_record_is_one_statement() {
     );
     assert_eq!(
         notes,
-        "info PUSHED (query): pushdown: SELECT order_id, COUNT(*) AS n FROM items GROUP BY \
-         order_id ORDER BY MIN(items.id)"
+        "info PUSHED (query): pushdown: SELECT items.order_id, COUNT(*) AS n FROM items GROUP BY \
+         items.order_id ORDER BY MIN(items.id)"
     );
 }
 
@@ -168,8 +170,8 @@ fn the_bare_fold_that_names_its_column_is_one_statement() {
             assert_eq!(
                 notes,
                 format!(
-                    "info PUSHED (query): pushdown: SELECT {sql}({col}) FROM items GROUP BY \
-                     order_id ORDER BY MIN(items.id)"
+                    "info PUSHED (query): pushdown: SELECT {sql}(items.{col}) FROM items GROUP BY \
+                     items.order_id ORDER BY MIN(items.id)"
                 ),
                 "{q}"
             );
@@ -180,7 +182,7 @@ fn the_bare_fold_that_names_its_column_is_one_statement() {
     assert_eq!(answer, "6 2 5");
     assert_eq!(
         notes,
-        "info PUSHED (query): pushdown: SELECT SUM(qty) FROM items GROUP BY order_id ORDER BY \
+        "info PUSHED (query): pushdown: SELECT SUM(items.qty) FROM items GROUP BY items.order_id ORDER BY \
          MIN(items.id)"
     );
     // with the key beside it, by the push of the figure
@@ -191,8 +193,8 @@ fn the_bare_fold_that_names_its_column_is_one_statement() {
     );
     assert_eq!(
         notes,
-        "info PUSHED (query): pushdown: SELECT order_id, SUM(qty) AS t FROM items GROUP BY \
-         order_id ORDER BY MIN(items.id)"
+        "info PUSHED (query): pushdown: SELECT items.order_id, SUM(items.qty) AS t FROM items GROUP BY \
+         items.order_id ORDER BY MIN(items.id)"
     );
     // what a plan does not say stays with the engine, and is named
     for (q, why) in [
@@ -274,8 +276,8 @@ fn a_fold_by_a_text_key_is_a_plan_where_its_keys_stay_apart() {
     assert_eq!(
         notes,
         format!(
-            "info PUSHED (query): pushdown: SELECT product, COUNT(*) AS n FROM items GROUP BY \
-             product COLLATE BINARY ORDER BY MIN(items.id)\n{}",
+            "info PUSHED (query): pushdown: SELECT items.product, COUNT(*) AS n FROM items GROUP BY \
+             items.product COLLATE BINARY ORDER BY MIN(items.id)\n{}",
             keyed_by_text("product")
         )
     );
@@ -284,8 +286,8 @@ fn a_fold_by_a_text_key_is_a_plan_where_its_keys_stay_apart() {
     assert_eq!(
         notes,
         format!(
-            "info PUSHED (query): pushdown: SELECT SUM(qty), product FROM items GROUP BY \
-             product COLLATE BINARY ORDER BY MIN(items.id)\n{}",
+            "info PUSHED (query): pushdown: SELECT SUM(items.qty), items.product FROM items GROUP BY \
+             items.product COLLATE BINARY ORDER BY MIN(items.id)\n{}",
             keyed_by_text("product")
         )
     );
@@ -300,8 +302,8 @@ fn a_fold_by_a_text_key_is_a_plan_where_its_keys_stay_apart() {
     assert_eq!(
         notes,
         format!(
-            "info PUSHED (query): pushdown: SELECT product AS of, COUNT(*) AS n, SUM(qty) AS \
-             total FROM items WHERE qty > 1 GROUP BY product COLLATE BINARY ORDER BY \
+            "info PUSHED (query): pushdown: SELECT items.product AS of, COUNT(*) AS n, SUM(items.qty) AS \
+             total FROM items WHERE items.qty > 1 GROUP BY items.product COLLATE BINARY ORDER BY \
              MIN(items.id)\n{}",
             keyed_by_text("product")
         )
@@ -309,7 +311,7 @@ fn a_fold_by_a_text_key_is_a_plan_where_its_keys_stay_apart() {
     assert!(
         agreed(&d, "/items/* | .::product @|{.product} count | .n | %.")
             .1
-            .contains("GROUP BY product COLLATE BINARY")
+            .contains("GROUP BY items.product COLLATE BINARY")
     );
     // a null key is one group, in both
     let (out, notes) = agreed(&d, "/items/*[::id > 4] @|{.::len} %($.len; n = count)");
@@ -319,7 +321,10 @@ fn a_fold_by_a_text_key_is_a_plan_where_its_keys_stay_apart() {
     // cases apart, and so does the statement
     let (out, notes) = agreed(&d, "/items/* @|{.::nc} count");
     assert_eq!(out, "1 1 1 1 1 1");
-    assert!(notes.contains("GROUP BY nc COLLATE BINARY"), "{notes}");
+    assert!(
+        notes.contains("GROUP BY items.nc COLLATE BINARY"),
+        "{notes}"
+    );
     // two keys that write one number, one quantity, one instant, and
     // a number beside its text in a column of no type: two keys to
     // the engine, as they are to GROUP BY under the binary collation
@@ -351,8 +356,8 @@ fn a_fold_by_a_text_key_is_a_plan_where_its_keys_stay_apart() {
         assert_eq!(
             notes,
             format!(
-                "info PUSHED (query): pushdown: SELECT {column}, COUNT(*) AS n FROM items GROUP \
-                 BY {column} COLLATE BINARY ORDER BY MIN(items.id)\n{}",
+                "info PUSHED (query): pushdown: SELECT items.{column}, COUNT(*) AS n FROM items \
+                 GROUP BY items.{column} COLLATE BINARY ORDER BY MIN(items.id)\n{}",
                 keyed_by_text(column)
             ),
             "{q}"

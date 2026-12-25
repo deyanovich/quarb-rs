@@ -20,7 +20,7 @@
 //! lazy), and the foreign-key reference machinery are documented
 //! on the shared model. The adapter only ever issues SELECTs.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_relational::{RelationalModel, RowSpec, TableSpec};
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlRow};
 use sqlx::{ConnectOptions, Row};
@@ -148,6 +148,12 @@ fn raw_cell(row: &MySqlRow, i: usize) -> Result<Value, sqlx::Error> {
 /// A MySQL/MariaDB database, exposed as an arbor.
 pub struct MysqlAdapter {
     model: RelationalModel,
+    /// The connection and the catalog the adapter was made of, for
+    /// the door a session's cell asks over them
+    /// ([`MysqlAdapter::door`]).
+    rt: Rc<tokio::runtime::Runtime>,
+    conn: Rc<RefCell<MySqlConnection>>,
+    catalog: Rc<Catalog>,
 }
 
 impl MysqlAdapter {
@@ -181,31 +187,112 @@ impl MysqlAdapter {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let opts = MySqlConnectOptions::from_str(config)?;
-        let (conn, specs, decodes) = rt.block_on(async {
+        // (the client parses the address itself: it is handed the
+        // login as it reads one, percent-encoded)
+        let opts = MySqlConnectOptions::from_str(&quarb::target::for_client(config))?;
+        let (conn, catalog) = rt.block_on(async {
             let mut conn = opts.connect().await?;
-            let (specs, decodes) = introspect(&mut conn).await?;
-            Ok::<_, sqlx::Error>((conn, specs, decodes))
+            let catalog = introspect(&mut conn).await?;
+            Ok::<_, sqlx::Error>((conn, catalog))
         })?;
-        let conn = Rc::new(RefCell::new(conn));
+        Ok(Self::over(
+            Rc::new(rt),
+            Rc::new(RefCell::new(conn)),
+            Rc::new(catalog),
+            filter,
+        ))
+    }
+
+    /// The adapter over the connection a plan's door holds, with the
+    /// catalog the door read where it read one
+    /// (`SQL-OPTIMIZATION.md`, section 7, item 2): a run that ended
+    /// in the adapter connected a second time and read the catalog
+    /// again.
+    pub fn from_door(door: PlanDoor, filter: Option<(String, String)>) -> Result<Self, MysqlError> {
+        let PlanDoor { rt, conn, catalog } = door;
+        let catalog = match catalog.into_inner() {
+            Some(held) => held,
+            None => {
+                let read = rt.block_on(introspect(&mut conn.borrow_mut()))?;
+                Rc::new(read)
+            }
+        };
+        Ok(Self::over(rt, conn, catalog, filter))
+    }
+
+    /// The door of a session's cell, over the adapter that stands:
+    /// its connection, and the catalog it read at the mount, so a
+    /// plan's questions of the catalog are lookups and its statement
+    /// goes over the session's own connection
+    /// (`SQL-OPTIMIZATION.md`, section 7, item 6).
+    pub fn door(&self) -> PlanDoor {
+        PlanDoor {
+            rt: self.rt.clone(),
+            conn: self.conn.clone(),
+            catalog: std::cell::OnceCell::from(self.catalog.clone()),
+        }
+    }
+
+    /// [`door`](Self::door) with no catalog held: its first question
+    /// reads the database's catalog as it stands now, where a
+    /// session asks whether the one it holds is stale.
+    pub fn door_anew(&self) -> PlanDoor {
+        PlanDoor {
+            rt: self.rt.clone(),
+            conn: self.conn.clone(),
+            catalog: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The relational model behind the adapter, on which a session
+    /// sets a cell's prefilter (`RelationalModel::filter_listing`).
+    pub fn model(&self) -> &RelationalModel {
+        &self.model
+    }
+
+    /// The adapter over an open connection and its catalog.
+    fn over(
+        rt: Rc<tokio::runtime::Runtime>,
+        conn: Rc<RefCell<MySqlConnection>>,
+        catalog: Rc<Catalog>,
+        filter: Option<(String, String)>,
+    ) -> Self {
+        let (door_rt, door_conn, door_catalog) = (rt.clone(), conn.clone(), catalog.clone());
+        let specs = catalog.specs.clone();
         // One row source with an optional WHERE: the whole read, the
         // listing under a pushed-down filter, and the keyed read a
         // step makes (`WHERE key IN (…)`) all derive from it.
-        let rt = Rc::new(rt);
         let (rt2, conn2) = (rt.clone(), conn.clone());
         let (rt3, conn3) = (rt.clone(), conn.clone());
+        let (rt4, conn4) = (rt.clone(), conn.clone());
+        let decodes = catalog.clone();
+        let streamed_decodes = catalog;
         let model = RelationalModel::lazy_where(
             specs,
             std::rc::Rc::new(
                 move |t: usize, spec: &TableSpec, w: Option<&str>, k: Option<usize>| {
                     let mut conn = conn.borrow_mut();
-                    rt.block_on(fetch_rows(&mut conn, spec, &decodes[t], w, k))
+                    rt.block_on(fetch_rows(&mut conn, spec, &decodes.decodes[t], w, k))
                         .map_err(|e| e.to_string())
                 },
             ),
             filter,
             quarb_relational::quote_backtick,
         )
+        // A whole read hands its rows over as the cursor yields them:
+        // no vector of the table stands beside the model.
+        .with_row_stream(Box::new(move |t, spec, sink| {
+            let mut conn = conn4.borrow_mut();
+            rt4.block_on(stream_rows(
+                &mut conn,
+                spec,
+                &streamed_decodes.decodes[t],
+                None,
+                None,
+                sink,
+            ))
+            .map_err(|e| e.to_string())
+        }))
         // the exact count of a table not read (the pushdown scanning
         // round, 2026-11-06)
         .with_counter(Box::new(move |_, spec| {
@@ -237,7 +324,12 @@ impl MysqlAdapter {
                 .ok_or("no row estimate")?;
             Ok(quarb_relational::planner_estimate(n, None, false))
         }));
-        Ok(MysqlAdapter { model })
+        MysqlAdapter {
+            model,
+            rt: door_rt,
+            conn: door_conn,
+            catalog: door_catalog,
+        }
     }
 
     /// A human-readable locator: `/table/key` for rows.
@@ -261,9 +353,16 @@ impl MysqlAdapter {
 
 /// The catalog: every table of the connected database, plus each
 /// column's decode kind.
-async fn introspect(
-    conn: &mut MySqlConnection,
-) -> Result<(Vec<TableSpec>, Vec<Vec<Decode>>), sqlx::Error> {
+///
+/// Read set-based: four statements for the whole database, whatever
+/// the number of its tables. It was one statement for the tables'
+/// names and then three for every table (`SQL-OPTIMIZATION.md`,
+/// section 5.1, read there in source and measured on PostgreSQL:
+/// 1 + 3T statements, each awaited before the next). The statements
+/// read the views the loop read, with the table's name selected in
+/// place of the test on it, so the tables listed, their columns and
+/// their keys are the same.
+async fn introspect(conn: &mut MySqlConnection) -> Result<Catalog, sqlx::Error> {
     // Every name of the catalog is cast to CHAR. MySQL 8 hands the
     // names of `information_schema` over as binary strings, and the
     // driver decodes no text from one: against MySQL 8.4 the adapter
@@ -280,108 +379,191 @@ async fn introspect(
     .iter()
     .map(|r| r.try_get::<String, _>(0))
     .collect::<Result<_, _>>()?;
+    // (the view lists a view's columns too: a table that is no base
+    // table is left out below)
+    let column_rows = sqlx::query(
+        "SELECT CAST(table_name AS CHAR), CAST(column_name AS CHAR), \
+                CAST(data_type AS CHAR), CAST(column_type AS CHAR) \
+         FROM information_schema.columns \
+         WHERE table_schema = DATABASE() \
+         ORDER BY table_name, ordinal_position",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    // The primary keys (a key of one column names the rows).
+    let primary_rows = sqlx::query(
+        "SELECT CAST(table_name AS CHAR), CAST(column_name AS CHAR) \
+         FROM information_schema.key_column_usage \
+         WHERE table_schema = DATABASE() AND constraint_name = 'PRIMARY' \
+         ORDER BY table_name, ordinal_position",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    // Declared foreign keys, straight off key_column_usage: a row a
+    // column of a key. A key of several columns declares no
+    // reference (`quarb_relational::one_column_keys`, said here in
+    // the query: the key's rows counted by its name).
+    let foreign_rows = sqlx::query(
+        "SELECT CAST(k.table_name AS CHAR), CAST(k.column_name AS CHAR), \
+                CAST(k.referenced_table_name AS CHAR), \
+                CAST(k.referenced_column_name AS CHAR) \
+         FROM information_schema.key_column_usage k \
+         WHERE k.table_schema = DATABASE() \
+           AND k.referenced_table_name IS NOT NULL \
+           AND (SELECT COUNT(*) FROM information_schema.key_column_usage k2 \
+                WHERE k2.table_schema = k.table_schema \
+                  AND k2.table_name = k.table_name \
+                  AND k2.constraint_name = k.constraint_name \
+                  AND k2.referenced_table_name IS NOT NULL) = 1 \
+         ORDER BY k.table_name, k.constraint_name",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
 
-    let mut specs = Vec::new();
-    let mut all_decodes = Vec::new();
-    for name in names {
-        let cols = sqlx::query(
-            "SELECT CAST(column_name AS CHAR), CAST(data_type AS CHAR), \
-                    CAST(column_type AS CHAR) FROM information_schema.columns \
-             WHERE table_schema = DATABASE() AND table_name = ? \
-             ORDER BY ordinal_position",
-        )
-        .bind(&name)
-        .fetch_all(&mut *conn)
-        .await?;
-        let columns: Vec<String> = cols.iter().map(|r| r.get(0)).collect();
+    let at: std::collections::HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), i))
+        .collect();
+    // each table's rows of the three answers, in the answers' order
+    let mut cols_of: Vec<Vec<(String, String, String)>> = vec![Vec::new(); names.len()];
+    for r in &column_rows {
+        if let Some(&t) = at.get(r.get::<String, _>(0).as_str()) {
+            cols_of[t].push((r.get(1), r.get(2), r.get(3)));
+        }
+    }
+    let mut pk_of: Vec<Vec<String>> = vec![Vec::new(); names.len()];
+    for r in &primary_rows {
+        if let Some(&t) = at.get(r.get::<String, _>(0).as_str()) {
+            pk_of[t].push(r.get(1));
+        }
+    }
+    let mut fk_of: Vec<Vec<(String, String, String)>> = vec![Vec::new(); names.len()];
+    for r in &foreign_rows {
+        if let Some(&t) = at.get(r.get::<String, _>(0).as_str()) {
+            fk_of[t].push((r.get(1), r.get(2), r.get(3)));
+        }
+    }
+
+    let mut specs = Vec::with_capacity(names.len());
+    let mut all_decodes = Vec::with_capacity(names.len());
+    let mut all_types = Vec::with_capacity(names.len());
+    for (t, name) in names.iter().enumerate() {
+        let cols = &cols_of[t];
+        let columns: Vec<String> = cols.iter().map(|(c, _, _)| c.clone()).collect();
+        all_types.push(
+            cols.iter()
+                .map(|(_, data_type, _)| data_type.clone())
+                .collect(),
+        );
         // The full column type (`int(11) unsigned`, `tinyint(1)`),
         // the cells' type trait; `tinyint(1)` is MySQL's boolean.
-        let column_types: Vec<String> = cols.iter().map(|r| r.get::<String, _>(2)).collect();
+        let column_types: Vec<String> = cols.iter().map(|(_, _, full)| full.clone()).collect();
         // a JSON column declares its cells' notation (spec: Grafting)
         let json_columns: Vec<usize> = cols
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.get::<String, _>(1).eq_ignore_ascii_case("json"))
+            .filter(|(_, (_, data_type, _))| data_type.eq_ignore_ascii_case("json"))
             .map(|(i, _)| i)
             .collect();
         let decodes: Vec<Decode> = cols
             .iter()
-            .map(|r| {
-                let t: String = r.get(1);
-                native_decode(&t).unwrap_or(Decode::Text)
-            })
+            .map(|(_, data_type, _)| native_decode(data_type).unwrap_or(Decode::Text))
             .collect();
         // The primary key (single-column keys name the rows).
-        let pk_rows = sqlx::query(
-            "SELECT CAST(column_name AS CHAR) FROM information_schema.key_column_usage \
-             WHERE table_schema = DATABASE() AND table_name = ? \
-               AND constraint_name = 'PRIMARY' \
-             ORDER BY ordinal_position",
-        )
-        .bind(&name)
-        .fetch_all(&mut *conn)
-        .await?;
-        let pk = (pk_rows.len() == 1)
-            .then(|| {
-                let col: String = pk_rows[0].get(0);
-                columns.iter().position(|c| *c == col)
-            })
+        let pk_cols = &pk_of[t];
+        let pk = (pk_cols.len() == 1)
+            .then(|| columns.iter().position(|c| *c == pk_cols[0]))
             .flatten();
         // (the declared primary key's columns, in the key's order:
         // the rows come by ordinal position)
-        let key: Vec<usize> = pk_rows
+        let key: Vec<usize> = pk_cols
             .iter()
-            .filter_map(|r| {
-                let col: String = r.get(0);
-                columns.iter().position(|c| *c == col)
-            })
+            .filter_map(|col| columns.iter().position(|c| c == col))
             .collect();
 
-        // Declared foreign keys, straight off key_column_usage: a
-        // row a column of a key. A key of several columns declares
-        // no reference (`quarb_relational::one_column_keys`, said
-        // here in the query: the key's rows counted by its name).
-        let fk_rows = sqlx::query(
-            "SELECT CAST(k.column_name AS CHAR), CAST(k.referenced_table_name AS CHAR), \
-                    CAST(k.referenced_column_name AS CHAR) \
-             FROM information_schema.key_column_usage k \
-             WHERE k.table_schema = DATABASE() AND k.table_name = ? \
-               AND k.referenced_table_name IS NOT NULL \
-               AND (SELECT COUNT(*) FROM information_schema.key_column_usage k2 \
-                    WHERE k2.table_schema = k.table_schema \
-                      AND k2.table_name = k.table_name \
-                      AND k2.constraint_name = k.constraint_name \
-                      AND k2.referenced_table_name IS NOT NULL) = 1",
-        )
-        .bind(&name)
-        .fetch_all(&mut *conn)
-        .await?;
         let mut fks = Vec::new();
-        for r in &fk_rows {
-            let from: String = r.get(0);
-            let target: String = r.get(1);
-            let to: String = r.get(2);
-            if let Some(idx) = columns.iter().position(|c| *c == from) {
-                fks.push((idx, target, to));
+        for (from, target, to) in &fk_of[t] {
+            if let Some(idx) = columns.iter().position(|c| c == from) {
+                fks.push((idx, target.clone(), to.clone()));
             }
         }
 
         specs.push(TableSpec {
-            name,
+            name: name.clone(),
             columns,
             pk,
             key,
             fks,
             json_columns,
             column_types,
+            stored: None,
         });
         all_decodes.push(decodes);
     }
-    Ok((specs, all_decodes))
+    Ok(Catalog {
+        specs,
+        decodes: all_decodes,
+        types: all_types,
+    })
 }
 
-/// Stream one table's rows: native columns bare, the rest cast to
-/// CHAR; row order follows the key when one names rows.
+/// The catalog of the connected database as one reading of it holds
+/// it ([`introspect`]): the tables' specs, and beside each column how
+/// its cells decode and its type as `information_schema` spells it.
+/// The adapter is made of it, and a plan's door answers its questions
+/// from it once it is held.
+pub struct Catalog {
+    specs: Vec<TableSpec>,
+    decodes: Vec<Vec<Decode>>,
+    types: Vec<Vec<String>>,
+}
+
+/// What a plan may take a column for, by its type: whether it is
+/// numeric, whether it is JSON, and whether its text compares as the
+/// engine reads it.
+fn column_facts(data_type: &str) -> (bool, bool, bool) {
+    let lower = data_type.to_ascii_lowercase();
+    let numeric = matches!(
+        lower.as_str(),
+        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "float" | "double" | "decimal"
+    );
+    let json = lower == "json";
+    // text compares exactly: the plan writes a text
+    // comparison over the bytes of both sides itself,
+    // whatever the column's collation. A blob or a binary
+    // string holds bytes, which to the engine have no text
+    // (spec: Bytes), where MySQL matches a text literal
+    // against them: no text comparison of such a column is
+    // the scan's.
+    let bytes = matches!(
+        lower.as_str(),
+        "tinyblob" | "blob" | "mediumblob" | "longblob" | "binary" | "varbinary"
+    );
+    (numeric, json, !bytes)
+}
+
+impl Catalog {
+    /// The facts of every column of `tables`, each a table the arbor
+    /// lists under that very spelling: what the door's statement
+    /// over the same views answers ([`column_catalog_on`]).
+    fn facts_of(&self, tables: &[&str]) -> Vec<(String, bool, bool, bool)> {
+        let mut out = Vec::new();
+        for table in tables {
+            let Some(t) = self.specs.iter().position(|s| s.name == *table) else {
+                continue;
+            };
+            for (i, name) in self.specs[t].columns.iter().enumerate() {
+                let (numeric, json, exact) = column_facts(&self.types[t][i]);
+                out.push((name.clone(), numeric, json, exact));
+            }
+        }
+        out
+    }
+}
+
+/// One table's rows as a vector: native columns bare, the rest cast
+/// to CHAR; row order follows the key when one names rows.
 async fn fetch_rows(
     conn: &mut MySqlConnection,
     spec: &TableSpec,
@@ -389,6 +571,21 @@ async fn fetch_rows(
     where_sql: Option<&str>,
     limit: Option<usize>,
 ) -> Result<Vec<RowSpec>, sqlx::Error> {
+    let mut out = Vec::new();
+    stream_rows(conn, spec, decodes, where_sql, limit, &mut |r| out.push(r)).await?;
+    Ok(out)
+}
+
+/// The same rows handed over one at a time, in the same order, as
+/// the cursor yields them.
+async fn stream_rows(
+    conn: &mut MySqlConnection,
+    spec: &TableSpec,
+    decodes: &[Decode],
+    where_sql: Option<&str>,
+    limit: Option<usize>,
+    sink: &mut dyn FnMut(RowSpec),
+) -> Result<(), sqlx::Error> {
     let select: Vec<String> = spec
         .columns
         .iter()
@@ -425,17 +622,17 @@ async fn fetch_rows(
     // a row cursor: the rows arrive one at a time and are kept only
     // in the model's own shape
     let mut stream = sqlx::query(&sql).fetch(&mut *conn);
-    let mut out = Vec::new();
+    let mut i = 0i64;
     while let Some(r) = futures_util::TryStreamExt::try_next(&mut stream).await? {
-        let i = out.len() as i64 + 1;
-        out.push(RowSpec {
+        i += 1;
+        sink(RowSpec {
             rowid: Some(i),
             values: (0..spec.columns.len())
                 .map(|c| cell(&r, c, decodes[c]))
                 .collect(),
         });
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The catalog for a pushed plan's column-type assumptions
@@ -458,42 +655,36 @@ async fn column_catalog_on(
 ) -> Result<Vec<(String, bool, bool, bool)>, MysqlError> {
     let mut catalog = Vec::new();
     for table in tables {
+        // The table as the arbor lists it: a base table of the
+        // database, under this very spelling. The catalog lists a
+        // view's columns too, and compares a name by the server's
+        // setting for table names (without regard to case on some
+        // systems); the scan lists base tables and finds a name
+        // exactly. A name the scan has no table for has no column
+        // here, and a plan over it is not run (the review of
+        // 2026-12-17, bridges B-P2).
         let cols = sqlx::query(
-            "SELECT CAST(column_name AS CHAR), CAST(data_type AS CHAR) \
-                 FROM information_schema.columns \
-                 WHERE table_schema = DATABASE() AND table_name = ? \
-                 ORDER BY ordinal_position",
+            "SELECT CAST(c.column_name AS CHAR), CAST(c.data_type AS CHAR), \
+                    CAST(c.table_name AS CHAR) \
+                 FROM information_schema.columns c \
+                 JOIN information_schema.tables t \
+                   ON t.table_schema = c.table_schema AND t.table_name = c.table_name \
+                 WHERE c.table_schema = DATABASE() AND c.table_name = ? \
+                   AND t.table_type = 'BASE TABLE' \
+                 ORDER BY c.ordinal_position",
         )
         .bind(*table)
         .fetch_all(&mut *conn)
         .await?;
         for r in &cols {
+            let listed_as: String = r.get(2);
+            if listed_as != *table {
+                continue;
+            }
             let name: String = r.get(0);
             let data_type: String = r.get(1);
-            let numeric = matches!(
-                data_type.to_ascii_lowercase().as_str(),
-                "tinyint"
-                    | "smallint"
-                    | "mediumint"
-                    | "int"
-                    | "bigint"
-                    | "float"
-                    | "double"
-                    | "decimal"
-            );
-            let json = data_type.eq_ignore_ascii_case("json");
-            // text compares exactly: the plan writes a text
-            // comparison over the bytes of both sides itself,
-            // whatever the column's collation. A blob or a binary
-            // string holds bytes, which to the engine have no text
-            // (spec: Bytes), where MySQL matches a text literal
-            // against them: no text comparison of such a column is
-            // the scan's.
-            let bytes = matches!(
-                data_type.to_ascii_lowercase().as_str(),
-                "tinyblob" | "blob" | "mediumblob" | "longblob" | "binary" | "varbinary"
-            );
-            catalog.push((name, numeric, json, !bytes));
+            let (numeric, json, exact) = column_facts(&data_type);
+            catalog.push((name, numeric, json, exact));
         }
     }
     Ok(catalog)
@@ -511,9 +702,12 @@ pub fn raw_query(
     PlanDoor::connect(config)?.raw_query(sql, order, join_left)
 }
 
-/// [`raw_query`], over a connection that is open.
+/// [`raw_query`], over a connection that is open. `specs` are the
+/// tables' specs as the door holds them, where the plan's order asks
+/// for a key.
 async fn raw_query_on(
     conn: &mut MySqlConnection,
+    specs: Option<&[TableSpec]>,
     sql: &str,
     order: &quarb_relational::PlanOrder<'_>,
     join_left: Option<(&str, &[String])>,
@@ -557,9 +751,8 @@ async fn raw_query_on(
     // the primary keys the whole reads are ordered by. A plan
     // that needs a key a table lacks could not keep the scan's
     // order, and declines.
-    let sql = match order.table {
-        Some(_) => {
-            let (specs, _) = introspect(&mut *conn).await?;
+    let sql = match specs {
+        Some(specs) => {
             let key_of = |name: &str| {
                 specs
                     .iter()
@@ -607,8 +800,9 @@ async fn raw_query_on(
 /// question connected again: [`column_catalog`] and [`raw_query`]
 /// are this door opened for one question.)
 pub struct PlanDoor {
-    rt: tokio::runtime::Runtime,
-    conn: std::cell::RefCell<MySqlConnection>,
+    rt: Rc<tokio::runtime::Runtime>,
+    conn: Rc<RefCell<MySqlConnection>>,
+    catalog: std::cell::OnceCell<Rc<Catalog>>,
 }
 
 impl PlanDoor {
@@ -617,21 +811,116 @@ impl PlanDoor {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let opts = MySqlConnectOptions::from_str(config)?;
+        // (the client parses the address itself: it is handed the
+        // login as it reads one, percent-encoded)
+        let opts = MySqlConnectOptions::from_str(&quarb::target::for_client(config))?;
         let conn = rt.block_on(opts.connect())?;
         Ok(PlanDoor {
-            rt,
-            conn: std::cell::RefCell::new(conn),
+            rt: Rc::new(rt),
+            conn: Rc::new(RefCell::new(conn)),
+            catalog: std::cell::OnceCell::new(),
         })
     }
 
+    /// The database's catalog, read at the first question that needs
+    /// it and kept ([`introspect`]). (A plan in a table's key order
+    /// read it at every statement.)
+    fn catalog(&self) -> Result<&Catalog, MysqlError> {
+        if self.catalog.get().is_none() {
+            let read = self.rt.block_on(introspect(&mut self.conn.borrow_mut()))?;
+            let _ = self.catalog.set(Rc::new(read));
+        }
+        Ok(self
+            .catalog
+            .get()
+            .expect("the catalog was just read")
+            .as_ref())
+    }
+
+    /// The columns of `table` as the door's catalog lists them, in
+    /// the catalog's order; none where it lists no such table. Read
+    /// as the adapter reads its own, so that a session holds the two
+    /// lists against each other.
+    pub fn columns_listed(&self, table: &str) -> Result<Vec<String>, MysqlError> {
+        let specs = &self.catalog()?.specs;
+        Ok(specs
+            .iter()
+            .find(|s| s.name == table)
+            .map(|s| s.columns.clone())
+            .unwrap_or_default())
+    }
+
+    /// Read the catalog now, where the run will need it whole: a
+    /// plan in a table's key order, and every run that ends in the
+    /// adapter ([`MysqlAdapter::from_door`]). The door's later
+    /// questions are then lookups in it.
+    pub fn hold_catalog(&self) -> Result<(), MysqlError> {
+        self.catalog().map(|_| ())
+    }
+
+    /// The table and the key column `column` of `table` refers to,
+    /// by the one foreign key the catalog declares for it
+    /// (`quarb_relational::reference_target`): for a plan that
+    /// follows the reference in its statement.
+    pub fn reference_target(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Result<Option<(String, String)>, MysqlError> {
+        let specs = &self.catalog()?.specs;
+        Ok(quarb_relational::reference_target(specs, table, column))
+    }
+
+    /// For the prefilter of a `top` or `bottom` that answers rows
+    /// (`quarb_sql::top_rows_where`): the key column of `table` as
+    /// the door's statements write it, quoted, where a single column
+    /// is its key and the scan reads `column` as a number, with the
+    /// database's test that such a number is nan where the column
+    /// may hold one (`{}` for the column). The database's order of
+    /// the column is then the engine's. A decimal is read as its
+    /// text, which the command orders as a text: no key is answered
+    /// for one.
+    /// With no column, for a cut of the first or the last rows
+    /// (`quarb_sql::head_rows_where`): the key alone, whose order is
+    /// the table's whatever its type.
+    /// MySQL keeps no nan.
+    pub fn top_rows_key(
+        &self,
+        table: &str,
+        column: Option<&str>,
+    ) -> Result<Option<(String, Option<&'static str>)>, MysqlError> {
+        let catalog = self.catalog()?;
+        let Some(t) = catalog.specs.iter().position(|s| s.name == table) else {
+            return Ok(None);
+        };
+        let spec = &catalog.specs[t];
+        let number = column.is_none_or(|column| {
+            spec.columns
+                .iter()
+                .position(|c| c == column)
+                .is_some_and(|i| matches!(catalog.decodes[t][i], Decode::Int | Decode::Float))
+        });
+        let key = spec
+            .pk
+            .filter(|_| number)
+            .map(|pk| quarb_relational::quote_backtick(&spec.columns[pk]));
+        Ok(key.map(|key| (key, None)))
+    }
+
     /// The catalog for a plan's column types: see [`column_catalog`].
+    /// From the catalog the door holds, where it holds one; else one
+    /// statement a table of the plan, which is all an unordered
+    /// aggregate of a one-shot run asks of the catalog.
     pub fn column_catalog(
         &self,
         tables: &[&str],
     ) -> Result<Vec<(String, bool, bool, bool)>, MysqlError> {
-        self.rt
-            .block_on(column_catalog_on(&mut self.conn.borrow_mut(), tables))
+        match self.catalog.get() {
+            Some(held) => Ok(held.facts_of(tables)),
+            None => self
+                .rt
+                .block_on(column_catalog_on(&mut self.conn.borrow_mut(), tables)),
+        }
     }
 
     /// Run a plan's statement: see [`raw_query`].
@@ -641,8 +930,13 @@ impl PlanDoor {
         order: &quarb_relational::PlanOrder<'_>,
         join_left: Option<(&str, &[String])>,
     ) -> Result<(Vec<String>, Vec<Vec<Value>>), MysqlError> {
+        let specs = match order.table {
+            Some(_) => Some(self.catalog()?.specs.as_slice()),
+            None => None,
+        };
         self.rt.block_on(raw_query_on(
             &mut self.conn.borrow_mut(),
+            specs,
             sql,
             order,
             join_left,
@@ -650,8 +944,34 @@ impl PlanDoor {
     }
 }
 
-impl AstAdapter for MysqlAdapter {
+impl ArborAdapter for MysqlAdapter {
     // Every trait method, through the relational model: the search
     // fast paths, the plan and its estimate included.
-    quarb::forward_ast_adapter!(model);
+    quarb::forward_arbor_adapter!(model);
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    /// A password that holds `?`, `#` or `/` reaches the client as
+    /// the engine reads it: the client's own parser took the mark
+    /// for the end of the authority and refused the address,
+    /// `invalid port number`. (Lang's probes of 2026-12-17.)
+    #[test]
+    fn a_password_with_a_mark_reaches_the_client() {
+        for written in [
+            "mysql://root:wr?ng@127.0.0.1:13306/music",
+            "mysql://root:wr#ng@127.0.0.1:13306/music",
+            "mysql://root:wr/ng@127.0.0.1:13306/music",
+        ] {
+            assert!(MySqlConnectOptions::from_str(written).is_err(), "{written}");
+            let opts = MySqlConnectOptions::from_str(&quarb::target::for_client(written))
+                .unwrap_or_else(|e| panic!("{written}: {e}"));
+            assert_eq!(opts.get_host(), "127.0.0.1", "{written}");
+            assert_eq!(opts.get_port(), 13306, "{written}");
+            assert_eq!(opts.get_username(), "root", "{written}");
+            assert_eq!(opts.get_database(), Some("music"), "{written}");
+        }
+    }
 }

@@ -38,10 +38,11 @@ fn a_refusal_prints_no_stack_under_rust_backtrace() {
     // a parse error, and a refusal with a cause under it
     for args in [&["/a[", "x.json"][..], &["/a", "missing.json"][..]] {
         let plain = refusal(&dir, args, &[]);
-        // (the engine's error is its coded line from 0.72; a file
-        // that is missing has no code)
+        // (the engine's error is its coded line from 0.72, and a
+        // file that is missing has a code of its own from 0.80)
         assert!(
-            plain.starts_with("error SYNTAX (query): ") || plain.starts_with("Error: reading "),
+            plain.starts_with("error SYNTAX (query): ")
+                || plain.starts_with("error SOURCE_NOT_OPENED (mount): mount 'missing.json': "),
             "{plain}"
         );
         assert!(!plain.contains("Stack backtrace"), "{plain}");

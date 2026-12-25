@@ -2187,7 +2187,7 @@ fn a_milestone_wears_its_unit_and_its_stretch_ends_at_the_next_of_it() {
         ["It is still very early."]
     );
     assert_eq!(
-        values(&m, r"= text:milestone-span(^\stephanus/43b)"),
+        values(&m, r"^ | text:milestone-span(^\stephanus/43b)"),
         ["It is still very early."]
     );
     // a node that is no milestone answers null

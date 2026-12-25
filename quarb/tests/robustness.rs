@@ -3,13 +3,13 @@
 //! literal over non-ASCII text, arithmetic that leaves the floats,
 //! and the arguments that used to default silently.
 
-use quarb::{AstAdapter, NodeId, QueryResult, Value};
+use quarb::{ArborAdapter, NodeId, QueryResult, Value};
 
 /// A chain `depth` nodes deep, every node named `a`, the last one
 /// carrying a value.
 struct Chain(u64);
 
-impl AstAdapter for Chain {
+impl ArborAdapter for Chain {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -31,7 +31,7 @@ impl AstAdapter for Chain {
     }
 }
 
-fn values(q: &str, a: &impl AstAdapter) -> Vec<Value> {
+fn values(q: &str, a: &impl ArborAdapter) -> Vec<Value> {
     match quarb::run(q, a).unwrap() {
         QueryResult::Values(v) => v,
         other => panic!("{other:?}"),
@@ -50,7 +50,7 @@ fn deep_documents_serialize_without_recursion() {
 /// A few values under one root, for the scalar cases.
 struct Items(Vec<Value>);
 
-impl AstAdapter for Items {
+impl ArborAdapter for Items {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -153,7 +153,7 @@ fn has_node_answers_false_for_a_foreign_id_without_a_panic_message() {
 /// query of its own (as the model's tree identities do).
 struct Nest(Items);
 
-impl AstAdapter for Nest {
+impl ArborAdapter for Nest {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -192,7 +192,7 @@ fn a_nested_run_leaves_the_outer_run_its_state() {
 /// nested run must answer with the outer run's instant.
 struct Clock(Items, std::cell::Cell<Option<Value>>);
 
-impl AstAdapter for Clock {
+impl ArborAdapter for Clock {
     fn root(&self) -> NodeId {
         NodeId(0)
     }

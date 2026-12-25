@@ -245,3 +245,111 @@ fn the_keyed_join_meets_unit_text_as_the_comparison_does() {
         "Clearchus"
     );
 }
+
+/// A list and a record are keyed item by item (spec: Lists, "The
+/// rule reaches into a structure: a list or a record is keyed item
+/// by item, a text among its items as a text"; The Table, "List
+/// columns": "orders and tells its cells apart item by item, as a
+/// tuple does"). A structure was keyed by its printed text (the
+/// review of 2026-12-17, values W1 and B6): what `=` calls equal
+/// was two keys wherever the texts differ, lists of numbers ordered
+/// as texts, `--as=KIND` reached no item, and two structures that
+/// hold different bytes of one length were one key.
+#[test]
+fn a_structure_is_keyed_by_its_items() {
+    let dir = fixture("structures");
+    let one = |query: &str| ok(&dir, &[query]);
+    // what `=` calls equal is one key, at any depth
+    for (query, unique) in [
+        ("= @(@(1); @(1.0)) | unique", "@(@(1))"),
+        ("= @(@(1_km); @(1000_m)) | unique", "@(@(1_km))"),
+        ("= @(@(-0.0); @(0.0)) | unique", "@(@(-0.0))"),
+        (
+            "= @(%(a = 2h); %(a = 2_h); %(a = 120min)) | unique",
+            "@(%(a = 2h))",
+        ),
+        (
+            "= @(@(1; @(2; 3)); @(1; @(2.0; 3))) | unique",
+            "@(@(1; @(2; 3)))",
+        ),
+        ("= @(%(a = @(1)); %(a = @(1.0))) | unique", "@(%(a = @(1)))"),
+        (
+            "= @(@(1); @(1.0)) | frequencies",
+            "@(%(value = @(1); n = 2))",
+        ),
+        // a text is a text, inside as outside
+        (
+            r#"= @(@(1; "2"); @(1; 2)) | unique"#,
+            r#"@(@(1; "2"); @(1; 2))"#,
+        ),
+        // and the number it writes where the command asks for it
+        (r#"= @(@("1"); @(1)) | unique(--as=number)"#, r#"@(@("1"))"#),
+        // two records of the same fields in another order are two
+        // values to `=`, and two keys
+        (
+            "= @(%(a = 1; b = 2); %(b = 2; a = 1)) | unique",
+            "@(%(a = 1; b = 2); %(b = 2; a = 1))",
+        ),
+    ] {
+        assert_eq!(one(query), unique, "{query}");
+    }
+    // the order is a tuple's: numbers as numbers, a null first, a
+    // list before any it begins
+    for (query, sorted) in [
+        ("= @(@(10); @(9); @(100)) | sort", "@(@(9); @(10); @(100))"),
+        ("= @(@(-1); @(1); @(-2)) | sort", "@(@(-2); @(-1); @(1))"),
+        (
+            "= @(@(1; 2); @(1); @(1; 1); @()) | sort",
+            "@(@(); @(1); @(1; 1); @(1; 2))",
+        ),
+        (
+            "= @(@(null); @(); null; @(1)) | sort",
+            "@(null; @(); @(null); @(1))",
+        ),
+        (r#"= @(@("10"); @("9")) | sort"#, r#"@(@("10"); @("9"))"#),
+        (
+            r#"= @(@("10"); @("9")) | sort(--as=number)"#,
+            r#"@(@("9"); @("10"))"#,
+        ),
+        ("= @(@(2); @(10)) | sort(--as=text)", "@(@(10); @(2))"),
+        (
+            "= @(%(a = 2); %(a = 1); %(b = 0)) | sort",
+            "@(%(a = 1); %(a = 2); %(b = 0))",
+        ),
+        // the kinds stand where they stood
+        (
+            r#"= @(@(1); "a"; %(a = 1); 2; null; true) | sort"#,
+            r#"@(null; true; 2; "a"; @(1); %(a = 1))"#,
+        ),
+    ] {
+        assert_eq!(one(query), sorted, "{query}");
+    }
+    // a list column, in the sort and in the three groupings
+    let t = r#"#(@(t; @m); %("a"; @(10; 1)); %("b"; @(9; 5)); %("c"; @(100)); %("d"; @(9; 5.0)))"#;
+    assert_eq!(
+        one(&format!("= {t} | sort_by(:@m) | :t")),
+        r#"@("b"; "d"; "a"; "c")"#
+    );
+    assert_eq!(
+        one(&format!("= {t} | unique_by(:@m) | :t")),
+        r#"@("a"; "b"; "c")"#
+    );
+    let counted = "%(@(10.0; 1.0) = 1; @(9.0; 5.0) = 2; @(100.0) = 1)";
+    assert_eq!(one(&format!("= {t} | count(--by=:@m) | :count")), counted);
+    assert_eq!(one(&format!("= {t} |{{:@m}} count | :count")), counted);
+    // two files of the same eight octets and one of eight others:
+    // bytes print as their length, and are keyed by their octets
+    let files = dir.join("octets");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("a.bin"), [0u8, 159, 146, 150, 1, 2, 3, 255]).unwrap();
+    std::fs::write(files.join("b.bin"), [0u8, 159, 146, 150, 1, 2, 3, 254]).unwrap();
+    std::fs::write(files.join("c.bin"), [0u8, 159, 146, 150, 1, 2, 3, 255]).unwrap();
+    for query in [
+        "/*:: @| unique @| count",
+        "/* | %(c = ::) @| unique @| count",
+        "/* | @(::) @| unique @| count",
+    ] {
+        assert_eq!(ok(&dir, &[query, "octets"]), "2", "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

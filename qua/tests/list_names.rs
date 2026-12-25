@@ -197,7 +197,10 @@ fn an_empty_container_is_written_as_what_it_is() {
     // the readings are untouched
     assert_eq!(ok(&["^::f", f]), "@()");
     assert_eq!(ok(&["^::e", f]), "null");
-    assert_eq!(ok(&["/s | %", f]), "%(e = null; f = @())");
+    // (the empty object is a child node and no field of the record,
+    // the user's ruling of 2026-12-22, L103; the record held it as a
+    // null)
+    assert_eq!(ok(&["/s | %", f]), "%(f = @())");
     let y = d.join("none.yaml");
     let y = y.to_str().unwrap();
     assert_eq!(ok(&["^ | json", y]), r#"{"shelf": {}, "scrolls": []}"#);

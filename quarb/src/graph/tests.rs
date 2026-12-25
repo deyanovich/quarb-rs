@@ -357,7 +357,7 @@ impl MockTree {
     }
 }
 
-impl AstAdapter for MockTree {
+impl ArborAdapter for MockTree {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -472,7 +472,7 @@ impl AstAdapter for MockTree {
     }
 }
 
-fn run(q: &str, t: &impl AstAdapter) -> Vec<u64> {
+fn run(q: &str, t: &impl ArborAdapter) -> Vec<u64> {
     match eval(&parse(&lex(q).unwrap()).unwrap(), t) {
         QueryResult::Nodes(ns) => ns.into_iter().map(|n| n.0).collect(),
         QueryResult::Values(_) => panic!("expected nodes, got values"),
@@ -483,6 +483,37 @@ fn vals(q: &str, t: &MockTree) -> Vec<Value> {
     match eval(&parse(&lex(q).unwrap()).unwrap(), t) {
         QueryResult::Values(vs) => vs,
         QueryResult::Nodes(_) => panic!("expected values, got nodes"),
+    }
+}
+
+/// [`vals`] in a run that asks for the ancestry digest with every
+/// entry of a provenance ([`crate::Run::entry_digests`]).
+fn asking(q: &str, t: &MockTree) -> Vec<Value> {
+    let run = crate::Run {
+        entry_digests: crate::EntryDigests {
+            ancestry: true,
+            ..Default::default()
+        },
+        ..crate::Run::ambient()
+    };
+    match crate::Query::parse(q, t)
+        .expect("a query")
+        .run(t, &run)
+        .expect("an answer")
+        .result
+    {
+        QueryResult::Values(vs) => vs,
+        QueryResult::Nodes(_) => panic!("expected values, got nodes"),
+    }
+}
+
+/// The ancestry digest of the one node `path` selects, as
+/// `:ancestry-digest` answers it: what an entry of a provenance
+/// bears after `**` where the run asks for it (spec: Digests).
+fn ancestry(path: &str, t: &MockTree) -> String {
+    match &vals(&format!("{path}:ancestry-digest"), t)[..] {
+        [Value::Str(digest)] => digest.clone(),
+        other => panic!("{path}: one digest, got {other:?}"),
     }
 }
 
@@ -869,7 +900,7 @@ fn zero_repetitions_keep_the_anchor() {
 fn quantifier_bound_refuses_out_loud() {
     /// The lists tree with a quantifier bound of 2.
     struct Bounded(MockTree);
-    impl AstAdapter for Bounded {
+    impl ArborAdapter for Bounded {
         fn root(&self) -> NodeId {
             self.0.root()
         }
@@ -967,7 +998,7 @@ fn quantifier_bound_refuses_out_loud() {
 fn bound_hit_with_drained_frontier_is_complete() {
     /// The lists tree bounded at exactly its chain depth.
     struct Exact(MockTree);
-    impl AstAdapter for Exact {
+    impl ArborAdapter for Exact {
         fn root(&self) -> NodeId {
             self.0.root()
         }
@@ -998,7 +1029,7 @@ fn bound_hit_with_drained_frontier_is_complete() {
 fn proximal_answer_within_bound_is_complete() {
     /// The mgr cycle bounded below its circumference.
     struct Tight(MockTree);
-    impl AstAdapter for Tight {
+    impl ArborAdapter for Tight {
         fn root(&self) -> NodeId {
             self.0.root()
         }
@@ -1584,48 +1615,49 @@ fn a_gathered_mark_reads_back_every_node() {
     assert!(take_refusal().is_none());
 }
 
+/// A tree whose listed labels are promised acyclic.
+struct Promised(MockTree, &'static [&'static str]);
+impl ArborAdapter for Promised {
+    fn root(&self) -> NodeId {
+        self.0.root()
+    }
+    fn children(&self, node: NodeId) -> Vec<NodeId> {
+        self.0.children(node)
+    }
+    fn name(&self, node: NodeId) -> Option<String> {
+        self.0.name(node)
+    }
+    fn parent(&self, node: NodeId) -> Option<NodeId> {
+        self.0.parent(node)
+    }
+    fn links(&self, node: NodeId) -> Vec<(String, NodeId)> {
+        self.0.links(node)
+    }
+    fn backlinks(&self, node: NodeId) -> Vec<(String, NodeId)> {
+        self.0.backlinks(node)
+    }
+    fn edge_weights(
+        &self,
+        source: NodeId,
+        label: &str,
+        target: NodeId,
+        row: Option<NodeId>,
+        forward: bool,
+    ) -> Vec<Value> {
+        self.0.edge_weights(source, label, target, row, forward)
+    }
+    fn acyclic_link(&self, _node: NodeId, label: &str) -> Option<String> {
+        self.1
+            .contains(&label)
+            .then(|| format!("ref /c/*::{label} --> /c acyclic"))
+    }
+    fn frontier_bound(&self) -> usize {
+        30
+    }
+}
+
 #[test]
 fn the_acyclic_promise_expands_by_node_and_round() {
-    /// A tree whose listed labels are promised acyclic.
-    struct Promised(MockTree, &'static [&'static str]);
-    impl AstAdapter for Promised {
-        fn root(&self) -> NodeId {
-            self.0.root()
-        }
-        fn children(&self, node: NodeId) -> Vec<NodeId> {
-            self.0.children(node)
-        }
-        fn name(&self, node: NodeId) -> Option<String> {
-            self.0.name(node)
-        }
-        fn parent(&self, node: NodeId) -> Option<NodeId> {
-            self.0.parent(node)
-        }
-        fn links(&self, node: NodeId) -> Vec<(String, NodeId)> {
-            self.0.links(node)
-        }
-        fn backlinks(&self, node: NodeId) -> Vec<(String, NodeId)> {
-            self.0.backlinks(node)
-        }
-        fn edge_weights(
-            &self,
-            source: NodeId,
-            label: &str,
-            target: NodeId,
-            row: Option<NodeId>,
-            forward: bool,
-        ) -> Vec<Value> {
-            self.0.edge_weights(source, label, target, row, forward)
-        }
-        fn acyclic_link(&self, label: &str) -> Option<String> {
-            self.1
-                .contains(&label)
-                .then(|| format!("ref /c/*::{label} --> /c acyclic"))
-        }
-        fn frontier_bound(&self) -> usize {
-            30
-        }
-    }
     // The promise changes no answer (spec: Acyclic links): a count
     // of walks across the 12×12 lattice still meets the frontier
     // bound, promise or no promise. It changes the cost of every
@@ -1691,11 +1723,183 @@ fn the_acyclic_promise_expands_by_node_and_round() {
     assert!(take_refusal().is_none());
 }
 
+/// The promise is of a link walked one way (spec: Model Files,
+/// Acyclic links): a return that closes over a step with no promise
+/// breaks none, and the walk answers as it does with no promise. Each
+/// of these was refused "a cycle under the promise", naming a link
+/// the data keeps acyclic (the review of 2026-12-17, fix F24).
+#[test]
+fn the_acyclic_promise_is_of_a_link_walked_one_way() {
+    /// Nodes `A`, `B`, … under the root, numbered from one, and the
+    /// links among them.
+    fn graph(n: u64, links: &[(u64, &str, u64)]) -> MockTree {
+        let mut names = vec![None];
+        names.extend((0..n).map(|i| Some(((b'A' + i as u8) as char).to_string())));
+        let mut kids = HashMap::new();
+        kids.insert(0, (1..=n).collect());
+        let mut out: HashMap<u64, Vec<(String, u64)>> = HashMap::new();
+        for (from, label, to) in links {
+            out.entry(*from).or_default().push((label.to_string(), *to));
+        }
+        MockTree {
+            names,
+            kids,
+            loose: Vec::new(),
+            links: out,
+            edge_props: HashMap::new(),
+            prov: HashMap::new(),
+        }
+    }
+    // the same question under the promise and with none: one answer,
+    // and no refusal (the mock lists a node's backlinks in no kept
+    // order, so a walk that goes backward is compared as a set)
+    fn same(links: &[(u64, &str, u64)], n: u64, promised: &'static [&'static str], q: &str) {
+        let mut plain = run(q, &graph(n, links));
+        assert!(take_refusal().is_none(), "{q}, plain");
+        let mut under = run(q, &Promised(graph(n, links), promised));
+        let refusal = take_refusal();
+        assert!(refusal.is_none(), "{q}: {refusal:?}");
+        if q.contains("<-") || q.contains("--") {
+            plain.sort();
+            under.sort();
+        }
+        assert_eq!(under, plain, "{q}");
+    }
+    let (a, b, c, d, e) = (1, 2, 3, 4, 5);
+    // A diamond of `p` from A to D, and `u` from D back to B: `p` has
+    // no cycle, and a walk over both returns to B.
+    let diamond = [
+        (a, "p", b),
+        (a, "p", c),
+        (b, "p", d),
+        (c, "p", d),
+        (d, "u", b),
+    ];
+    // a link with no promise closes the return: the way by C goes on
+    for q in [
+        "/A(->p|->u){3}",
+        "/A(->*){3}",
+        "/A(->*){1;3} @| collapse",
+        "/A(->*)+!",
+        "/A(->p|->u)+ @| collapse",
+    ] {
+        same(&diamond, 4, &["p"], q);
+    }
+    assert_eq!(
+        run("/A(->p|->u){3}", &Promised(graph(4, &diamond), &["p"])),
+        vec![b]
+    );
+    // the promised link walked back: every edge returns in two steps
+    for q in [
+        "/A(->p|<-p){2} @| collapse",
+        "/A(--p){2} @| collapse",
+        "/D(<-p|->p){1;3} @| collapse",
+    ] {
+        same(&diamond, 4, &["p"], q);
+    }
+    assert_eq!(
+        run(
+            "/A(->p|<-p){2} @| collapse",
+            &Promised(graph(4, &diamond), &["p"])
+        ),
+        vec![d]
+    );
+    // walked backward alone the link is under its promise as it is
+    // walked forward
+    same(&diamond, 4, &["p"], "/D(<-p){2} @| collapse");
+    // two promised links walked opposite ways: A to B by each, and
+    // the walk forth by one and back by the other returns
+    let two = [(a, "p", b), (a, "q", b)];
+    same(&two, 2, &["p", "q"], "/A(->p|<-q){1;2}");
+    // The walk around the group came by a link with no promise: the
+    // node the promised walk meets was visited over `u`.
+    let around = [(a, "p", b), (b, "p", c), (b, "u", a)];
+    same(&around, 3, &["p"], "/B(->u(->p)+){1}");
+    same(&around, 3, &["p"], "/B(->u(->p)+){1;2} @| collapse");
+    assert_eq!(
+        run("/B->u(->p)+", &Promised(graph(3, &around), &["p"])),
+        vec![b, c]
+    );
+    // A walk folded under the promise that meets a link with none:
+    // two histories stand at E as one path, and `u` leads back to B,
+    // which one of them never stood on. The fold is given up, and the
+    // way by C answers.
+    let folded = [
+        (a, "p", b),
+        (a, "p", c),
+        (b, "p", d),
+        (c, "p", d),
+        (d, "p", e),
+        (e, "u", b),
+    ];
+    for q in [
+        "/A(->*){4} @| collapse",
+        "/A(->p|->u){4} @| collapse",
+        "/A(->*){1;5} @| collapse",
+        "/A(->*)+!",
+    ] {
+        same(&folded, 5, &["p"], q);
+    }
+    let given_up = || super::steps::FOLDS_GIVEN_UP.get();
+    let before = given_up();
+    assert_eq!(
+        run(
+            "/A(->*){4} @| collapse",
+            &Promised(graph(5, &folded), &["p"])
+        ),
+        vec![b]
+    );
+    assert_eq!(given_up(), before + 1, "the fold was taken and given up");
+    // (a walk that keeps its histories folds nothing, and a fold that
+    // meets no return is kept)
+    run("/A(->*){4}", &Promised(graph(5, &folded), &["p"]));
+    run(
+        "/c1(->r|->d){22} @| collapse",
+        &Promised(MockTree::lattice(12), &["r", "d"]),
+    );
+    assert_eq!(given_up(), before + 1);
+    assert!(take_refusal().is_none());
+    // What the promise still refuses: a return over the promised link
+    // alone, walked one way, forward or backward.
+    let cycle = [(a, "p", b), (b, "p", c), (c, "p", a)];
+    for q in ["/A(->p){3}", "/A(<-p){3}", "/A(->*){3} @| collapse"] {
+        assert!(
+            run(q, &Promised(graph(3, &cycle), &["p"])).is_empty(),
+            "{q}"
+        );
+        let msg = take_refusal().unwrap_or_else(|| panic!("{q}: no refusal"));
+        assert!(
+            msg.contains("a cycle under the promise 'ref /c/*::p --> /c acyclic'"),
+            "{q}: {msg}"
+        );
+        assert!(
+            msg.contains("the walk from /A returns to /A after 3 steps"),
+            "{q}: {msg}"
+        );
+    }
+    // Two promised links that close a return between them stay a
+    // refusal (whether each promise is of its own link is an open
+    // ruling, 2026-12-18): it names the link the return closes over.
+    let both = [(a, "p", b), (b, "p", c), (b, "u", a)];
+    assert!(run("/A(->p|->u){2}", &Promised(graph(3, &both), &["p", "u"])).is_empty());
+    let msg = take_refusal().unwrap();
+    assert!(
+        msg.contains("a cycle under the promise 'ref /c/*::u --> /c acyclic'"),
+        "{msg}"
+    );
+    assert!(run("/B(->u(->p)+){1}", &Promised(graph(3, &both), &["p", "u"])).is_empty());
+    let msg = take_refusal().unwrap();
+    assert!(
+        msg.contains("a cycle under the promise 'ref /c/*::p --> /c acyclic'"),
+        "{msg}"
+    );
+}
+
 #[test]
 fn frontier_bound_refuses_out_loud() {
     /// The lattice with a frontier bound of 12.
     struct Narrow(MockTree);
-    impl AstAdapter for Narrow {
+    impl ArborAdapter for Narrow {
         fn root(&self) -> NodeId {
             self.0.root()
         }
@@ -2541,33 +2745,64 @@ fn provenance_core_metadata() {
         vals("/a/x.rs:dpid", &t),
         vec![Value::Str("request-42".into())]
     );
-    // The composite: `?` and the node's locator (the source and the
-    // path), then the instant and the identifier, a component the
-    // node cannot answer absent from it (spec: Data Provenance;
-    // until 0.78 the source alone stood after the `?`, in kaiv's
-    // grammar).
+    // The composite, the provenance string: the parts each after its
+    // mark, `?` and the place (the source's name, a colon, the path
+    // under the source), `@` and the instant, `#` and the identifier,
+    // a component the node cannot answer absent from it with its
+    // mark (spec: Data Provenance). A run that asks for no digest
+    // writes none. (Until 0.78 the source alone stood after the `?`,
+    // in kaiv's grammar. Through the working pins of 0.80 the place
+    // was the node's locator, `/api-gateway/a/x.rs`, and the
+    // ancestry digest stood in every string, after `##sha256:`.)
     assert_eq!(
         vals("/a/x.rs:provenance", &t),
         vec![Value::Str(
-            "?/api-gateway/a/x.rs@2026-04-07T02:00:01Z#request-42".into()
+            "?api-gateway:/a/x.rs@2026-04-07T02:00:01Z#request-42".into()
         )]
     );
+    // the digest that a run asks for, after its mark: the one the
+    // node answers
     assert_eq!(
-        vals("/a/y.txt:provenance", &t),
-        vec![Value::Str("?/api-gateway/a/y.txt".into())]
+        asking("/a/x.rs:provenance", &t),
+        vec![Value::Str(format!(
+            "?api-gateway:/a/x.rs@2026-04-07T02:00:01Z#request-42**{}",
+            ancestry("/a/x.rs", &t)
+        ))]
     );
     assert_eq!(
-        vals("/b/z.rs:provenance", &t),
-        vec![Value::Str("?/b/z.rs#row-7".into())]
+        ancestry("/a/x.rs", &t),
+        "aa41809c87f34f2dab6e998b2e9015cd4cb6401bb728e5b8f2c4f9a6e6195b86"
     );
-    // Nulls where nothing is recorded, and the line is the locator
-    // alone: a node always has its place.
+    // it stands where the entry has no identifier, and after one
+    // where it has no instant
+    assert_eq!(
+        asking("/a/y.txt:provenance", &t),
+        vec![Value::Str(format!(
+            "?api-gateway:/a/y.txt**{}",
+            ancestry("/a/y.txt", &t)
+        ))]
+    );
+    assert_eq!(
+        asking("/b/z.rs:provenance", &t),
+        vec![Value::Str(format!(
+            "?/b/z.rs#row-7**{}",
+            ancestry("/b/z.rs", &t)
+        ))]
+    );
+    // Nulls where nothing is recorded, and the line is the place: a
+    // node always has it.
     assert_eq!(vals("/b/deep:source", &t), vec![Value::Null]);
     assert_eq!(vals("/b/deep:instant", &t), vec![Value::Null]);
     assert_eq!(
         vals("/b/deep:provenance", &t),
         vec![Value::Str("?/b/deep".into())]
     );
+    assert_eq!(
+        asking("/b/deep:provenance", &t),
+        vec![Value::Str(format!("?/b/deep**{}", ancestry("/b/deep", &t)))]
+    );
+    // a read of one component takes no digest, and answers as before
+    assert_eq!(vals("/b/deep:path", &t), vec![Value::Str("/b/deep".into())]);
     // Typed temporal comparison in a criterion.
     assert_eq!(run("//*[:instant > 2020-01-01]", &t), vec![2]);
     assert_eq!(run("//*[:instant > 2030-01-01]", &t), Vec::<u64>::new());
@@ -2656,7 +2891,7 @@ fn shell_command() {
     assert!(crate::run("/a/x.rs | :name | sh:tr(a-z; A-Z)", &t).is_err());
     // Mounted, the topic goes through the program; a failure nulls.
     struct Shelly(MockTree);
-    impl AstAdapter for Shelly {
+    impl ArborAdapter for Shelly {
         fn root(&self) -> NodeId {
             self.0.root()
         }
@@ -2724,6 +2959,38 @@ fn node_mode_json() {
         _ => panic!("values"),
     };
     assert_eq!(out, vec![Value::Str("{\"x\": \"1\"}".into())]);
+    // An element's own text is the field under the empty name, in
+    // what decode(xml) answers and in what `| xml` reads (the user's
+    // ruling of 2026-12-23 on IM44; `#text` until 0.80): the record
+    // is written back as it was read.
+    let price = "^ | \"<price currency=\\\"EUR\\\">12.50</price>\" | decode(xml)";
+    let out = match crate::run(&format!("{price} | json"), &t).unwrap() {
+        QueryResult::Values(vs) => vs,
+        _ => panic!("values"),
+    };
+    assert_eq!(
+        out,
+        vec![Value::Str(
+            "{\"@currency\": \"EUR\", \"\": \"12.50\"}".into()
+        )]
+    );
+    let out = match crate::run(&format!("{price} | xml"), &t).unwrap() {
+        QueryResult::Values(vs) => vs,
+        _ => panic!("values"),
+    };
+    assert_eq!(
+        out,
+        vec![Value::Str("<item currency=\"EUR\">12.50</item>".into())]
+    );
+    // The name the text stood under until 0.80 is refused by the
+    // writer, in a sentence that names the empty name.
+    let e = crate::run("^ | %(\"#text\" = \"12.50\") | xml", &t)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("\"#text\"") && e.contains("is retired") && e.contains("the empty name"),
+        "{e}"
+    );
     // Object → record; round-trips through json.
     let out = match crate::run("^ | \"{\\\"a\\\":1}\" | decode(json) | json", &t).unwrap() {
         QueryResult::Values(vs) => vs,
@@ -2842,7 +3109,7 @@ fn now_operand() {
     // A runner that pins the instant: now() denotes it, displayed
     // as UTC (offset_min = Some(0)).
     struct Clocked(MockTree, i64, u32);
-    impl AstAdapter for Clocked {
+    impl ArborAdapter for Clocked {
         fn root(&self) -> NodeId {
             self.0.root()
         }
@@ -3503,12 +3770,21 @@ fn piped_operand_reads_its_path() {
 #[test]
 fn value_side_provenance_projection() {
     let t = provenanced();
+    // (in a run that asks for it each entry bears the ancestry
+    // digest of its node after `**`)
+    let (of_x, of_w) = (ancestry("/a/x.rs", &t), ancestry("/b/deep/w.rs", &t));
     // One origin: the node's own line.
     assert_eq!(
         vals("/a/x.rs | .n(:index) | $.n:%provenance:text", &t),
         vec![Value::Str(
-            "?/api-gateway/a/x.rs@2026-04-07T02:00:01Z#request-42".into()
+            "?api-gateway:/a/x.rs@2026-04-07T02:00:01Z#request-42".into()
         )]
+    );
+    assert_eq!(
+        asking("/a/x.rs | .n(:index) | $.n:%provenance:text", &t),
+        vec![Value::Str(format!(
+            "?api-gateway:/a/x.rs@2026-04-07T02:00:01Z#request-42**{of_x}"
+        ))]
     );
     assert_eq!(
         vals("/a/x.rs | .n(:index) | $.n:%provenance:source", &t),
@@ -3518,13 +3794,21 @@ fn value_side_provenance_projection() {
     // the source and dpid of the first; the instant of the
     // newest.
     let q = "/a/x.rs | .n(:index) | ->ref | $.n + :index";
+    // (one question mark, before the first entry)
     assert_eq!(
         vals(&format!("{q} | $_:%provenance:text"), &t),
         vec![Value::Str(
-            "?/api-gateway/a/x.rs@2026-04-07T02:00:01Z#request-42;\
-             /crm/b/deep/w.rs@2026-05-01T00:00:00Z#row-7"
+            "?api-gateway:/a/x.rs@2026-04-07T02:00:01Z#request-42;\
+             crm:/b/deep/w.rs@2026-05-01T00:00:00Z#row-7"
                 .into()
         )]
+    );
+    assert_eq!(
+        asking(&format!("{q} | $_:%provenance:text"), &t),
+        vec![Value::Str(format!(
+            "?api-gateway:/a/x.rs@2026-04-07T02:00:01Z#request-42**{of_x};\
+             crm:/b/deep/w.rs@2026-05-01T00:00:00Z#row-7**{of_w}"
+        ))]
     );
     assert_eq!(
         vals(&format!("{q} | $_:%provenance:source"), &t),
@@ -3550,9 +3834,11 @@ fn value_side_provenance_projection() {
     // Provenance, draft 281): source, the node's path under it, the
     // property read (none here: a core field was), the instant and
     // the rung it came from (the mock records instants without a
-    // rung), the dpid, the claim, and the three members of an entry
-    // that stands for many, null on an entry of one datum.
-    let rec = |src: &str, path: &str, inst: (i64, u32, Option<i16>), dpid: &str| {
+    // rung), the dpid, the three digests of the entry's node, each
+    // null where the run did not ask for it, the claim, and the
+    // three members of an entry that stands for many, null on an
+    // entry of one datum.
+    let rec = |src: &str, path: &str, inst: (i64, u32, Option<i16>), dpid: &str, digest: &str| {
         Value::record(vec![
             ("source".into(), Value::Str(src.into())),
             ("path".into(), Value::Str(path.into())),
@@ -3568,6 +3854,9 @@ fn value_side_provenance_projection() {
             ),
             ("instant-from".into(), Value::Null),
             ("dpid".into(), Value::Str(dpid.into())),
+            ("node-digest".into(), Value::Null),
+            ("ancestry-digest".into(), Value::Str(digest.into())),
+            ("subtree-digest".into(), Value::Null),
             ("claim".into(), Value::Null),
             ("count".into(), Value::Null),
             ("at-most".into(), Value::Null),
@@ -3575,24 +3864,39 @@ fn value_side_provenance_projection() {
         ])
     };
     assert_eq!(
-        vals(&format!("{q} | $_:@provenance"), &t),
+        asking(&format!("{q} | $_:@provenance"), &t),
         vec![Value::list(vec![
-            rec("api-gateway", "/a/x.rs", (s2, n2, o2), "request-42"),
-            rec("crm", "/b/deep/w.rs", (s7, n7, o7), "row-7"),
+            rec("api-gateway", "/a/x.rs", (s2, n2, o2), "request-42", &of_x),
+            rec("crm", "/b/deep/w.rs", (s7, n7, o7), "row-7", &of_w),
         ])]
     );
     // The record carries the singular keys, then the elided count
     // and the canonical text (spec: Record Fields).
-    let Value::Record(whole) = &vals(&format!("{q} | $_:%provenance"), &t)[0] else {
+    let Value::Record(whole) = &asking(&format!("{q} | $_:%provenance"), &t)[0] else {
         panic!("a record")
     };
-    let Value::Record(core) = rec("api-gateway", "/a/x.rs", (s7, n7, o7), "request-42") else {
+    let Value::Record(core) = rec("api-gateway", "/a/x.rs", (s7, n7, o7), "request-42", &of_x)
+    else {
         panic!("a record")
     };
-    assert_eq!(&whole[..10], &core[..]);
-    assert_eq!(whole[10], ("elided".to_string(), Value::Int(0)));
+    assert_eq!(&whole[..13], &core[..]);
+    assert_eq!(whole[13], ("elided".to_string(), Value::Int(0)));
     assert!(
-        matches!(&whole[11], (k, Value::Str(t)) if k == "text" && t.starts_with("?/api-gateway/a/x.rs@"))
+        matches!(&whole[14], (k, Value::Str(t)) if k == "text" && t.starts_with("?api-gateway:/a/x.rs@"))
+    );
+    // one component of the record, by the field colon: a digest
+    // where the run asks for it, and null where it does not
+    assert_eq!(
+        asking(&format!("{q} | $_:%provenance:ancestry-digest"), &t),
+        vec![Value::Str(of_x.clone())]
+    );
+    assert_eq!(
+        vals(&format!("{q} | $_:%provenance:ancestry-digest"), &t),
+        vec![Value::Null]
+    );
+    assert_eq!(
+        asking(&format!("{q} | $_:%provenance:node-digest"), &t),
+        vec![Value::Null]
     );
     assert_eq!(
         vals(&format!("{q} | $_:%provenance:path"), &t),
@@ -3639,7 +3943,7 @@ fn value_side_provenance_projection() {
         vec![Value::Str("crm".into())]
     );
     // Built into a shape of the user's own.
-    let vs = vals(
+    let vs = asking(
         "/a/x.rs | .n(:index) | %(v = $.n; from = $.n:%provenance:text)",
         &t,
     );
@@ -3650,7 +3954,9 @@ fn value_side_provenance_projection() {
         fields[1],
         (
             "from".to_string(),
-            Value::Str("?/api-gateway/a/x.rs@2026-04-07T02:00:01Z#request-42".into())
+            Value::Str(format!(
+                "?api-gateway:/a/x.rs@2026-04-07T02:00:01Z#request-42**{of_x}"
+            ))
         )
     );
     // A node answers the shaped keys too: one entry, its own
@@ -3660,10 +3966,147 @@ fn value_side_provenance_projection() {
     assert_eq!(vals("/a/x.rs:%origin", &t), vec![coord(2, 0)]);
     assert_eq!(vals("/a/x.rs:elided", &t), vec![Value::Int(0)]);
     // An origin with nothing recorded is its address still: the
-    // node's locator alone (until 0.78 the text was null).
+    // node's place, and its digest where one is asked (until 0.78
+    // the text was null).
     assert_eq!(
         vals("/a/y.txt | .n(:index) | $.n:%provenance:text", &t),
         vec![Value::Str("?/a/y.txt".into())]
+    );
+    assert_eq!(
+        asking("/a/y.txt | .n(:index) | $.n:%provenance:text", &t),
+        vec![Value::Str(format!(
+            "?/a/y.txt**{}",
+            ancestry("/a/y.txt", &t)
+        ))]
+    );
+}
+
+/// A source mounted alone has a name in a provenance all the same:
+/// the one the run gives it (`Run::apex_source`), answered where no
+/// layer names a node's source, by `:source`, in the provenance
+/// string and in an entry's record. A node's locator is its path, as
+/// before: under one source the name is no step.
+#[test]
+fn the_source_mounted_alone_is_named_by_the_run() {
+    let t = provenanced();
+    let named = |q: &str| {
+        let run = crate::Run {
+            apex_source: Some("shelf".to_string()),
+            ..crate::Run::ambient()
+        };
+        match crate::Query::parse(q, &t)
+            .expect("a query")
+            .run(&t, &run)
+            .expect("an answer")
+            .result
+        {
+            QueryResult::Values(vs) => vs,
+            QueryResult::Nodes(_) => panic!("expected values, got nodes"),
+        }
+    };
+    // a node that no layer gives a source
+    assert_eq!(vals("/b/deep:source", &t), vec![Value::Null]);
+    assert_eq!(named("/b/deep:source"), vec![Value::Str("shelf".into())]);
+    assert_eq!(
+        named("/b/deep:provenance"),
+        vec![Value::Str("?shelf:/b/deep".into())]
+    );
+    assert_eq!(
+        named("/b/deep:%provenance:source"),
+        vec![Value::Str("shelf".into())]
+    );
+    assert_eq!(named("^:provenance"), vec![Value::Str("?shelf:/".into())]);
+    // a value read there: the entry of its origin
+    assert_eq!(
+        named("/b/deep | .n(:index) | $.n:%provenance:text"),
+        vec![Value::Str("?shelf:/b/deep".into())]
+    );
+    assert_eq!(
+        named("/b/deep | .n(:index) | $.n:%provenance:source"),
+        vec![Value::Str("shelf".into())]
+    );
+    // a node whose source a layer answers keeps that name
+    assert_eq!(
+        named("/a/x.rs:source"),
+        vec![Value::Str("api-gateway".into())]
+    );
+    // the path and the printed locator are the run's arbor's
+    assert_eq!(named("/b/deep:path"), vec![Value::Str("/b/deep".into())]);
+}
+
+/// The session's digest settings: each of the three by an option of
+/// its own, `=off` to stop, in the record of settings where it is
+/// on, and read by a host before a run starts.
+#[test]
+fn the_session_asks_for_digests() {
+    let t = provenanced();
+    let memory = crate::session_memory();
+    let run = crate::Run {
+        session: Some(memory.clone()),
+        ..crate::Run::ambient()
+    };
+    let line = |q: &str| {
+        crate::Query::parse(q, &t)
+            .expect("a query")
+            .run(&t, &run)
+            .map(|out| match out.result {
+                QueryResult::Values(vs) => vs,
+                QueryResult::Nodes(_) => Vec::new(),
+            })
+    };
+    assert_eq!(memory.borrow().digests, crate::EntryDigests::default());
+    line("session(--ancestry-digest --node-digest)").expect("set");
+    assert_eq!(
+        memory.borrow().digests,
+        crate::EntryDigests {
+            node: true,
+            ancestry: true,
+            subtree: false
+        }
+    );
+    let Value::Record(settings) = &line("session").expect("read")[0] else {
+        panic!("a record")
+    };
+    let on: Vec<&str> = settings
+        .iter()
+        .filter(|(_, v)| *v == Value::Bool(true))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(on, ["node-digest", "ancestry-digest"]);
+    line("session(--node-digest=off --subtree-digest)").expect("set");
+    assert_eq!(
+        memory.borrow().digests,
+        crate::EntryDigests {
+            node: false,
+            ancestry: true,
+            subtree: true
+        }
+    );
+    // anything else after the option is refused
+    assert!(line("session(--subtree-digest=3)").is_err());
+    // what a line asks, for a host that reads it before the run: the
+    // session's settings, with what the statement at its head says
+    let standing = memory.borrow().digests;
+    assert_eq!(crate::digests_asked("/a/x.rs:name", standing), standing);
+    assert_eq!(
+        crate::digests_asked(
+            "session(--ancestry-digest=off --node-digest) | /a",
+            standing
+        ),
+        crate::EntryDigests {
+            node: true,
+            ancestry: false,
+            subtree: true
+        }
+    );
+    let parsed = crate::Query::parse("session(--subtree-digest=off) | /a", &t).expect("a query");
+    assert_eq!(
+        parsed.asks_digests(standing),
+        crate::EntryDigests {
+            node: false,
+            ancestry: true,
+            subtree: false
+        }
     );
 }
 
@@ -4630,7 +5073,7 @@ struct Declaring {
     asked: std::cell::Cell<usize>,
 }
 
-impl AstAdapter for Declaring {
+impl ArborAdapter for Declaring {
     fn root(&self) -> NodeId {
         self.inner.root()
     }
@@ -4884,7 +5327,7 @@ struct Withholding {
     dropped_nodes: bool,
 }
 
-impl AstAdapter for Withholding {
+impl ArborAdapter for Withholding {
     fn root(&self) -> NodeId {
         self.inner.root()
     }
@@ -4989,6 +5432,25 @@ fn withheld_data_reads_absent_with_one_warning() {
     let (vs, diags) = run_omitting("//a(->e)* @| collapse | ::salary @| count", false);
     assert_eq!(vs.unwrap(), vec![Value::Int(4)]);
     assert_eq!(diags.iter().filter(|d| d.code == "OMITTED").count(), 1);
+    // and so does a rendering, which prints what is there: the two
+    // that print a table alike (`pretty` was refused where `csv`
+    // went on; the review of 2026-12-17, commands-stdlib D1)
+    for render in ["csv", "pretty", "json"] {
+        let q = format!("//a(->e)* @| collapse | %(::salary; ::grade) @| {render}");
+        let (vs, diags) = run_omitting(&q, false);
+        assert!(vs.is_ok(), "{render}: {vs:?}");
+        assert_eq!(
+            diags.iter().filter(|d| d.code == "OMITTED").count(),
+            1,
+            "{render}: {diags:?}"
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.severity == crate::diagnostic::Severity::Error),
+            "{render}: {diags:?}"
+        );
+    }
 }
 
 #[test]
@@ -5203,7 +5665,11 @@ fn a_path_quotes_a_name_only_where_a_bare_step_would_not_spell_it() {
 /// the origins of a match's groups, cost a scan that asks for none
 /// of it half a per cent, and the groups went behind one pointer
 /// instead. The sizes are held here so that a growth is a decision
-/// taken with the instruction counts in hand.
+/// taken with the instruction counts in hand. (The thread was 464
+/// bytes until 0.80: a walk's facts, four lists and a budget that
+/// the threads of a group's exit alone have, stood in every thread,
+/// and went behind a pointer when the path's captures took eight
+/// bytes more.)
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn the_thread_and_the_scope_keep_their_size() {
@@ -5211,7 +5677,7 @@ fn the_thread_and_the_scope_keep_their_size() {
     let thread = std::mem::size_of::<crate::thread::Thread<GraphExt>>();
     let scope = std::mem::size_of::<crate::pipeline::Scope<'_, GraphExt>>();
     assert!(
-        thread <= 464 && scope <= 216,
-        "Thread<GraphExt> is {thread} bytes (held to 464), Scope<GraphExt> {scope} (held to 216)"
+        thread <= 304 && scope <= 216,
+        "Thread<GraphExt> is {thread} bytes (held to 304), Scope<GraphExt> {scope} (held to 216)"
     );
 }

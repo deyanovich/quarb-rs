@@ -99,10 +99,10 @@ fn outside_quotes_the_first_question_mark_opens_the_options() {
     let d = dir("bare");
     let (ok, _, err) = run(&d, &["/n::", "what?.json"]);
     assert!(!ok);
-    assert!(err.contains(r#"unknown option ".json" on what"#), "{err}");
+    assert!(err.contains("unknown option '.json' on what"), "{err}");
     // an option after the closing quote is held as any option is
     let (ok, _, err) = run(&d, &["/n::", r#""what?.json"?nosuch=1"#]);
     assert!(!ok);
-    assert!(err.contains(r#"unknown option "nosuch=1""#), "{err}");
+    assert!(err.contains("unknown option 'nosuch='"), "{err}");
     let _ = std::fs::remove_dir_all(&d);
 }

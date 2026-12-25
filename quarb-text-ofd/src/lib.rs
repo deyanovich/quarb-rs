@@ -40,7 +40,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
@@ -119,6 +119,10 @@ pub struct OfdText {
     /// `DocInfo`, as (key, value): the declared identity.
     identity: Vec<(String, String)>,
     n_pages: usize,
+    /// The ordinals of the siblings whose names repeat, as the
+    /// node's path writes them, listed once a parent however many
+    /// of its children are printed ([`quarb::SiblingOrdinals`]).
+    ordinals: quarb::SiblingOrdinals,
 }
 
 /// Whether the bytes are a zip holding an `OFD.xml` entry — the
@@ -290,6 +294,7 @@ fn assemble(
             }
         }
         return OfdText {
+            ordinals: Default::default(),
             nodes,
             identity,
             n_pages,
@@ -340,6 +345,7 @@ fn assemble(
         take_until(&mut nodes, sn, outline.get(i + 1).map(|e| &e.dest));
     }
     OfdText {
+        ordinals: Default::default(),
         nodes,
         identity,
         n_pages,
@@ -762,7 +768,7 @@ impl OfdText {
     /// page as `page 1`, where their address is their path. A line's
     /// page and place are read at `:::page`, `:::x` and `:::y`.
     pub fn locator(&self, node: NodeId) -> String {
-        quarb::locator_path(self, node)
+        quarb::locator_path_held(self, node, &self.ordinals)
     }
 }
 
@@ -823,7 +829,7 @@ fn document_property(
     None
 }
 
-impl AstAdapter for OfdText {
+impl ArborAdapter for OfdText {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false

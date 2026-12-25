@@ -2,7 +2,7 @@
 
 use quarb_objstore::ObjstoreAdapter;
 
-fn values(a: &impl quarb::AstAdapter, q: &str) -> Vec<String> {
+fn values(a: &impl quarb::ArborAdapter, q: &str) -> Vec<String> {
     match quarb::run(q, a).unwrap() {
         quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
         quarb::QueryResult::Nodes(ns) => ns.iter().map(|n| format!("{n:?}")).collect(),

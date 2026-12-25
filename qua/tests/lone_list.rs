@@ -145,7 +145,7 @@ fn the_written_forms_and_the_top_level_are_quiet() {
             "8 12",
         ),
         // threads handed to the pipe
-        ("= 1 | (^/*::title @| count)", "3"),
+        ("^ | 1 | (^/*::title @| count)", "3"),
         // one thread that holds no list
         ("= 7 | ($_ @| count)", "1"),
         // the top level: a list in one thread was always one thread

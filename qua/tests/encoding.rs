@@ -75,6 +75,59 @@ fn koi8r(s: &str) -> Vec<u8> {
         .collect()
 }
 
+/// A file of a directory is a text under the same rule as a member
+/// of an archive and a file mounted alone (Readings, Source
+/// Encoding: "The same step decodes every byte sequence an adapter
+/// receives as text, whatever its container"): the mount's option, a
+/// byte order mark, the format's declaration, UTF-8. A directory
+/// asked UTF-8 alone, so a UTF-16 file with its mark was its bytes
+/// and `?encoding=` changed nothing (the review of 2026-12-17,
+/// adapters B2). A file that none of them makes a text stays its
+/// bytes.
+#[test]
+fn a_file_of_a_directory_is_a_text_under_the_mounts_rule() {
+    let dir = fixture("plain-directory");
+    // UTF-16, little end first, with its mark
+    let mut marked = vec![0xFF, 0xFE];
+    marked.extend("Sing".encode_utf16().flat_map(u16::to_le_bytes));
+    std::fs::write(dir.join("directory/marked.txt"), &marked).unwrap();
+    std::fs::write(dir.join("directory/blob.bin"), [0u8, 159, 146, 150, 255]).unwrap();
+    // the mark
+    assert_eq!(text(&dir, &["/marked.txt | ::", "directory"]), "Sing");
+    // the option
+    assert_eq!(
+        text(&dir, &["/k.txt | ::", "directory?encoding=koi8-r"]),
+        "Ахилл"
+    );
+    // the format's own declaration
+    assert_eq!(
+        text(
+            &dir,
+            &[
+                r#"/iliada.xml | :: | [$_ *= "Гнев, богиня"] @| count"#,
+                "directory"
+            ]
+        ),
+        "1"
+    );
+    // nothing said, and no UTF-8: the bytes, as before
+    assert_eq!(
+        text(&dir, &["/* | %(:name; kind = (:: | type))", "directory"]),
+        "%(name = \"blob.bin\"; kind = \"bytes\")\n\
+         %(name = \"iliada.xml\"; kind = \"text\")\n\
+         %(name = \"k.txt\"; kind = \"bytes\")\n\
+         %(name = \"marked.txt\"; kind = \"text\")\n\
+         %(name = \"page.html\"; kind = \"text\")"
+    );
+    // a text can be held to a notation, where bytes could not
+    let (_, err, ok) = qua(&dir, &["/marked.txt<json>", "directory"]);
+    assert!(ok, "{err}");
+    assert!(
+        err.starts_with("warning NOT_IN_NOTATION (/marked.txt<json>): "),
+        "{err}"
+    );
+}
+
 fn qua(dir: &Path, args: &[&str]) -> (Vec<u8>, String, bool) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
         .env("QUARB_LOCALE", "C")
@@ -319,7 +372,8 @@ fn a_repository_and_a_mailbox_take_the_option() {
     assert!(!ok);
     assert_eq!(
         err,
-        "Error: unknown option \"graft\" on git:repo: it takes encoding= alone"
+        "error SYNTAX (mount): parse error: unknown option 'graft' on git:repo: it takes \
+         encoding= alone"
     );
 
     // a mailbox whose headers and body are Latin-1, with no charset said
@@ -341,7 +395,10 @@ fn a_repository_and_a_mailbox_take_the_option() {
     );
     let (_, err, ok) = qua(&dir, &["/1::subject", "mail:box.mbox?encoding=nosuch"]);
     assert!(!ok);
-    assert_eq!(err, "Error: unknown encoding label \"nosuch\"");
+    assert_eq!(
+        err,
+        "error SYNTAX (mount): parse error: unknown encoding label \"nosuch\""
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

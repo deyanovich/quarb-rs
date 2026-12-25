@@ -42,7 +42,7 @@ The two files are at <https://data.quarb.org/guides/org-session.quai>
 and <https://data.quarb.org/guides/org.json>.
 
 A cell of the file is a line indented by four spaces. The second
-cell continues the first by its label and keeps its answer in the
+cell continues the first by its label and keeps its result in the
 session's memory under a name, `| ,go`, and the third reads it
 back with `$,go`. `&N!` runs a line again on the source as it is
 now, and `&N=` reprints what the line printed when it first ran.

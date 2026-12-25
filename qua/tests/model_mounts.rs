@@ -268,5 +268,7 @@ fn an_aliased_row_gives_its_sources_record() {
         qua(&dir, "/library/book[1] | :props"),
         "@(::title; ::year; ::author)"
     );
-    assert_eq!(qua(&dir, "/tongues/tongue[1] | %"), "%()");
+    // (the default projection is the property with the empty name, the
+    // user's ruling of 2026-12-22 on the digests, AT3: a record holds it)
+    assert_eq!(qua(&dir, "/tongues/tongue[1] | %"), r#"%("" = "Greek")"#);
 }

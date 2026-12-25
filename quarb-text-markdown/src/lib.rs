@@ -367,12 +367,16 @@ fn blocks_from(text: &str, base: Option<usize>) -> Vec<Block> {
                         // row's by its number and the cell's place in
                         // it; a header cell is no node, and its marks
                         // are the table's, with no place (row 0)
+                        let text = cap.take().unwrap_or_default();
+                        // (a citation in the cell is a mark of the
+                        // cell, as in a paragraph: text W4)
+                        scan_citations(&text, &mut marks.cites);
                         if !marks.is_empty() {
                             let row = if t.in_head { 0 } else { t.rows.len() + 1 };
                             t.marks
                                 .push((row, t.row.len() + 1, std::mem::take(&mut marks)));
                         }
-                        t.row.push(cap.take().unwrap_or_default());
+                        t.row.push(text);
                     }
                 }
                 TagEnd::TableHead => {
@@ -460,6 +464,17 @@ fn blocks_from(text: &str, base: Option<usize>) -> Vec<Block> {
                 marks
                     .callouts
                     .push((name.to_string(), Some(at as u32), placed(range.start)));
+            }
+            // A line break written as markup in a table's cell,
+            // `<br>`, `<br/>`, `<br />`: a space, as the Readings say
+            // of a cell ("a line break and the break between two
+            // blocks of a cell a space") and as the HTML reading
+            // reads the same cell. (It was dropped with every other
+            // raw element, and the words on its two sides read as
+            // one: `The Iliad<br>The Odyssey` was "The IliadThe
+            // Odyssey". Lang's finding of 2026-12-18, fix F41.)
+            Event::InlineHtml(html) if table.is_some() && cap.is_some() && is_break(&html) => {
+                sink(&mut cap, &mut run, " ")
             }
             // Raw HTML, task-list checkboxes, math: not prose.
             Event::Html(_)
@@ -566,6 +581,16 @@ fn heading_level(level: HeadingLevel) -> u8 {
 
 /// Inline content goes to the open capture if any, else to the
 /// bare run (a tight item's own text).
+/// Whether a raw inline element is the line break, `<br>`, with or
+/// without the closing slash and whatever attributes it bears.
+fn is_break(html: &str) -> bool {
+    html.trim()
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .and_then(|inner| inner.split(|c: char| c.is_whitespace() || c == '/').next())
+        .is_some_and(|name| name.eq_ignore_ascii_case("br"))
+}
+
 fn sink(cap: &mut Option<String>, run: &mut String, text: &str) {
     match cap {
         Some(c) => c.push_str(text),
@@ -590,6 +615,13 @@ fn drain_callouts(callouts: &mut Vec<(String, Option<u32>, Option<u32>)>, out: &
 /// Emit the bare run as its block, and after it the marks met in it.
 fn flush(run: &mut String, marks: &mut Marks, out: &mut Vec<Block>) {
     if !run.trim().is_empty() {
+        // A citation is a mark wherever it stands (the Readings,
+        // Citations: "A `cit` node is the citation mark", with no
+        // word on the block it stands in): in a tight item's run as
+        // in a paragraph. (The paragraph and the heading alone were
+        // scanned, so `- see [@homer, I.2]` had no `cit`. The review
+        // of 2026-12-17, text W4.)
+        scan_citations(run, &mut marks.cites);
         out.push(Block::Text { text: run.clone() });
     }
     // (marks with no text beside them, a list item that holds a

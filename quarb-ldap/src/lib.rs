@@ -28,7 +28,7 @@
 //! own commas.
 
 use ldap3::{LdapConn, Scope, SearchEntry};
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -66,6 +66,19 @@ fn below_base<'a>(dn: &'a str, base: &str) -> Option<&'a str> {
     tail.eq_ignore_ascii_case(base)
         .then(|| names.strip_suffix(','))?
         .filter(|names| !names.is_empty())
+}
+
+/// An entry's identifier: its names below the base ([`below_base`])
+/// as its distinguished name writes them, one step, written as a
+/// step writes a name, so in quotes, `"cn=homer,ou=authors"` (the
+/// user's ruling of 2026-12-23, L123: "An identifier is steps, and
+/// every step is written as a step writes a name, in quotes where a
+/// bare name does not spell it, whatever the source and whoever made
+/// the identifier: one that a source keeps as a single text is one
+/// step"). The directory keeps a distinguished name as one text.
+/// Until 0.80 the names stood as they are, `cn=homer,ou=authors`.
+fn identifier(dn: &str, base: &str) -> Option<String> {
+    below_base(dn, base).map(quarb::step_name)
 }
 
 /// A decoded entry: its DN and attributes (lowercased keys,
@@ -153,17 +166,22 @@ fn parse_target(target: &str) -> Result<Target, LdapError> {
         return Err(LdapError::Target(quarb::target::Quoted::of(target)));
     };
     let rest = &target[scheme.len() + 3..];
-    let (authority, base) = rest
+    // The login first, as every adapter parts one
+    // (`quarb::target::userinfo_of`), and the base after the host.
+    // (The address was cut at its first `/` and the login taken off
+    // what stood before: a password that held a `/` was cut in two.)
+    let (login, after) = quarb::target::userinfo_of(rest);
+    let (hostport, base) = after
         .split_once('/')
         .ok_or_else(|| LdapError::Target(quarb::target::Quoted::of(target)))?;
-    let (creds, hostport) = match authority.rsplit_once('@') {
-        Some((c, h)) => {
+    let creds = match login {
+        Some(c) => {
             let (u, p) = c
                 .split_once(':')
                 .ok_or_else(|| LdapError::Target(quarb::target::Quoted::of(target)))?;
-            (Some((pct_decode(u), pct_decode(p))), h)
+            Some((pct_decode(u), pct_decode(p)))
         }
-        None => (None, authority),
+        None => None,
     };
     let hostport = if hostport.contains(':') {
         hostport.to_string()
@@ -206,12 +224,17 @@ impl LdapAdapter {
         let root_entry = adapter
             .read_entry(&base)?
             .ok_or_else(|| LdapError::Bind(format!("base DN not found or not readable: {base}")))?;
+        // (the root answers to the base as the mount string writes
+        // it and as the server does, where the two differ)
+        let said = root_entry.dn.to_ascii_lowercase();
         let idx = adapter.push_entry(root_entry);
         let root = adapter.push_node(idx, None);
-        adapter
-            .by_dn
-            .borrow_mut()
-            .insert(base.to_ascii_lowercase(), root);
+        let mut by_dn = adapter.by_dn.borrow_mut();
+        by_dn.insert(base.to_ascii_lowercase(), root);
+        if !said.is_empty() {
+            by_dn.insert(said, root);
+        }
+        drop(by_dn);
         Ok(adapter)
     }
 
@@ -272,6 +295,12 @@ impl LdapAdapter {
                 ));
             }
         }
+        // The library hands an entry's attributes as a hashed map,
+        // which has lost the server's order and walks in another one
+        // every run: an entry's properties, `:props` and its record,
+        // stood in no stable order. They stand by name (found for
+        // the talk on a node's digest, 2026-12-22).
+        attrs.sort_by(|a, b| a.0.cmp(&b.0));
         Entry {
             rdn: rdn_of(&se.dn),
             dn: se.dn,
@@ -321,7 +350,7 @@ fn denied(e: &ldap3::LdapError) -> bool {
     matches!(e, ldap3::LdapError::LdapResult { result } if matches!(result.rc, 32 | 50))
 }
 
-impl AstAdapter for LdapAdapter {
+impl ArborAdapter for LdapAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -385,13 +414,28 @@ impl AstAdapter for LdapAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The entries under an entry are a set under their names, each
+    /// its relative distinguished name (spec: Digests, "The chain and
+    /// the nesting"). An entry's attributes are its properties.
+    fn children_stand(&self, _node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        Some(quarb::adapter::ChildrenStand::Members)
+    }
+
     /// An entry's names below the base of the mount, as its
-    /// distinguished name writes them, `cn=homer,ou=authors`: the
+    /// distinguished name writes them, one step,
+    /// `"cn=homer,ou=authors"` ([`identifier`]): the
     /// mount string holds the base (spec: Data Provenance). The base
-    /// itself has no name below it.
+    /// itself has no name below it. The base is cut off as the server
+    /// writes it, the root entry's own name read at the connect: the
+    /// mount string may write the same base otherwise, a space after
+    /// a comma or another escape, and cut by that text no entry
+    /// answered an identifier, with no word said (the review of
+    /// 2026-12-17, adapters B16).
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let said = self.dn(self.root());
+        let base = if said.is_empty() { &self.base } else { &said };
         quarb::Provenance {
-            dpid: below_base(&self.dn(node), &self.base).map(str::to_string),
+            dpid: identifier(&self.dn(node), base),
             ..quarb::Provenance::default()
         }
     }
@@ -560,6 +604,32 @@ mod tests {
         assert_eq!(below_base("dc=example", base), None);
         assert_eq!(below_base("ou=authors,dc=other,dc=example", base), None);
         assert_eq!(below_base("cn=homer", ""), Some("cn=homer"));
+        // the names are one step of the identifier, in quotes where
+        // a bare step does not spell them, a `/` and a mark of the
+        // provenance string among them
+        assert_eq!(
+            identifier("cn=homer,ou=authors,DC=Library,dc=example", base).as_deref(),
+            Some(r#""cn=homer,ou=authors""#)
+        );
+        assert_eq!(
+            identifier(
+                "cn=Iliad/Odyssey: epics,ou=works,dc=library,dc=example",
+                base
+            )
+            .as_deref(),
+            Some(r#""cn=Iliad/Odyssey: epics,ou=works""#)
+        );
+        assert_eq!(identifier(base, base), None);
+        // a base written otherwise than the server writes it is no
+        // suffix of an entry's name: the identifier is cut by the
+        // server's own writing of the base (`provenance`)
+        assert_eq!(
+            below_base(
+                "cn=homer,ou=authors,dc=library,dc=example",
+                "dc=library, dc=example"
+            ),
+            None
+        );
     }
 
     #[test]

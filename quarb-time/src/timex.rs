@@ -663,7 +663,7 @@ fn tail(s: &str, n: usize) -> &str {
 
 /// The locales that carry lists, in the order the refusal names
 /// them.
-pub const CARRIED: &str = "en, zh, es, ar, pt, ru, ja, de, fr, tr, it";
+pub const CARRIED: &str = "en, zh, es, ar, pt, ru, ja, de, fr, tr, it, hr";
 
 fn compiled(locale: &str) -> Option<&'static Compiled> {
     static TABLE: OnceLock<std::sync::Mutex<HashMap<String, &'static Compiled>>> = OnceLock::new();
@@ -1085,6 +1085,355 @@ mod tests {
                 "06.10.1899 → date 1899-10-06",
             ]
         );
+    }
+
+    #[test]
+    fn croatian() {
+        assert_eq!(
+            read(
+                "6. listopada 1899. godine stigao je. Sljedećeg dana pisao joj je. \
+                 Za dva mjeseca stigao je odgovor. Dva mjeseca kasnije otišao je. \
+                 Te večeri padala je kiša.",
+                "hr-HR"
+            ),
+            [
+                "6. listopada 1899. godine → date 1899-10-06",
+                "Sljedećeg dana → relative +P1D",
+                "Za dva mjeseca → relative +P2M",
+                "Dva mjeseca kasnije → relative +P2M",
+                "Te večeri → vague -",
+            ]
+        );
+        assert_eq!(
+            read(
+                "u listopadu 1899. godine; 1812. godine; 8. travnja; za tjedan \
+                 dana; prije dvadeset i jednu godinu; tri dana kasnije; jučer; \
+                 prekosutra",
+                "hr-HR"
+            ),
+            [
+                "u listopadu 1899. godine → date 1899-10",
+                "1812. godine → date 1812",
+                "8. travnja → date XXXX-04-08",
+                "za tjedan dana → relative +P1W",
+                "prije dvadeset i jednu godinu → relative -P21Y",
+                "tri dana kasnije → relative +P3D",
+                "jučer → relative -P1D",
+                "prekosutra → relative +P2D",
+            ]
+        );
+        assert_eq!(
+            read(
+                "u sljedeću srijedu; prošli ponedjeljak; pet minuta; u šest sati \
+                 navečer; nekoliko dana kasnije; 06.10.1899.",
+                "hr-HR"
+            ),
+            [
+                "u sljedeću srijedu → relative +1WE",
+                "prošli ponedjeljak → relative -1MO",
+                "pet minuta → duration PT5M",
+                "u šest sati navečer → time T18",
+                "nekoliko dana kasnije → vague -",
+                "06.10.1899 → date 1899-10-06",
+            ]
+        );
+        // the tag is read by its language: `hr` and `hr-HR` are one table
+        assert_eq!(
+            read("za tri dana; prošli ponedjeljak; u pola osam", "hr"),
+            [
+                "za tri dana → relative +P3D",
+                "prošli ponedjeljak → relative -1MO",
+                "u pola osam → time T07:30",
+            ]
+        );
+        assert_eq!(
+            read("za tri dana; prošli ponedjeljak; u pola osam", "hr"),
+            read("za tri dana; prošli ponedjeljak; u pola osam", "hr-HR")
+        );
+        // the clock in words: the minutes short of the hour, the half
+        // and the quarter, the point as the separator
+        assert_eq!(
+            read(
+                "u srijedu, 2. listopada, u 22:35; deset minuta do devet navečer; \
+                 pet minuta prije ponoći; četvrt do devet; u osam i pol; u osam i \
+                 četvrt navečer; u osam sati i deset minuta; u 18.30 sati; u podne; \
+                 o ponoći",
+                "hr-HR"
+            ),
+            [
+                "u srijedu, 2. listopada → date XXXX-10-02",
+                "u 22:35 → time T22:35",
+                "deset minuta do devet navečer → time T20:50",
+                "pet minuta prije ponoći → time T23:55",
+                "četvrt do devet → time T08:45",
+                "u osam i pol → time T08:30",
+                "u osam i četvrt navečer → time T20:15",
+                "u osam sati i deset minuta → time T08:10",
+                "u 18.30 sati → time T18:30",
+                "u podne → time T12",
+                "o ponoći → time T00",
+            ]
+        );
+        // the year by its word, a month after `u`, the day alone, the
+        // numeric date with and without spaces
+        assert_eq!(
+            read(
+                "Godine 1899. stigao je; u 1899. godini; 5. studenog 1899.; u \
+                 studenome; 15. u mjesecu; 6. 10. 1899.; u 6.10.1899.",
+                "hr-HR"
+            ),
+            [
+                "Godine 1899 → date 1899",
+                "u 1899. godini → date 1899",
+                "5. studenog 1899 → date 1899-11-05",
+                "u studenome → date XXXX-11",
+                "15. u mjesecu → date XXXX-XX-15",
+                "6. 10. 1899 → date 1899-10-06",
+                "u 6.10.1899 → date 1899-10-06",
+            ]
+        );
+        // a bare unit is one (`sat kasnije`, `godinu dana kasnije`), half
+        // an hour is not an hour, `koji dan` is a few days, and a unit
+        // after `svaki` or before a month's name is no offset
+        assert_eq!(
+            read(
+                "pola sata kasnije; sat kasnije; godinu dana kasnije; prije sat \
+                 vremena; tjedan dana; koji dan kasnije; svaki dan prije posla; za \
+                 mjesec svibanj",
+                "hr-HR"
+            ),
+            [
+                "sat kasnije → relative +PT1H",
+                "godinu dana kasnije → relative +P1Y",
+                "prije sat vremena → relative -PT1H",
+                "tjedan dana → duration P1W",
+                "koji dan kasnije → vague -",
+            ]
+        );
+        assert_eq!(
+            read(
+                "sutradan; sinoć; prekjučer; lani; dogodine; prošlog tjedna; idući \
+                 mjesec; sljedeće godine; prošle srijede; idućeg petka",
+                "hr-HR"
+            ),
+            [
+                "sutradan → relative +P1D",
+                "sinoć → relative -P1D",
+                "prekjučer → relative -P2D",
+                "lani → relative -P1Y",
+                "dogodine → relative +P1Y",
+                "prošlog tjedna → relative -P1W",
+                "idući mjesec → relative +P1M",
+                "sljedeće godine → relative +P1Y",
+                "prošle srijede → relative -1WE",
+                "idućeg petka → relative +1FR",
+            ]
+        );
+        assert_eq!(
+            read(
+                "tog dana; jednog dana; uskoro; nedavno; prije nekoliko godina; u \
+                 subotu; ujutro",
+                "hr-HR"
+            ),
+            [
+                "tog dana → vague -",
+                "jednog dana → vague -",
+                "uskoro → vague -",
+                "nedavno → vague -",
+                "prije nekoliko godina → vague -",
+                "u subotu → vague -",
+                "ujutro → vague -",
+            ]
+        );
+        assert_eq!(
+            read(
+                "tijekom tri dana; u roku od osam dana; dvadeset i jedan dan; \
+                 dvadeset tri godine",
+                "hr-HR"
+            ),
+            [
+                "tijekom tri dana → duration P3D",
+                "u roku od osam dana → duration P8D",
+                "dvadeset i jedan dan → duration P21D",
+                "dvadeset tri godine → duration P23Y",
+            ]
+        );
+        // the tail of a larger number is not read
+        assert!(read("u 1.920 sati, ili u 115.200 minuta", "hr-HR").is_empty());
+        assert_eq!(
+            read("sto dvadeset godina; sto godina", "hr-HR"),
+            ["sto godina → duration P100Y"]
+        );
+        // after `od` the minutes and the hour are a range; a number, `do`,
+        // a number is no clock time; `svi` is no month
+        assert_eq!(
+            read(
+                "od pet minuta do dva sata; pet do osam; Bilo ih je 12. Svi su \
+                 otišli.",
+                "hr-HR"
+            ),
+            ["pet minuta → duration PT5M", "dva sata → duration PT2H"]
+        );
+        // `prije podne` in two words is no part of the day
+        assert_eq!(
+            read(
+                "dva sata prije podne; u deset sati prijepodne; u tri sata poslije \
+                 podne; sat prije podne; u jedanaest sati noću",
+                "hr-HR"
+            ),
+            [
+                "dva sata prije → relative -PT2H",
+                "podne → time T12",
+                "u deset sati prijepodne → time T10",
+                "u tri sata poslije podne → time T15",
+                "sat prije → relative -PT1H",
+                "podne → time T12",
+                "u jedanaest sati noću → time T23",
+            ]
+        );
+    }
+
+    /// One phrase or more for each rule of the Croatian table, in the
+    /// table's order. Each is found whole; the point that ends a
+    /// phrase stays with the sentence.
+    #[test]
+    fn croatian_rule_by_rule() {
+        for (text, found) in [
+            // dates
+            ("u srijedu, 2. listopada 1899. godine", "date 1899-10-02"),
+            ("petak, 13. lipnja", "date XXXX-06-13"),
+            ("6. listopada 1899. godine", "date 1899-10-06"),
+            ("5. studenog 1899.", "date 1899-11-05"),
+            ("8. travnja", "date XXXX-04-08"),
+            ("u listopadu 1899. godine", "date 1899-10"),
+            ("do veljače 1900.", "date 1900-02"),
+            ("u 1899. godini", "date 1899"),
+            ("1812. godine", "date 1812"),
+            ("1941. g.", "date 1941"),
+            ("godine 1899.", "date 1899"),
+            ("u svibnju", "date XXXX-05"),
+            ("15. u mjesecu", "date XXXX-XX-15"),
+            ("6. 10. 1899.", "date 1899-10-06"),
+            ("06.10.1899.", "date 1899-10-06"),
+            // clock times
+            ("u 6:30 ujutro", "time T06:30"),
+            ("18:30 sati", "time T18:30"),
+            ("u 18.30", "time T18:30"),
+            ("18.30 sati", "time T18:30"),
+            ("u osam sati i deset minuta", "time T08:10"),
+            ("deset minuta do osam", "time T07:50"),
+            ("pet minuta prije devet navečer", "time T20:55"),
+            ("deset minuta poslije osam", "time T08:10"),
+            ("pet minuta do ponoći", "time T23:55"),
+            ("pet minuta nakon ponoći", "time T00:05"),
+            ("dvadeset minuta do podne", "time T11:40"),
+            ("deset minuta iza podneva", "time T12:10"),
+            ("u pola osam", "time T07:30"),
+            ("pola osam navečer", "time T19:30"),
+            ("četvrt do devet", "time T08:45"),
+            ("u osam i pol", "time T08:30"),
+            ("u osam i četvrt", "time T08:15"),
+            ("u šest sati navečer", "time T18"),
+            ("u jedan sat", "time T01"),
+            ("u 18 h", "time T18"),
+            ("osam sati ujutro", "time T08"),
+            ("u pet popodne", "time T17"),
+            ("u podne", "time T12"),
+            ("o ponoći", "time T00"),
+            // the fixed relatives
+            ("prekosutra", "relative +P2D"),
+            ("prekjučer", "relative -P2D"),
+            ("sljedećeg dana", "relative +P1D"),
+            ("sutradan", "relative +P1D"),
+            ("sutra", "relative +P1D"),
+            ("idućeg jutra", "relative +P1D"),
+            ("sljedeće noći", "relative +P1D"),
+            ("jučer", "relative -P1D"),
+            ("prethodnog dana", "relative -P1D"),
+            ("sinoć", "relative -P1D"),
+            ("prošle noći", "relative -P1D"),
+            ("danas", "relative +P0D"),
+            ("istog dana", "relative +P0D"),
+            ("sljedeći tjedan", "relative +P1W"),
+            ("idućeg tjedna", "relative +P1W"),
+            ("prošli tjedan", "relative -P1W"),
+            ("prošlog tjedna", "relative -P1W"),
+            ("sljedeći mjesec", "relative +P1M"),
+            ("prošli mjesec", "relative -P1M"),
+            ("sljedeće godine", "relative +P1Y"),
+            ("dogodine", "relative +P1Y"),
+            ("prošle godine", "relative -P1Y"),
+            ("lani", "relative -P1Y"),
+            ("preklani", "relative -P2Y"),
+            // counted offsets, and the bare unit that is one
+            ("za tri dana", "relative +P3D"),
+            ("nakon dviju godina", "relative +P2Y"),
+            ("tri dana kasnije", "relative +P3D"),
+            ("dva mjeseca nakon toga", "relative +P2M"),
+            ("za godinu dana", "relative +P1Y"),
+            ("za tjedan", "relative +P1W"),
+            ("nakon tjedan dana", "relative +P1W"),
+            ("dan kasnije", "relative +P1D"),
+            ("sat vremena kasnije", "relative +PT1H"),
+            ("prije pet godina", "relative -P5Y"),
+            ("prije dvadeset i jednu godinu", "relative -P21Y"),
+            ("dva tjedna ranije", "relative -P2W"),
+            ("tri dana prije toga", "relative -P3D"),
+            ("prije sat vremena", "relative -PT1H"),
+            ("prije godinu dana", "relative -P1Y"),
+            ("mjesec dana ranije", "relative -P1M"),
+            ("dan prije", "relative -P1D"),
+            // the next and the last weekday
+            ("sljedeći ponedjeljak", "relative +1MO"),
+            ("u sljedeću srijedu", "relative +1WE"),
+            ("idućeg petka", "relative +1FR"),
+            ("prošli ponedjeljak", "relative -1MO"),
+            ("prošle subote", "relative -1SA"),
+            // vague
+            ("te večeri", "vague -"),
+            ("tog dana", "vague -"),
+            ("iste noći", "vague -"),
+            ("u to vrijeme", "vague -"),
+            ("ove godine", "vague -"),
+            ("ovaj tjedan", "vague -"),
+            ("jednog dana", "vague -"),
+            ("jedne večeri", "vague -"),
+            ("nekoć", "vague -"),
+            ("jednom davno", "vague -"),
+            ("uskoro", "vague -"),
+            ("nedavno", "vague -"),
+            ("ovih dana", "vague -"),
+            ("nedugo zatim", "vague -"),
+            ("malo kasnije", "vague -"),
+            ("za koji dan", "vague -"),
+            ("koji dan kasnije", "vague -"),
+            ("prije nekoliko godina", "vague -"),
+            ("za par dana", "vague -"),
+            ("nekoliko dana kasnije", "vague -"),
+            ("mnogo godina kasnije", "vague -"),
+            ("nakon nekog vremena", "vague -"),
+            ("neko vrijeme kasnije", "vague -"),
+            ("navečer", "vague -"),
+            ("poslije podne", "vague -"),
+            ("u zoru", "vague -"),
+            ("u subotu", "vague -"),
+            ("petak", "vague -"),
+            // durations
+            ("tijekom tri dana", "duration P3D"),
+            ("u roku od osam dana", "duration P8D"),
+            ("tijekom tjedna", "duration P1W"),
+            ("godinu dana", "duration P1Y"),
+            ("sat vremena", "duration PT1H"),
+            ("pet minuta", "duration PT5M"),
+            ("dvadeset i tri godine", "duration P23Y"),
+            ("sto godina", "duration P100Y"),
+        ] {
+            assert_eq!(
+                read(text, "hr-HR"),
+                [format!("{} → {found}", text.trim_end_matches('.'))],
+                "{text}"
+            );
+        }
     }
 
     #[test]

@@ -214,7 +214,7 @@ fn table_denormalizes() {
 /// same sections, the footer round-trips as the attribution.
 #[test]
 fn html_round_trips() {
-    use quarb::AstAdapter as _;
+    use quarb::ArborAdapter as _;
     let m = model();
     let html = quarb_text::render_node(&m, m.root(), quarb_text::Render::Html);
     let m2 = quarb_text_html::parse(&html);
@@ -424,7 +424,7 @@ const META_DOC: &str = r##"<!doctype html>
 
 #[test]
 fn head_declarations_land_on_the_document() {
-    use quarb::{AstAdapter, Value};
+    use quarb::{ArborAdapter, Value};
     let m = quarb_text_html::parse(META_DOC);
     let root = m.root();
     // The curated core: tags as traits, in trait spelling; the
@@ -560,7 +560,7 @@ fn head_declarations_answer_queries() {
 /// text fragment, and `| link` packages title, href, and text.
 #[test]
 fn links_narrow_as_far_as_html_allows() {
-    use quarb::{AstAdapter, Value};
+    use quarb::{ArborAdapter, Value};
     let doc = r##"<!doctype html><html><head><title>Capsa</title>
 <link rel="canonical" href="https://quarb.org/capsa.html"></head>
 <body><main><h1>Capsa</h1><h2 id="marks">Marks</h2>
@@ -643,7 +643,7 @@ fn a_callout_is_never_filed_on_a_neighbouring_block() {
             quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
             quarb::QueryResult::Nodes(ns) => ns
                 .iter()
-                .map(|n| quarb::AstAdapter::name(m, *n).unwrap_or_default())
+                .map(|n| quarb::ArborAdapter::name(m, *n).unwrap_or_default())
                 .collect(),
         }
     };
@@ -702,7 +702,7 @@ fn a_callout_alone_closes_the_block_before_it() {
             quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
             quarb::QueryResult::Nodes(ns) => ns
                 .iter()
-                .map(|n| quarb::AstAdapter::name(m, *n).unwrap_or_default())
+                .map(|n| quarb::ArborAdapter::name(m, *n).unwrap_or_default())
                 .collect(),
         }
     };

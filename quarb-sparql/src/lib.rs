@@ -26,7 +26,7 @@
 //! parameters ride the fragment, never reaching the server:
 //! `sparql:https://query.wikidata.org/sparql#limit=200`.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use serde_json::Value as Json;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -192,6 +192,10 @@ pub struct SparqlAdapter {
     key: Option<String>,
     lang: String,
     classes: Vec<String>,
+    /// Whether the sweep of the classes filled the bound
+    /// ([`SparqlAdapter::told_if_bounded`]): told where the root's
+    /// children are listed.
+    classes_bounded: bool,
     nodes: RefCell<Vec<Node>>,
     by_iri: RefCell<HashMap<String, NodeId>>,
 }
@@ -228,6 +232,7 @@ impl SparqlAdapter {
             key: param("key").map(|k| expand(&k)),
             lang: param("lang").unwrap_or_else(|| "en".to_string()),
             classes: Vec::new(),
+            classes_bounded: false,
             nodes: RefCell::new(vec![Node {
                 kind: Kind::Root,
                 name: None,
@@ -248,6 +253,7 @@ impl SparqlAdapter {
             })
             .collect();
         let mut adapter = adapter;
+        adapter.classes_bounded = rows.len() >= adapter.limit;
         for c in &classes {
             adapter.nodes.get_mut().push(Node {
                 kind: Kind::Class {
@@ -282,6 +288,30 @@ impl SparqlAdapter {
     /// complete; lang's finding of 2026-11-29.) The endpoint's URL
     /// is not printed, as the connect's failure does not print it:
     /// it may carry a password.
+    /// Tell of a listing that filled the adapter's bound and may be
+    /// cut there (LISTING_BOUNDED; the user's ruling of 2026-11-29,
+    /// decision 10). Every listing the adapter asks carries the
+    /// bound, and the members of a class were the one that told:
+    /// the facts of a resource, what points at it and the classes
+    /// of the graph were cut with no word, so a fact that was there
+    /// read as absent and a count answered the bound (the review of
+    /// 2026-12-17, bridges-sql B-D2). `listed` is what was listed,
+    /// `then` what follows of a cut.
+    fn told_if_bounded(&self, rows: usize, site: &str, listed: &str, then: &str) {
+        if rows < self.limit {
+            return;
+        }
+        quarb::record_warning(
+            quarb::diagnostic::LISTING_BOUNDED,
+            site,
+            format!(
+                "the listing of {listed} filled its bound of {} and may be cut there: {then}; \
+                 raise it with '#limit=N' on the target",
+                self.limit
+            ),
+        );
+    }
+
     fn listing(&self, what: &str, query: &str) -> Option<Vec<Json>> {
         match self.select(query) {
             Ok(rows) => Some(rows),
@@ -376,6 +406,12 @@ impl SparqlAdapter {
         ) else {
             return Facts::default();
         };
+        self.told_if_bounded(
+            rows.len(),
+            &format!("<{iri}>"),
+            &format!("the facts of <{iri}>"),
+            "a fact past the bound reads as absent",
+        );
         let mut facts = Facts::default();
         for b in &rows {
             let Some(p) = b.pointer("/p/value").and_then(|v| v.as_str()) else {
@@ -418,7 +454,7 @@ impl SparqlAdapter {
     }
 }
 
-impl AstAdapter for SparqlAdapter {
+impl ArborAdapter for SparqlAdapter {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false
@@ -438,6 +474,14 @@ impl AstAdapter for SparqlAdapter {
         }
         let class_iri = match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Root => {
+                if self.classes_bounded {
+                    self.told_if_bounded(
+                        self.limit,
+                        "the graph",
+                        "the graph's classes",
+                        "a class past the bound is not listed",
+                    );
+                }
                 return (1..=self.classes.len()).map(|i| NodeId(i as u64)).collect();
             }
             Kind::Resource { .. } => return Vec::new(),
@@ -494,6 +538,18 @@ impl AstAdapter for SparqlAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The graph holds its classes as a set under their names, and a
+    /// class its resources as a set under theirs (spec: Digests, "The
+    /// chain and the nesting"): each name is taken from the IRI, or is
+    /// a `?key=` property's value, and belongs to the datum. The order
+    /// a query listed them in is no part of the graph.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root | Kind::Class { .. } => Some(quarb::adapter::ChildrenStand::Members),
+            _ => None,
+        }
+    }
+
     /// The siblings of a node were read with it, so the names that
     /// repeat among them are told apart for nothing.
     fn siblings_held(&self, parent: NodeId) -> bool {
@@ -503,10 +559,14 @@ impl AstAdapter for SparqlAdapter {
             .is_some()
     }
 
-    /// A resource's IRI, and a class's.
+    /// A resource's IRI, and a class's: one step, written as a step
+    /// writes a name, so in quotes, `"http://example.org/ada"` (the
+    /// user's ruling of 2026-12-23, L123: "one that a source keeps as
+    /// a single text is one step"). Until 0.80 the IRI stood as it
+    /// is, and its colon and its slashes read as marks and steps.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         let dpid = match &self.nodes.borrow()[node.0 as usize].kind {
-            Kind::Class { iri, .. } | Kind::Resource { iri, .. } => Some(iri.clone()),
+            Kind::Class { iri, .. } | Kind::Resource { iri, .. } => Some(quarb::step_name(iri)),
             Kind::Root => None,
         };
         quarb::Provenance {
@@ -521,6 +581,29 @@ impl AstAdapter for SparqlAdapter {
             Kind::Class { .. } => vec!["class".to_string()],
             Kind::Resource { .. } => vec!["resource".to_string()],
         }
+    }
+
+    /// The names of a resource's properties: its literal facts. A
+    /// resource answered each by name and named none, so `| %` on
+    /// one was the empty record (B-D2). A class or the graph names
+    /// its children, as the default does.
+    fn property_names(&self, node: NodeId) -> Vec<String> {
+        let resource = matches!(
+            self.nodes.borrow()[node.0 as usize].kind,
+            Kind::Resource { .. }
+        );
+        if resource {
+            return self
+                .facts_of(node)
+                .props
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+        }
+        self.children(node)
+            .into_iter()
+            .filter_map(|c| self.name(c))
+            .collect()
     }
 
     fn property(&self, node: NodeId, name: &str) -> Option<Value> {
@@ -594,6 +677,12 @@ impl AstAdapter for SparqlAdapter {
         ) else {
             return Vec::new();
         };
+        self.told_if_bounded(
+            rows.len(),
+            &format!("<{iri}>"),
+            &format!("what points at <{iri}>"),
+            "a count over it answers the bound",
+        );
         rows.iter()
             .filter_map(|b| {
                 let p = b.pointer("/p/value").and_then(|v| v.as_str())?;

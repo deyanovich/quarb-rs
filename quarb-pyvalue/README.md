@@ -8,7 +8,7 @@ record and a `dict`, an instant and a `datetime` with its zone, a
 duration and a `timedelta`, a quantity and `quarb.Quantity`.
 
 It is a part of the engine and no adapter. The Python package
-hands its answers to Python with it. The `python:` mount and the
+hands its results to Python with it. The `python:` mount and the
 command libraries that wrap a Python package, `quarb-lib-numpy`,
 `quarb-lib-pandas`, `quarb-lib-scipy`, `quarb-lib-sklearn` and
 `quarb-lib-morph`, hand values in and take results out with it.

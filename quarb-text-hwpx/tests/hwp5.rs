@@ -3,7 +3,7 @@
 //! the XML package.
 use std::io::Write;
 
-use quarb::{AstAdapter, QueryResult, Value};
+use quarb::{ArborAdapter, QueryResult, Value};
 
 fn rec(tag: u16, level: u16, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -185,7 +185,7 @@ fn document() -> Vec<u8> {
     cfb.into_inner().into_inner()
 }
 
-fn values(q: &str, a: &impl AstAdapter) -> Vec<String> {
+fn values(q: &str, a: &impl ArborAdapter) -> Vec<String> {
     match quarb::run(q, a).unwrap() {
         QueryResult::Values(vs) => vs.iter().map(Value::to_string).collect(),
         QueryResult::Nodes(ns) => ns.iter().map(|n| a.name(*n).unwrap_or_default()).collect(),

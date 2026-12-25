@@ -13,20 +13,78 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// The SHA-256 digest of `data`, as 32 raw bytes (FIPS 180-4).
-pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let mut msg = data.to_vec();
-    let bits = (data.len() as u64) * 8;
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+/// SHA-256 (FIPS 180-4) fed in pieces: the engine's one
+/// implementation. A text that is written a piece at a time, a
+/// node's record with a property's value among the pieces (spec:
+/// Digests), is hashed as it is written, and no copy of a message is
+/// made to pad it: the last block is the only one that is held.
+pub(crate) struct Sha256 {
+    state: [u32; 8],
+    /// The bytes of the block that is not full yet.
+    block: [u8; 64],
+    held: usize,
+    /// The bytes fed so far.
+    length: u64,
+}
+
+impl Sha256 {
+    pub(crate) fn new() -> Sha256 {
+        Sha256 {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            block: [0; 64],
+            held: 0,
+            length: 0,
+        }
     }
-    msg.extend_from_slice(&bits.to_be_bytes());
-    for block in msg.chunks_exact(64) {
+
+    /// Hash `data` after what was fed before.
+    pub(crate) fn feed(&mut self, mut data: &[u8]) {
+        self.length = self.length.wrapping_add(data.len() as u64);
+        if self.held > 0 {
+            let take = (64 - self.held).min(data.len());
+            self.block[self.held..self.held + take].copy_from_slice(&data[..take]);
+            self.held += take;
+            data = &data[take..];
+            if self.held < 64 {
+                return;
+            }
+            let block = self.block;
+            Sha256::compress(&mut self.state, &block);
+            self.held = 0;
+        }
+        let mut blocks = data.chunks_exact(64);
+        for block in &mut blocks {
+            Sha256::compress(&mut self.state, block);
+        }
+        let rest = blocks.remainder();
+        self.block[..rest.len()].copy_from_slice(rest);
+        self.held = rest.len();
+    }
+
+    /// The digest of everything fed, as 32 raw bytes.
+    pub(crate) fn finish(mut self) -> [u8; 32] {
+        let bits = self.length.wrapping_mul(8);
+        // one bit, then zeros up to the eight bytes of the length
+        let mut pad = [0u8; 64];
+        pad[0] = 0x80;
+        let zeros = if self.held < 56 {
+            56 - self.held
+        } else {
+            120 - self.held
+        };
+        self.feed(&pad[..zeros]);
+        self.feed(&bits.to_be_bytes());
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8]) {
         let mut w = [0u32; 64];
         for (i, c) in block.chunks_exact(4).enumerate() {
             w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
@@ -39,12 +97,11 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ (!e & g);
-            let t1 = hh
+            let t1 = h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
                 .wrapping_add(K[i])
@@ -52,7 +109,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
-            hh = g;
+            h = g;
             g = f;
             f = e;
             e = d.wrapping_add(t1);
@@ -61,20 +118,17 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
             b = a;
             a = t1.wrapping_add(t2);
         }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+        for (word, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *word = word.wrapping_add(add);
+        }
     }
-    let mut out = [0u8; 32];
-    for (i, w) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
-    }
-    out
+}
+
+/// The SHA-256 digest of `data`, as 32 raw bytes (FIPS 180-4).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.feed(data);
+    hasher.finish()
 }
 
 /// The SHA-256 digest of `data`, as lowercase hex.
@@ -324,31 +378,162 @@ pub fn json_to_value(text: &str) -> Option<crate::value::Value> {
 }
 
 /// Parse YAML text into a [`Value`] (the JSON data model applies).
+/// A float that is no finite number, `.inf` and `.nan` in the
+/// spellings YAML has for them, is that float, as a mount of the
+/// same text has it (the user's ruling AS238 of 2026-12-10, which
+/// names the notation: the docs session's reading). It was null.
 #[cfg(feature = "decode-formats")]
 pub fn yaml_to_value(text: &str) -> Option<crate::value::Value> {
     // (the one reader of YAML: what a mount of the same text reads,
-    // a key written twice making the text no YAML)
-    let v = crate::value::yaml::document(text).ok()?;
-    Some(from_serde(&v))
+    // a key written twice making the text no YAML. Read into the
+    // parser's own value, which keeps such a float: the JSON value
+    // it was read into has no number for one.)
+    let v = crate::value::yaml::document_typed(text).ok()?;
+    Some(from_yaml(v))
+}
+
+/// A YAML value as a [`Value`]: what [`from_serde`] makes of the
+/// same document in the JSON value, a whole number past `i64` a
+/// float there too, and a float that is no finite number kept.
+#[cfg(feature = "decode-formats")]
+fn from_yaml(v: serde_yaml_ng::Value) -> crate::value::Value {
+    use crate::value::Value;
+    use serde_yaml_ng::Value as Yaml;
+    match v {
+        Yaml::Null => Value::Null,
+        Yaml::Bool(b) => Value::Bool(b),
+        Yaml::Number(n) => n
+            .as_i64()
+            .map(Value::Int)
+            .or_else(|| n.as_f64().map(Value::Float))
+            .unwrap_or(Value::Null),
+        Yaml::String(s) => Value::Str(s),
+        Yaml::Sequence(items) => Value::list(items.into_iter().map(from_yaml).collect()),
+        Yaml::Mapping(map) => Value::Record(
+            map.into_iter()
+                .map(|(k, v)| (crate::value::yaml::yaml_key_to_string(k), from_yaml(v)))
+                .collect(),
+        ),
+        Yaml::Tagged(tagged) => from_yaml(tagged.value),
+    }
 }
 
 /// Parse TOML text into a [`Value`]. Datetimes — which the toml
 /// crate tunnels to foreign formats as a magic single-key map —
-/// surface as an [`Value::Instant`] where the text has an ISO
-/// reading, its text otherwise (local times), never as the
-/// `$__toml_private_datetime` record.
+/// surface as the TOML mount reads them out of a file, so that the
+/// notation has one reading (spec: Encodings and digests; the user's
+/// ruling of 2026-12-23, L98: "(a) - make the time behavior
+/// consistent, toml like the rest"): a date-time written with its
+/// offset is an [`Value::Instant`], and a date-time, a date or a
+/// time written with none is the text as it is written, which names
+/// no moment. Never the `$__toml_private_datetime` record. Until
+/// 0.80 a date-time and a date with no offset were instants here,
+/// and texts at the mount. A float that is no finite
+/// number, `inf` and `nan` under either sign, is that float, as a
+/// mount of the same text has it (the user's ruling AS238 of
+/// 2026-12-10, which names the notation: the docs session's
+/// reading). It was null.
 #[cfg(feature = "decode-formats")]
 pub fn toml_to_value(text: &str) -> Option<crate::value::Value> {
-    let v: serde_json::Value = toml::from_str(text).ok()?;
-    Some(from_serde_with(&v, true))
+    use serde::de::DeserializeSeed;
+    TomlValue
+        .deserialize(toml::Deserializer::parse(text).ok()?)
+        .ok()
+}
+
+/// One value of a TOML document, read as the JSON value's own
+/// reader read it and [`from_serde`] then made a [`Value`] of it
+/// (a document went that way), but for the one thing that value
+/// cannot write: a float that is no finite number is the float,
+/// where it had null. Everything else is as it was, a whole number
+/// past `i64` a float, one past `u64` the text's refusal, and a
+/// date-time, which arrives as a table of one key, the crate's own
+/// over the date-time's text: the instant that text reads as where
+/// it says an offset, and the text where it says none.
+#[cfg(feature = "decode-formats")]
+struct TomlValue;
+
+#[cfg(feature = "decode-formats")]
+impl<'de> serde::de::DeserializeSeed<'de> for TomlValue {
+    type Value = crate::value::Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+#[cfg(feature = "decode-formats")]
+impl<'de> serde::de::Visitor<'de> for TomlValue {
+    type Value = crate::value::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a TOML value")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(crate::value::Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(crate::value::Value::Int(v))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(i64::try_from(v)
+            .map(crate::value::Value::Int)
+            .unwrap_or(crate::value::Value::Float(v as f64)))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(crate::value::Value::Float(v))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(crate::value::Value::Str(v.to_owned()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(crate::value::Value::Str(v))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(TomlValue)? {
+            items.push(item);
+        }
+        Ok(crate::value::Value::list(items))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        use crate::value::Value;
+        let mut fields: Vec<(String, Value)> = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            fields.push((key, map.next_value_seed(TomlValue)?));
+        }
+        // a date-time, under the crate's own key: of the four kinds
+        // the one whose text says an offset is an instant, as the
+        // mount has it (quarb-json's `Kept::instant`), and the three
+        // local forms are that text
+        if let [(key, Value::Str(s))] = fields.as_slice()
+            && key == "$__toml_private_datetime"
+        {
+            return Ok(match crate::temporal::parse_iso(s) {
+                Some((secs, nanos, offset_min @ Some(_))) => Value::Instant {
+                    secs,
+                    nanos,
+                    offset_min,
+                    calendar: Default::default(),
+                },
+                _ => Value::Str(s.clone()),
+            });
+        }
+        Ok(Value::Record(fields.into_iter().collect()))
+    }
 }
 
 /// Parse XML text into a [`Value`], by a fixed convention: a
 /// text-only element (no attributes, no child elements) is its
 /// text; otherwise a record whose attributes are `@name` keys,
 /// child elements their tag names (a tag repeated within one
-/// parent collects into a list), and any non-whitespace text a
-/// `#text` key. `None` on malformed XML.
+/// parent collects into a list), and any non-whitespace text the
+/// field under the empty name, where a node's default projection
+/// stands in its record (spec: Value Commands, Encodings and
+/// digests, "the element's own text under the empty name"; the
+/// user's ruling of 2026-12-23 on IM44: "I believe the default
+/// projection fits the value in HTML/XML better: %("@currency" =
+/// "EUR"; "" = "12.50")"). Until 0.80 the text stood under `#text`.
+/// `None` on malformed XML.
 #[cfg(feature = "decode-formats")]
 pub fn xml_to_value(text: &str) -> Option<crate::value::Value> {
     use quick_xml::Reader;
@@ -459,7 +644,7 @@ fn frame_to_value(fields: Vec<(String, crate::value::Value)>, text: String) -> c
     }
     let mut fields = fields;
     if !text.trim().is_empty() {
-        fields.push(("#text".to_string(), crate::value::Value::Str(text)));
+        fields.push((String::new(), crate::value::Value::Str(text)));
     }
     crate::value::Value::Record(fields.into())
 }
@@ -497,16 +682,12 @@ pub fn structured_formats_available() -> bool {
     cfg!(feature = "decode-formats")
 }
 
+/// A JSON value as a [`Value`]. (A TOML document came this way too,
+/// its date-time tunnel unwrapped here; it is read by a visitor of
+/// its own now, [`TomlValue`], and a JSON document that holds the
+/// crate's key is left alone, as it was.)
 #[cfg(feature = "decode-formats")]
 fn from_serde(v: &serde_json::Value) -> crate::value::Value {
-    from_serde_with(v, false)
-}
-
-/// [`from_serde`] with the TOML datetime tunnel unwrapped when
-/// `toml` is set (scoped so a JSON document that genuinely holds
-/// the sentinel key is left alone).
-#[cfg(feature = "decode-formats")]
-fn from_serde_with(v: &serde_json::Value, toml: bool) -> crate::value::Value {
     use crate::value::Value;
     match v {
         serde_json::Value::Null => Value::Null,
@@ -517,29 +698,9 @@ fn from_serde_with(v: &serde_json::Value, toml: bool) -> crate::value::Value {
             .or_else(|| n.as_f64().map(Value::Float))
             .unwrap_or(Value::Null),
         serde_json::Value::String(s) => Value::Str(s.clone()),
-        serde_json::Value::Array(a) => {
-            Value::list(a.iter().map(|v| from_serde_with(v, toml)).collect())
-        }
+        serde_json::Value::Array(a) => Value::list(a.iter().map(from_serde).collect()),
         serde_json::Value::Object(o) => {
-            if toml
-                && o.len() == 1
-                && let Some(serde_json::Value::String(s)) = o.get("$__toml_private_datetime")
-            {
-                return match crate::temporal::parse_iso(s) {
-                    Some((secs, nanos, offset_min)) => Value::Instant {
-                        secs,
-                        nanos,
-                        offset_min,
-                        calendar: Default::default(),
-                    },
-                    None => Value::Str(s.clone()),
-                };
-            }
-            Value::Record(
-                o.iter()
-                    .map(|(k, v)| (k.clone(), from_serde_with(v, toml)))
-                    .collect(),
-            )
+            Value::Record(o.iter().map(|(k, v)| (k.clone(), from_serde(v))).collect())
         }
     }
 }
@@ -559,6 +720,39 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        // the message of two blocks, and the million letters
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 1_000_000]),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    /// A message fed in pieces answers as the message fed whole does:
+    /// every length across three blocks, in pieces of every size that
+    /// crosses a block's edge and the padding's. The whole of the 200
+    /// bytes is held against the system's `sha256sum` of them.
+    #[test]
+    fn sha256_fed_in_pieces() {
+        let data: Vec<u8> = (0..200u32).map(|i| (i * 7 + 3) as u8).collect();
+        assert_eq!(
+            sha256_hex(&data),
+            "2c7e18c942ef065b526a2d4e5546283749cd3ddfb51d8fc71f42717363685f46"
+        );
+        for len in 0..=data.len() {
+            let message = &data[..len];
+            let whole = sha256(message);
+            for piece in [1, 3, 55, 56, 63, 64, 65, 119, 120] {
+                let mut hasher = Sha256::new();
+                for chunk in message.chunks(piece) {
+                    hasher.feed(chunk);
+                }
+                assert_eq!(hasher.finish(), whole, "{len} bytes, in pieces of {piece}");
+            }
+        }
     }
 
     #[test]
@@ -607,19 +801,121 @@ mod tests {
     fn toml_datetime_unwraps_typed() {
         use crate::value::Value;
         // The toml crate's private datetime tunnel must never leak
-        // as a `$__toml_private_datetime` record: an ISO-readable
-        // datetime mints an Instant, a local time stays its text.
+        // as a `$__toml_private_datetime` record: a date-time
+        // written with its offset mints an Instant, and one written
+        // with none, a date and a time stay their texts, as the
+        // mount reads them.
         let v = toml_to_value("when = 1979-05-27T07:32:00Z\nn = 5").unwrap();
         let Value::Record(fields) = v else {
             panic!("expected a record");
         };
         let when = fields.iter().find(|(k, _)| k == "when").unwrap();
         assert!(matches!(when.1, Value::Instant { .. }), "got {:?}", when.1);
-        let v = toml_to_value("t = 07:32:00").unwrap();
-        let Value::Record(fields) = v else {
-            panic!("expected a record");
+        for written in ["1979-05-27T07:32:00", "1979-05-27", "07:32:00"] {
+            let v = toml_to_value(&format!("t = {written}")).unwrap();
+            let Value::Record(fields) = v else {
+                panic!("expected a record");
+            };
+            assert_eq!(fields[0].1, Value::Str(written.into()));
+        }
+    }
+
+    /// `decode(yaml)` and `decode(toml)` keep a float that is no
+    /// finite number (the user's ruling AS238 of 2026-12-10: it was
+    /// null in both), in a mapping, in a list and under a table.
+    #[test]
+    #[cfg(feature = "decode-formats")]
+    fn yaml_and_toml_keep_a_float_that_is_no_finite_number() {
+        use crate::value::Value;
+        let floats = |v: Option<Value>| -> Vec<f64> {
+            let Some(Value::List(items)) = v else {
+                panic!("no list: {v:?}");
+            };
+            items
+                .iter()
+                .map(|item| match item {
+                    Value::Float(f) => *f,
+                    other => panic!("no float: {other:?}"),
+                })
+                .collect()
         };
-        assert_eq!(fields[0].1, Value::Str("07:32:00".into()));
+        let read = floats(yaml_to_value("[.inf, -.inf, .nan, 1.5]"));
+        assert_eq!(read[..2], [f64::INFINITY, f64::NEG_INFINITY]);
+        assert!(read[2].is_nan());
+        assert_eq!(read[3], 1.5);
+        let Some(Value::Record(fields)) = toml_to_value("v = [inf, -inf, nan, 1.5]") else {
+            panic!("no record");
+        };
+        let read = floats(Some(fields[0].1.clone()));
+        assert_eq!(read[..2], [f64::INFINITY, f64::NEG_INFINITY]);
+        assert!(read[2].is_nan());
+        assert_eq!(read[3], 1.5);
+    }
+
+    /// A document that holds no such float reads as it did, through
+    /// the JSON value: the keys in their order, a whole number past
+    /// `i64` a float, minus zero, and a text that is refused null
+    /// still. (A TOML date-time is held apart, in
+    /// `toml_datetime_unwraps_typed` and in tests/decode_floats.rs:
+    /// the JSON value has it as the crate's table.)
+    #[test]
+    #[cfg(feature = "decode-formats")]
+    fn yaml_and_toml_read_a_plain_document_as_through_the_json_value() {
+        for text in [
+            "",
+            "title: Iliad\nbooks: 24\nscore: 4.5\ndraft: false\nnote: ~\n",
+            "0x1F: a\n\"31\": b\nTrue: [1, -2, 2.50, 1e3, 0o17, ~, yes]\n",
+            "n: 18446744073709551615\nm: -9223372036854775808\nz: -0.0\n",
+            "[1, 2]: pair\n0x1F: a\n",
+            "base: &b\n  room: east\nepic:\n  <<: *b\n  title: Iliad\n",
+            "scroll: !scroll Theogony\nwhy: read it!\n",
+            "a: 1\n---\nb: 2\n---\n- [x, {y: 1}]\n",
+        ] {
+            let json = crate::value::yaml::document(text).unwrap();
+            assert_eq!(
+                yaml_to_value(text).map(|v| v.to_quarb()),
+                Some(from_serde(&json).to_quarb()),
+                "{text:?}"
+            );
+        }
+        for text in ["a: 1\na: 2\n", "a: [1\n", "a: 1\n---\nb: [1, 2\n"] {
+            assert!(crate::value::yaml::document(text).is_err(), "{text:?}");
+            assert_eq!(yaml_to_value(text), None, "{text:?}");
+        }
+        for text in [
+            "",
+            "name = \"quarb\"\ncount = 3\nok = true\n",
+            "zeta = 1\nalpha = 2\nmu = 3\n[omega]\nb = 1\na = 2\n",
+            "whole = [0, -7, 9223372036854775807, -9223372036854775808, 0x1F, 0o17, 0b101]\n\
+             float = [0.0, -0.0, 1.5, 1e3, 6.02e23, 1_000.5]\n",
+            "wide = 18446744073709551615\n",
+            "title = \"Iliad\"\nlines = '''\nSing, goddess,\nthe anger'''\nodd = \"\\u00e9\\t\"\n",
+            "keeper.name = \"Callimachus\"\nkeeper.since = -260\n\
+             door = { side = \"east\", width = 2.5 }\nempty = {}\nnone = []\n",
+            "[[shelves]]\nsubject = \"epic\"\nscrolls = [\"Iliad\", \"Odyssey\"]\n\
+             [[shelves]]\nsubject = \"lyric\"\nscrolls = []\n[hours.summer]\nopens = \"08:00\"\n",
+            "x = { \"$__toml_private_datetime\" = 1, y = 2 }\n",
+        ] {
+            let json: serde_json::Value = toml::from_str(text).unwrap();
+            assert_eq!(
+                toml_to_value(text).map(|v| v.to_quarb()),
+                Some(from_serde(&json).to_quarb()),
+                "{text:?}"
+            );
+        }
+        for text in [
+            "wider = 18446744073709551616\n",
+            "x = 1e999\n",
+            "x = Inf\n",
+            "x = [1, 2\n",
+            "a = 1\na = 2\n",
+        ] {
+            assert!(
+                toml::from_str::<serde_json::Value>(text).is_err(),
+                "{text:?}"
+            );
+            assert_eq!(toml_to_value(text), None, "{text:?}");
+        }
     }
 
     #[test]
@@ -688,6 +984,32 @@ mod tests {
         } else {
             panic!("expected record");
         }
+        // An element's own text beside an attribute or a child
+        // element stands under the empty name, after them (the
+        // user's ruling of 2026-12-23 on IM44; under `#text` until
+        // 0.80).
+        let text = |s: &str| Value::Str(s.into());
+        assert_eq!(
+            xml_to_value("<price currency=\"EUR\">12.50</price>"),
+            Some(Value::record(vec![
+                ("@currency".to_string(), text("EUR")),
+                (String::new(), text("12.50")),
+            ]))
+        );
+        // mixed content: the element's texts as one, after its
+        // children
+        assert_eq!(
+            xml_to_value("<line>Sing, <b>goddess</b>, the wrath</line>"),
+            Some(Value::record(vec![
+                ("b".to_string(), text("goddess")),
+                (String::new(), text("Sing, , the wrath")),
+            ]))
+        );
+        // no text, no field: an empty element is its attributes
+        assert_eq!(
+            xml_to_value("<book id=\"1\"/>"),
+            Some(Value::record(vec![("@id".to_string(), text("1"))]))
+        );
         assert_eq!(xml_to_value("<not well formed"), None);
         assert!(is_structured_format("xml"));
     }

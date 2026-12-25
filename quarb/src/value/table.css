@@ -41,9 +41,16 @@
   opacity: 0.45;
 }
 .quarb-table td.nested,
-.quarb-table td.time {
+.quarb-table td.time,
+.quarb-table td.aligned {
   font-family: var(--quarb-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 0.95em;
+}
+/* A cell that the grid of `pretty` filled, so that mark stands
+   under mark and day under day: the spaces count, in a face of one
+   width (the rule above), and the text does not break. */
+.quarb-table td.aligned {
+  white-space: pre;
 }
 .quarb-table th.index,
 .quarb-table td.index {

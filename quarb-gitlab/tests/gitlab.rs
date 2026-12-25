@@ -116,6 +116,49 @@ fn mock_gitlab() {
     assert_eq!(v("/ada/kettle::parent-->::stars"), ["128"]);
     assert_eq!(v("/tesslab/kettle<-parent"), ["/ada/kettle"]);
 
+    // What the service itself calls a datum: a group and a project
+    // by their full paths, an issue and a merge request by the
+    // reference the service writes for each. (No test held a store's
+    // identifier. The review of 2026-12-17.) Each is one step, whole,
+    // written as a step writes a name: in quotes for its slash and
+    // its mark, where a group at the top stands bare (the user's
+    // ruling of 2026-12-23, L123: "one that a source keeps as a
+    // single text is one step"). Until 0.80 these read
+    // `tesslab/instruments`, `tesslab/kettle`, `tesslab/kettle#2`
+    // and `tesslab/kettle!5`. A release is the project's path and
+    // its tag, one step; a pipeline and a job, which the service
+    // gives no reference, are the project's path, the word and the
+    // number, a step each.
+    assert_eq!(v("/tesslab | :dpid"), ["tesslab"]);
+    assert_eq!(
+        v("/tesslab/instruments | :dpid"),
+        [r#""tesslab/instruments""#]
+    );
+    assert_eq!(v("/tesslab/kettle | :dpid"), [r#""tesslab/kettle""#]);
+    assert_eq!(
+        v("/tesslab/kettle/issues/2 | :dpid"),
+        [r#""tesslab/kettle#2""#]
+    );
+    assert_eq!(
+        v("/tesslab/kettle/mrs/5 | :dpid"),
+        [r#""tesslab/kettle!5""#]
+    );
+    assert_eq!(
+        v("/tesslab/kettle/releases/* | :dpid"),
+        [r#""tesslab/kettle@v1.0""#]
+    );
+    assert_eq!(
+        v("/tesslab/kettle/pipelines/902 | :dpid"),
+        [r#""tesslab/kettle"/pipelines/902"#]
+    );
+    assert_eq!(
+        v("/tesslab/kettle/pipelines/902/* | :dpid"),
+        [
+            r#""tesslab/kettle"/jobs/9021"#,
+            r#""tesslab/kettle"/jobs/9022"#
+        ]
+    );
+
     // Instants.
     assert_eq!(
         v("/tesslab/kettle/issues/*[::created > 2026-06-01] @| count"),
@@ -141,4 +184,28 @@ fn mock_gitlab() {
     assert_eq!(vc("/*::stars"), ["128"]);
     assert_eq!(vc("/kettle::stars"), ["128"]);
     assert_eq!(vc("/kettle/releases/*::tag"), ["v1.0"]);
+    // How the nodes hold their children (spec: Digests, "The chain
+    // and the nesting"): a section's items are a set under their
+    // names, an issue under its number and a release under its tag.
+    // So are the pipelines, each under the number the server gives
+    // it, a group's projects, a project's sections and the forge's
+    // own children.
+    use quarb::ArborAdapter;
+    use quarb::adapter::ChildrenStand::Members;
+    let stand = |q: &str| match quarb::run(q, &a).unwrap() {
+        quarb::QueryResult::Nodes(ns) => {
+            ns.iter().map(|&n| a.children_stand(n)).collect::<Vec<_>>()
+        }
+        quarb::QueryResult::Values(_) => Vec::new(),
+    };
+    assert_eq!(stand("/tesslab/kettle/issues"), [Some(Members)]);
+    assert_eq!(stand("/tesslab/kettle/mrs"), [Some(Members)]);
+    assert_eq!(stand("/tesslab/kettle/releases"), [Some(Members)]);
+    assert_eq!(stand("/tesslab/kettle/files"), [Some(Members)]);
+    assert_eq!(stand("/tesslab/kettle/pipelines"), [Some(Members)]);
+    assert_eq!(stand("/tesslab/kettle"), [Some(Members)]);
+    assert_eq!(stand("/tesslab"), [Some(Members)]);
+    assert_eq!(a.children_stand(a.root()), Some(Members));
+    // an item holds nothing, and says nothing
+    assert_eq!(stand("/tesslab/kettle/issues/2"), [None]);
 }

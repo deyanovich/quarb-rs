@@ -40,7 +40,7 @@
 pub mod pack;
 
 use quarb::source::SourceDecoding;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -49,10 +49,31 @@ use std::path::Path;
 /// An error opening an archive.
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveError {
+    /// (The two below hold their cause and are no link to it: with
+    /// the cause as a source a front end printed the sentence
+    /// twice, "0: archive: invalid Zip archive: … 1: invalid Zip
+    /// archive: …".)
     #[error("archive: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     #[error("archive: {0}")]
-    Zip(#[from] zip::result::ZipError),
+    Zip(zip::result::ZipError),
+    /// The file ends before its archive does, or is damaged: said in
+    /// the file's own terms, where a library's words named its
+    /// internals ("Could not find EOCD", "failed to read entire
+    /// block", a debug print of an end of file).
+    #[error("archive: {0}")]
+    Broken(&'static str),
+    /// One file of a zip that is split over several.
+    #[error(
+        "archive: {0} of a split zip archive; a split archive is not read, since its members and its directory are in several files"
+    )]
+    SplitVolume(&'static str),
+    /// A packing this reader does not unpack (`t.tar.lz4`): it fell
+    /// to the text reader, "not valid UTF-8 at byte 6".
+    #[error(
+        "archive: the file is packed with {0}, which this reader does not unpack; it unpacks gzip, xz, lzma, bzip2 and zstd"
+    )]
+    Packing(&'static str),
     #[error(
         "archive: unrecognized format (expected zip, 7z, rar, chm, mhtml, or tar plain / gzip / xz / bzip2 / zstd)"
     )]
@@ -62,7 +83,7 @@ pub enum ArchiveError {
     )]
     TooLarge { name: String, limit: u64 },
     #[error(
-        "archive: the file holds no tar (its first block is no tar header); a compressed file that holds one file mounts as that file when its name ends in the compression's extension (notes.json.gz)"
+        "archive: the file holds no tar (its first block is no tar header); a compressed file that holds one file mounts as that file when its name ends in the compression's extension, .gz, .xz, .bz2, .zst or .lzma (notes.json.gz)"
     )]
     NotATar,
     #[error("archive: 7z: {0}")]
@@ -85,6 +106,155 @@ pub enum ArchiveError {
     Name(quarb::source::SourceError),
 }
 
+impl From<std::io::Error> for ArchiveError {
+    fn from(e: std::io::Error) -> Self {
+        ArchiveError::Io(e)
+    }
+}
+
+impl From<zip::result::ZipError> for ArchiveError {
+    fn from(e: zip::result::ZipError) -> Self {
+        ArchiveError::Zip(e)
+    }
+}
+
+/// Whether a read failed because the file ended: by the error's
+/// kind, and by the words of the readers that say it in a message
+/// alone (tar's "failed to read entire block" and "unexpected EOF
+/// during skip", the gzip reader's "unexpected end of file", the
+/// zstd reader's printed kind).
+fn cut_short(e: &std::io::Error) -> bool {
+    let said = e.to_string();
+    e.kind() == std::io::ErrorKind::UnexpectedEof
+        || said.contains("failed to read entire block")
+        || said.contains("unexpected EOF")
+        || said.contains("unexpected end of file")
+        || said.contains("failed to fill whole buffer")
+        || said.contains("decompression not finished but EOF reached")
+        || said.contains("UnexpectedEof")
+}
+
+/// The sentence for a stream that ends before its packing's end, by
+/// the packing.
+fn cut_short_words(compression: Compression) -> &'static str {
+    match compression {
+        Compression::None => "the file is cut short: the tar ends before its last member does",
+        Compression::Gzip => "the file is cut short: the gzip stream has no end",
+        Compression::Bzip2 => "the file is cut short: the bzip2 stream has no end",
+        Compression::Zstd => "the file is cut short: the zstd stream has no end",
+        Compression::Xz => "the file is cut short: the xz stream has no end",
+        Compression::Lzma => "the file is cut short: the lzma stream has no end",
+    }
+}
+
+/// A zip that did not open, in the file's own terms where its ends
+/// say what it is: `head` its first bytes, `tail` its last (the end
+/// record stands in the last 64 KiB and a little).
+fn zip_failure(e: zip::result::ZipError, head: &[u8], tail: &[u8]) -> ArchiveError {
+    if !matches!(e, zip::result::ZipError::InvalidArchive(_)) {
+        return ArchiveError::Zip(e);
+    }
+    // the mark a split archive's first volume opens with
+    if head.starts_with(b"PK\x07\x08") {
+        return ArchiveError::SplitVolume("the first volume");
+    }
+    // the end record, and the number of the volume it stands in
+    let end = tail.windows(4).rposition(|w| w == b"PK\x05\x06");
+    match end {
+        Some(at) => match tail.get(at + 4..at + 6) {
+            Some(disk) if u16::from_le_bytes([disk[0], disk[1]]) > 0 => {
+                ArchiveError::SplitVolume("the last volume")
+            }
+            _ => ArchiveError::Zip(e),
+        },
+        None => ArchiveError::Broken(
+            "the zip has no directory at its end: the file is cut short, or it is one volume of a split archive",
+        ),
+    }
+}
+
+/// The first and the last bytes of a file, for [`zip_failure`].
+fn ends_of(path: &Path) -> (Vec<u8>, Vec<u8>) {
+    use std::io::{Seek, SeekFrom};
+    let mut head = vec![0u8; 4];
+    let mut tail = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let got = f.read(&mut head).unwrap_or(0);
+        head.truncate(got);
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let from = len.saturating_sub(66_000);
+        if f.seek(SeekFrom::Start(from)).is_ok() {
+            let _ = f.read_to_end(&mut tail);
+        }
+    } else {
+        head.clear();
+    }
+    (head, tail)
+}
+
+/// A 7z that did not open or unpack, in a sentence: the library
+/// prints its errors as their debug form
+/// (`UnsupportedCompressionMethod("ZSTD")`, `Io(Error { kind:
+/// UnexpectedEof, … }, "")`).
+#[cfg(not(target_arch = "wasm32"))]
+fn seven_z(e: sevenz_rust::Error) -> ArchiveError {
+    use sevenz_rust::Error as E;
+    let said = match e {
+        E::Io(io, _) | E::MaybeBadPassword(io) if cut_short(&io) => {
+            return ArchiveError::Broken(
+                "the file is cut short: the 7z ends before its header says",
+            );
+        }
+        E::Io(io, what) if what.is_empty() => io.to_string(),
+        E::Io(io, what) => format!("{what}: {io}"),
+        E::FileOpen(io, what) => format!("{what}: {io}"),
+        E::UnsupportedCompressionMethod(method) => {
+            // (the library names a method it knows of and prints the
+            // id of one it does not: 3.4.1 is PPMd)
+            // (a block under a password is no packing: the library
+            // names its cipher as a method it does not have)
+            if method.to_ascii_lowercase().starts_with("aes") {
+                return ArchiveError::SevenZ(
+                    "a member is encrypted, and this reader takes no password".to_string(),
+                );
+            }
+            let method = match method.as_str() {
+                "[3, 4, 1]" => "PPMd".to_string(),
+                named if named.starts_with('[') => format!("a method of the id {named}"),
+                named => named.to_ascii_lowercase(),
+            };
+            format!(
+                "a member is packed with {method}, which this reader does not unpack; it unpacks LZMA, LZMA2, zstd and members stored as they are"
+            )
+        }
+        E::PasswordRequired => {
+            "the archive is encrypted, and this reader takes no password".to_string()
+        }
+        E::BadSignature(_) => "the file does not open as a 7z".to_string(),
+        E::UnsupportedVersion { major, minor } => {
+            format!("a 7z of version {major}.{minor}, which this reader does not read")
+        }
+        E::ChecksumVerificationFailed | E::NextHeaderCrcMismatch => {
+            "a checksum of the archive does not hold: the file is damaged or cut short".to_string()
+        }
+        E::BadTerminatedStreamsInfo(_)
+        | E::BadTerminatedUnpackInfo
+        | E::BadTerminatedPackInfo(_)
+        | E::BadTerminatedSubStreamsInfo
+        | E::BadTerminatedheader(_) => "the archive's header is damaged".to_string(),
+        E::ExternalUnsupported => {
+            "a 7z that keeps its data in another file is not read".to_string()
+        }
+        E::MaxMemLimited { max_kb, actaul_kb } => format!(
+            "a member needs {actaul_kb} KB of memory to unpack, and the reader allows {max_kb}"
+        ),
+        E::Other(what) | E::Unsupported(what) => what.into_owned(),
+        E::MaybeBadPassword(io) => io.to_string(),
+    };
+    ArchiveError::SevenZ(said)
+}
+
+#[derive(Default)]
 struct Node {
     name: String,
     parent: Option<NodeId>,
@@ -93,6 +263,204 @@ struct Node {
     entry: Option<usize>,
     size: Option<i64>,
     compressed: Option<i64>,
+    /// A symbolic link's target as the archive stores it (`None`: no
+    /// link). A link is a node of its own, with no entry: what it
+    /// answers is read off the node it names ([`ArchiveAdapter::through`]).
+    link: Option<String>,
+    /// The member's time where the archive stores one as a point of
+    /// the timeline: seconds and nanoseconds since the epoch.
+    modified: Option<(i64, u32)>,
+    /// The member's mode as a file system has it, the bits of its
+    /// type with its permissions', where the archive stores one.
+    mode: Option<u32>,
+}
+
+/// What the loaders that read every member at the open (a tar, a 7z,
+/// a RAR) hold of the members' content.
+#[derive(Default)]
+struct Held {
+    contents: Vec<Option<String>>,
+    records: Vec<Option<(String, usize)>>,
+    bins: HashMap<usize, std::sync::Arc<[u8]>>,
+    raw: HashMap<usize, Vec<u8>>,
+    unread: HashMap<usize, Unread>,
+}
+
+impl Held {
+    /// A member that is listed and whose content is not read, with
+    /// the reason (it is encrypted): its value is null and READING
+    /// names it, as a zip's is (the user's ruling of 2026-12-21,
+    /// lang's L28). The entry's index.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn unread_member(&mut self, why: &str) -> usize {
+        let idx = self.contents.len();
+        self.contents.push(None);
+        self.records.push(None);
+        self.unread.insert(idx, Unread::Why(why.to_string()));
+        idx
+    }
+
+    /// One member's bytes: held as its text where it is one under
+    /// the mount's rule, and as its bytes where it is none (an
+    /// image, a binary). The entry's index.
+    ///
+    /// The bytes are kept beside the text where the text does not
+    /// give them back: an archive inside the archive opens from its
+    /// bytes, and a text under another encoding than UTF-8 is read
+    /// again from them by a reading that decodes for itself
+    /// ([`ArchiveAdapter::member_octets`]).
+    fn member(&mut self, name: &str, buf: Vec<u8>, decoding: &SourceDecoding) -> usize {
+        let idx = self.contents.len();
+        match decoding.decode(name, &buf) {
+            Ok(d) => {
+                if archive_member(name) || !d.encoding.eq_ignore_ascii_case("utf-8") {
+                    self.raw.insert(idx, buf);
+                }
+                self.contents.push(Some(d.text));
+                self.records.push(Some((d.encoding, d.replaced)));
+            }
+            Err(_) => {
+                // no text under the rule: the member's bytes
+                self.bins.insert(idx, std::sync::Arc::from(&buf[..]));
+                if archive_member(name) {
+                    self.raw.insert(idx, buf);
+                }
+                self.contents.push(None);
+                self.records.push(None);
+            }
+        }
+        idx
+    }
+}
+
+/// A name the archive stores as bytes beside a member's own (a
+/// link's target), under the mount's rule, and with its bad bytes
+/// replaced where the rule refuses them.
+fn stored_name(decoding: &SourceDecoding, bytes: &[u8]) -> String {
+    decoding
+        .decode("", bytes)
+        .map(|d| d.text)
+        .unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Why a zip's member, read when it is asked for, gave no bytes.
+#[derive(Clone)]
+enum Unread {
+    /// It is past the bound on a member read into memory
+    /// ([`MAX_ARCHIVE_BYTES`]): the words of the refusal, recorded
+    /// wherever the member is read. The run ends on it, and READING
+    /// is not its warning.
+    Refused(String),
+    /// Its content cannot be read, encrypted or packed in a way the
+    /// reader does not unpack: the reason, in the words READING
+    /// tells it by.
+    Why(String),
+}
+
+/// A zip member's packing by the name its users know it by, for the
+/// methods of the format's list that have one; the method's number
+/// in that list for any other.
+fn zip_packing(method: zip::CompressionMethod) -> String {
+    use zip::CompressionMethod as M;
+    let named = [
+        (M::SHRINK, "shrink"),
+        (M::IMPLODE, "implode"),
+        (M::DEFLATE, "deflate"),
+        (M::DEFLATE64, "deflate64"),
+        (M::PKWARE_IMPLODE, "PKWARE's implode"),
+        (M::BZIP2, "bzip2"),
+        (M::LZMA, "LZMA"),
+        (M::ZSTD_DEPRECATED, "zstd"),
+        (M::ZSTD, "zstd"),
+        (M::MP3, "MP3"),
+        (M::XZ, "xz"),
+        (M::JPEG, "JPEG"),
+        (M::WAVPACK, "WavPack"),
+        (M::PPMD, "PPMd"),
+    ];
+    if let Some((_, name)) = named.iter().find(|(m, _)| *m == method) {
+        return name.to_string();
+    }
+    #[allow(deprecated)]
+    let number = method.to_u16();
+    format!("the method {number} of the format's list")
+}
+
+/// The packings of a zip's member that this build unpacks, as the
+/// close of a sentence: the library's own list for the build, and
+/// LZMA, which this reader unpacks itself.
+fn zip_unpacks() -> String {
+    let mut names: Vec<String> = zip::SUPPORTED_COMPRESSION_METHODS
+        .iter()
+        .filter(|m| **m != zip::CompressionMethod::Stored)
+        .map(|m| zip_packing(*m))
+        .collect();
+    names.push("LZMA".to_string());
+    format!(
+        "it unpacks {} and members stored as they are",
+        names.join(", ")
+    )
+}
+
+/// Why a zip's member did not open, in a sentence: the library's own
+/// words are of the archive (`unsupported Zip archive: Password
+/// required to decrypt file`), where one member of it is the matter
+/// and the rest reads. `method` is the member's packing as its entry
+/// names it, where the entry could be read: a packing that is not
+/// unpacked is told by its name, with the ones that are, as a 7z's
+/// is (it was "a method this reader does not unpack", which named
+/// none; the documents' session's finding of 2026-12-23 on L94's
+/// example).
+fn member_not_opened(e: zip::result::ZipError, method: Option<zip::CompressionMethod>) -> String {
+    use zip::result::ZipError as E;
+    match e {
+        E::UnsupportedArchive(what) if what == E::PASSWORD_REQUIRED => {
+            "it is encrypted, and this reader takes no password".to_string()
+        }
+        E::UnsupportedArchive("Compression method not supported") => match method {
+            Some(zip::CompressionMethod::AES) => {
+                "it is encrypted, and this reader takes no password".to_string()
+            }
+            Some(method) => format!(
+                "it is packed with {}, which this reader does not unpack; {}",
+                zip_packing(method),
+                zip_unpacks()
+            ),
+            None => format!(
+                "it is packed with a method this reader does not unpack; {}",
+                zip_unpacks()
+            ),
+        },
+        // (the library prints "i/o error" and keeps the system's
+        // words to itself)
+        E::Io(io) => io.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Why a zip's member, opened, did not unpack to its end, in a
+/// sentence. The LZMA library hands a stream's failure over as the
+/// debug print of its own error (`LzmaError("LZ distance 3899735 is
+/// beyond output size 0")`, of a member Python's `zipfile` wrote):
+/// the words inside are told, and where the print holds an I/O
+/// error and no words of the library's, what such a failure is.
+fn member_not_unpacked(e: &std::io::Error) -> String {
+    let said = e.to_string();
+    let words = ["LzmaError(\"", "XzError(\""]
+        .iter()
+        .find_map(|open| said.strip_prefix(open)?.strip_suffix("\")"));
+    // (the reader's check at the end of a member's read: the bytes
+    // unpacked and are not what the archive's checksum attests)
+    if said == "Invalid checksum" {
+        return "its checksum does not hold: the member is damaged".to_string();
+    }
+    match words {
+        Some(words) => format!("its packing could not be undone: {words}"),
+        None if said.starts_with("IoError(") || said.starts_with("HeaderTooShort(") => {
+            "its packing could not be undone: the packed data ends early or is damaged".to_string()
+        }
+        None => format!("its packing could not be undone: {said}"),
+    }
 }
 
 enum Source {
@@ -121,6 +489,12 @@ pub fn archive_extension(ext: &str) -> bool {
             | "tbz2"
             | "zst"
             | "tzst"
+            // packings the reader does not unpack, which it says
+            | "lz4"
+            | "lzma"
+            | "tlz"
+            | "z"
+            | "taz"
     )
 }
 
@@ -142,6 +516,18 @@ enum Compression {
     Xz,
     Bzip2,
     Zstd,
+    /// The older `.lzma` stream, which has no mark of its own: told
+    /// by the file's name ([`lzma_named`]).
+    Lzma,
+}
+
+/// Whether a file's extension names the older lzma stream
+/// (`t.tar.lzma`, `t.tlz`). Ruled on 2026-12-21, lang's L27, "(b)": a
+/// tar under lzma is read, the library being linked already.
+fn lzma_named(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lzma") || e.eq_ignore_ascii_case("tlz"))
 }
 
 impl Compression {
@@ -171,7 +557,10 @@ fn archive_member(name: &str) -> bool {
 pub fn compression_extension(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "gz" | "xz" | "bz2" | "zst"
+        // (lzma with the four: what a few lines over a linked library
+        // read, the user's ruling of 2026-12-21 on lang's L27, and
+        // lang's reading of it for a file compressed alone)
+        "gz" | "xz" | "bz2" | "zst" | "lzma"
     )
 }
 
@@ -260,6 +649,15 @@ fn decoder<'a, R: Read + 'a>(
             let mut compressed = Vec::new();
             (&mut f).take(limit + 1).read_to_end(&mut compressed)?;
             let declared = xz_uncompressed_size(&compressed);
+            // A stream with no index at its end declares nothing:
+            // it is cut short. (It was refused in the words of the
+            // bound, "the members read so far exceed 1073741824
+            // bytes decompressed", for a file of a few bytes.)
+            if compressed.len() as u64 <= limit && declared.is_none() {
+                return Err(ArchiveError::Broken(
+                    "the file is cut short: the xz stream has no index at its end",
+                ));
+            }
             if compressed.len() as u64 > limit || declared.is_none_or(|d| d > limit) {
                 return Err(ArchiveError::TooLarge {
                     name: "(xz stream)".into(),
@@ -284,6 +682,37 @@ fn decoder<'a, R: Read + 'a>(
             }
             Box::new(std::io::Cursor::new(out.buf))
         }
+        // The older lzma stream is decoded whole as an xz stream is.
+        // Its header declares the size where the writer knew it
+        // (bytes 5 to 12, all ones where it did not), and the sink
+        // stops at the bound whatever is declared.
+        Compression::Lzma => {
+            let mut compressed = Vec::new();
+            (&mut f).take(limit + 1).read_to_end(&mut compressed)?;
+            let declared = compressed
+                .get(5..13)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")))
+                .filter(|d| *d != u64::MAX);
+            let too_large = || ArchiveError::TooLarge {
+                name: "(lzma stream)".into(),
+                limit,
+            };
+            if compressed.len() as u64 > limit || declared.is_some_and(|d| d > limit) {
+                return Err(too_large());
+            }
+            let mut input = std::io::Cursor::new(compressed);
+            let mut out = Capped {
+                buf: Vec::new(),
+                limit,
+                over: false,
+            };
+            match lzma_rs::lzma_decompress(&mut input, &mut out) {
+                Ok(()) => {}
+                Err(_) if out.over => return Err(too_large()),
+                Err(e) => return Err(std::io::Error::other(e.to_string()).into()),
+            }
+            Box::new(std::io::Cursor::new(out.buf))
+        }
     })
 }
 
@@ -298,14 +727,36 @@ pub fn decompress_lone(path: &Path, out: &mut dyn Write, limit: u64) -> Result<b
     let mut f = std::fs::File::open(path)?;
     let mut magic = [0u8; 6];
     let n = f.read(&mut magic)?;
-    let compression = Compression::of(&magic[..n]);
+    let compression = match Compression::of(&magic[..n]) {
+        Compression::None if lzma_named(path) => Compression::Lzma,
+        told => told,
+    };
     if compression == Compression::None {
         return Ok(false);
     }
     drop(f);
+    // (a stream that ends before its packing's end is told as a file
+    // cut short, in the words a tar under the packing has: a bzip2
+    // stream cut inside its one block failed here, before the tar
+    // was known, in the library's "decompression not finished but
+    // EOF reached")
+    lone_unpacked(path, compression, out, limit).map_err(|e| match e {
+        ArchiveError::Io(io) if cut_short(&io) => {
+            ArchiveError::Broken(cut_short_words(compression))
+        }
+        other => other,
+    })
+}
+
+fn lone_unpacked(
+    path: &Path,
+    compression: Compression,
+    out: &mut dyn Write,
+    limit: u64,
+) -> Result<bool, ArchiveError> {
     let f = std::fs::File::open(path)?;
     let bound = match compression {
-        Compression::Xz => limit.min(MAX_ARCHIVE_BYTES),
+        Compression::Xz | Compression::Lzma => limit.min(MAX_ARCHIVE_BYTES),
         _ => limit,
     };
     let mut reader = decoder(f, compression, bound)?;
@@ -331,6 +782,19 @@ pub fn decompress_lone(path: &Path, out: &mut dyn Write, limit: u64) -> Result<b
         return Err(too_large());
     }
     Ok(true)
+}
+
+/// `r` read to its end into memory, `room` bytes at most: `None`
+/// where it holds more. The bound is on what is READ and never on
+/// what a header declares: a zip member's header may declare ten
+/// bytes over fifty mebibytes of data, and a sparse member of a tar
+/// a few blocks that read as a terabyte of zeros. Every member read
+/// into memory is read here. (The bound stood on the declared size
+/// alone: the review of 2026-12-17, adapters B4.)
+fn read_bounded(r: &mut dyn Read, room: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    r.take(room.saturating_add(1)).read_to_end(&mut buf)?;
+    Ok((buf.len() as u64 <= room).then_some(buf))
 }
 
 /// How much a tar or 7z archive may decompress into memory at
@@ -417,6 +881,14 @@ impl<'a> Sieve<'a> {
             }
         }
         s
+    }
+
+    /// Whether a symbolic link passes: it is neither a file nor a
+    /// directory, and its size is the size of what it names, which a
+    /// listing does not follow. So it is counted where no kind is
+    /// asked for and no size compared.
+    pub fn keeps_link(&self) -> bool {
+        self.files && self.dirs && self.sizes.is_empty()
     }
 
     /// Whether an entry of `size` bytes (a file) or a directory
@@ -525,6 +997,12 @@ fn catalog_with(
                         count += 1;
                     }
                 }
+                Placing::Under if e.is_symlink() => {
+                    seen = true;
+                    if sieve.keeps_link() {
+                        count += 1;
+                    }
+                }
                 Placing::Under => {
                     seen = true;
                     if !sieve.keeps(true, e.size()) {
@@ -570,6 +1048,8 @@ fn catalog_with(
         Compression::Gzip => Box::new(flate2::read::GzDecoder::new(f)),
         Compression::Bzip2 => Box::new(bzip2::read::BzDecoder::new(f)),
         Compression::Zstd => Box::new(ruzstd::decoding::StreamingDecoder::new(f).ok()?),
+        // (never told here: this walk goes by a stream's own mark)
+        Compression::Lzma => return None,
         Compression::Xz => {
             if !scope.is_empty() {
                 return None;
@@ -591,14 +1071,18 @@ fn catalog_with(
     for entry in ar.entries().ok()? {
         let e = entry.ok()?;
         let name = e.path().ok()?.to_string_lossy().into_owned();
-        let is_file = e.header().entry_type().is_file();
+        // (a hard-linked name is a file, of a size its header does not
+        // say, and a symbolic link a node that is neither kind)
+        let kind = e.header().entry_type();
+        let is_file = kind.is_file() || kind.is_hard_link();
         match placing(&name, scope) {
             Placing::Elsewhere => continue,
             Placing::Itself if is_file => return Some(member(e.header().size().unwrap_or(0))),
             Placing::Itself => seen = true,
             Placing::Under if !is_file => {
                 seen = true;
-                if e.header().entry_type().is_dir() && sieve.keeps(false, 0) {
+                if kind.is_dir() && sieve.keeps(false, 0) || kind.is_symlink() && sieve.keeps_link()
+                {
                     count += 1;
                 }
             }
@@ -727,6 +1211,14 @@ pub struct ArchiveAdapter {
     /// answers (spec: Bytes). The loaders that read every member at
     /// the open fill it there; a zip fills it as members are read.
     bins: RefCell<HashMap<usize, std::sync::Arc<[u8]>>>,
+    /// The members of a zip that were asked for and gave no bytes,
+    /// each with why: a member that failed once is not opened and
+    /// unpacked again for the next read of it.
+    unread: RefCell<HashMap<usize, Unread>>,
+    /// The ordinals of the siblings whose names repeat, as the
+    /// node's path writes them, listed once a parent however many
+    /// of its children are printed ([`quarb::SiblingOrdinals`]).
+    ordinals: quarb::SiblingOrdinals,
 }
 
 impl ArchiveAdapter {
@@ -813,6 +1305,28 @@ impl ArchiveAdapter {
         if matches!(ext.as_deref(), Some("mhtml" | "mht")) || looks_like_mime(path)? {
             return Self::open_mhtml(path, decoding, limit);
         }
+        // A packing the reader does not unpack: by its first bytes
+        // (an lz4 frame, a `compress` file), or by its name.
+        let head = &block[..got];
+        let packing = if head.starts_with(&[0x04, 0x22, 0x4D, 0x18]) {
+            Some("lz4")
+        } else if head.starts_with(&[0x1F, 0x9D]) {
+            Some("compress (.Z)")
+        } else {
+            match ext.as_deref() {
+                Some("lz4") => Some("lz4"),
+                Some("z" | "taz") => Some("compress (.Z)"),
+                _ => None,
+            }
+        };
+        // A tar under the older lzma: by its name, the stream having
+        // no mark.
+        if packing.is_none() && lzma_named(path) {
+            return Self::open_tar(path, Compression::Lzma, decoding, limit);
+        }
+        if let Some(packing) = packing {
+            return Err(ArchiveError::Packing(packing));
+        }
         Err(ArchiveError::Format)
     }
 
@@ -872,6 +1386,7 @@ impl ArchiveAdapter {
             b.file(&name, idx, Some(size), None);
         }
         Ok(ArchiveAdapter {
+            ordinals: Default::default(),
             nodes: b.nodes,
             contents: RefCell::new(contents),
             zip_names: Vec::new(),
@@ -881,6 +1396,7 @@ impl ArchiveAdapter {
             records: RefCell::new(records),
             raw: HashMap::new(),
             bins: RefCell::new(bins),
+            unread: RefCell::default(),
         })
     }
 
@@ -943,6 +1459,7 @@ impl ArchiveAdapter {
             b.file(&name, idx, Some(entry.length as i64), None);
         }
         Ok(ArchiveAdapter {
+            ordinals: Default::default(),
             nodes: b.nodes,
             contents: RefCell::new(contents),
             zip_names: Vec::new(),
@@ -952,6 +1469,7 @@ impl ArchiveAdapter {
             records: RefCell::new(records),
             raw: HashMap::new(),
             bins: RefCell::new(bins),
+            unread: RefCell::default(),
         })
     }
 
@@ -960,28 +1478,53 @@ impl ArchiveAdapter {
     /// the mount's rule like tar's.
     #[cfg(feature = "rar")]
     fn open_rar(path: &Path, decoding: SourceDecoding, limit: u64) -> Result<Self, ArchiveError> {
+        // The library's own sentence for an archive under a password
+        // says none was "specified", and no option takes one.
+        let rar = |e: unrar::error::UnrarError| {
+            let said = e.to_string();
+            ArchiveError::Rar(if said.contains("Password") {
+                "the archive is encrypted, and this reader takes no password".to_string()
+            } else {
+                said
+            })
+        };
         let mut archive = unrar::Archive::new(path)
             .open_for_processing()
-            .map_err(|e| ArchiveError::Rar(e.to_string()))?;
+            .map_err(rar)?;
         let mut total: u64 = 0;
         let mut b = TreeBuilder::new();
-        let mut contents = Vec::new();
-        let mut bins: HashMap<usize, std::sync::Arc<[u8]>> = HashMap::new();
-        let mut records = Vec::new();
+        let mut held = Held::default();
         loop {
-            let Some(at_file) = archive
-                .read_header()
-                .map_err(|e| ArchiveError::Rar(e.to_string()))?
-            else {
+            let Some(at_file) = archive.read_header().map_err(rar)? else {
                 break;
             };
             let header = at_file.entry();
+            // A later volume of an archive in volumes, mounted alone:
+            // its first member goes on from the volume before it. (It
+            // was told as "File CRC error", of a file that is whole.)
+            if header.is_split_before() {
+                return Err(ArchiveError::Rar(
+                    "the file is a later volume of an archive in volumes: mount the first volume"
+                        .to_string(),
+                ));
+            }
+            // A member under a password is listed from its header and
+            // not read: its value is null, READING names it, and the
+            // members beside it are read (the user's ruling of
+            // 2026-12-21, lang's L28). The library ends the archive
+            // at the read that fails, so the whole mount was refused.
+            if !header.is_directory() && header.is_encrypted() {
+                let name = header.filename.to_string_lossy().replace('\\', "/");
+                let size = header.unpacked_size as i64;
+                let idx = held.unread_member("it is encrypted, and this reader takes no password");
+                b.file(&name, idx, Some(size), None);
+                archive = at_file.skip().map_err(rar)?;
+                continue;
+            }
             let name = header.filename.to_string_lossy().replace('\\', "/");
             if header.is_directory() {
                 b.dir(&name);
-                archive = at_file
-                    .skip()
-                    .map_err(|e| ArchiveError::Rar(e.to_string()))?;
+                archive = at_file.skip().map_err(rar)?;
                 continue;
             }
             let size = header.unpacked_size as i64;
@@ -992,35 +1535,25 @@ impl ArchiveAdapter {
             if total > limit {
                 return Err(ArchiveError::TooLarge { name, limit });
             }
-            let (buf, next) = at_file
-                .read()
-                .map_err(|e| ArchiveError::Rar(e.to_string()))?;
+            let (buf, next) = at_file.read().map_err(rar)?;
             archive = next;
-            let idx = contents.len();
-            match decoding.decode(&name, &buf) {
-                Ok(d) => {
-                    contents.push(Some(d.text));
-                    records.push(Some((d.encoding, d.replaced)));
-                }
-                Err(_) => {
-                    // no text under the rule: the member's bytes
-                    bins.insert(idx, std::sync::Arc::from(&buf[..]));
-                    contents.push(None);
-                    records.push(None);
-                }
-            }
+            // (the bytes of an archive inside this one are kept: it
+            // stayed closed, where one inside a zip or a tar opened)
+            let idx = held.member(&name, buf, &decoding);
             b.file(&name, idx, Some(size), None);
         }
         Ok(ArchiveAdapter {
+            ordinals: Default::default(),
             nodes: b.nodes,
-            contents: RefCell::new(contents),
+            contents: RefCell::new(held.contents),
             zip_names: Vec::new(),
             zip_indices: Vec::new(),
             source: Source::Tar,
             decoding,
-            records: RefCell::new(records),
-            raw: HashMap::new(),
-            bins: RefCell::new(bins),
+            records: RefCell::new(held.records),
+            raw: held.raw,
+            bins: RefCell::new(held.bins),
+            unread: RefCell::new(held.unread),
         })
     }
 
@@ -1045,70 +1578,122 @@ impl ArchiveAdapter {
     /// A 7z archive: its entries read up front (the format is
     /// solid by default, so members come in one stream), under the
     /// mount's rule like tar's.
+    ///
+    /// Read a block at a time, as the library's own walk of the
+    /// whole archive does. A block under a password is not read: its
+    /// members are listed from the headers, their values null, and
+    /// READING names each (the user's ruling of 2026-12-21, lang's
+    /// L28), and the other blocks are read. The whole mount was
+    /// refused at the first such block. A solid archive is one
+    /// block, so there it is every member or none. An archive whose
+    /// headers are under the password lists nothing and stays
+    /// refused, and so does a block under a packing the reader
+    /// lacks, by name, until that is ruled (lang's L94).
     #[cfg(not(target_arch = "wasm32"))]
     fn open_7z(path: &Path, decoding: SourceDecoding, limit: u64) -> Result<Self, ArchiveError> {
-        let mut reader = sevenz_rust::SevenZReader::open(path, sevenz_rust::Password::empty())
-            .map_err(|e| ArchiveError::SevenZ(e.to_string()))?;
-        let mut b = TreeBuilder::new();
-        let mut contents = Vec::new();
-        let mut bins: HashMap<usize, std::sync::Arc<[u8]>> = HashMap::new();
-        let mut records = Vec::new();
-        let mut total: u64 = 0;
-        let mut too_large: Option<String> = None;
-        reader
-            .for_each_entries(|entry, r| {
-                let name = entry.name().replace('\\', "/");
-                if entry.is_directory() {
-                    b.dir(&name);
-                    return Ok(true);
+        let source = std::fs::File::open(path)?;
+        let len = source.metadata()?.len();
+        Self::read_7z(source, len, decoding, limit)
+    }
+
+    /// A 7z read from any source that reads and seeks: a file, and
+    /// the bytes of a member of another archive
+    /// ([`from_bytes_with_decoding`](Self::from_bytes_with_decoding)).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_7z<R: Read + std::io::Seek>(
+        mut source: R,
+        len: u64,
+        decoding: SourceDecoding,
+        limit: u64,
+    ) -> Result<Self, ArchiveError> {
+        use sevenz_rust::Error as E;
+        // (headers under the password: no member is known, and the
+        // library names the cipher as a method it does not have)
+        let archive = sevenz_rust::Archive::read(&mut source, len, &[]).map_err(|e| match e {
+            E::UnsupportedCompressionMethod(method)
+                if method.to_ascii_lowercase().starts_with("aes") =>
+            {
+                seven_z(E::PasswordRequired)
+            }
+            other => seven_z(other),
+        })?;
+        let mut load = SevenZLoad {
+            b: TreeBuilder::new(),
+            held: Held::default(),
+            total: 0,
+            too_large: None,
+            decoding: &decoding,
+            limit,
+        };
+        for block in 0..archive.folders.len() {
+            let first = archive.stream_map.folder_first_file_index[block];
+            let count = archive.folders[block].num_unpack_sub_streams;
+            let mut read = 0;
+            let done = sevenz_rust::BlockDecoder::new(block, &archive, &[], &mut source)
+                .for_each_entries(&mut |entry, r| {
+                    let more = load.member(entry, r)?;
+                    read += 1;
+                    Ok(more)
+                });
+            match done {
+                Ok(_) => {}
+                Err(E::PasswordRequired | E::MaybeBadPassword(_)) => {
+                    load.unread(&archive.files[first + read..first + count]);
                 }
-                total = total.saturating_add(entry.size());
-                if total > limit {
-                    too_large = Some(name);
-                    return Ok(false);
+                Err(E::UnsupportedCompressionMethod(method))
+                    if method.to_ascii_lowercase().starts_with("aes") =>
+                {
+                    load.unread(&archive.files[first + read..first + count]);
                 }
-                let mut buf = Vec::new();
-                r.read_to_end(&mut buf)?;
-                let idx = contents.len();
-                let size = buf.len() as i64;
-                match decoding.decode(&name, &buf) {
-                    Ok(d) => {
-                        contents.push(Some(d.text));
-                        records.push(Some((d.encoding, d.replaced)));
+                Err(e) => return Err(seven_z(e)),
+            }
+            if load.too_large.is_some() {
+                break;
+            }
+        }
+        // (the entries that have no bytes of their own stand in no
+        // block: a directory, an empty file)
+        if load.too_large.is_none() {
+            for (at, entry) in archive.files.iter().enumerate() {
+                if archive.stream_map.file_folder_index[at].is_none() {
+                    let empty: &mut dyn Read = &mut ([0u8; 0].as_slice());
+                    if !load.member(entry, empty).map_err(seven_z)? {
+                        break;
                     }
-                    Err(_) => {
-                        // no text under the rule: the member's bytes
-                        bins.insert(idx, std::sync::Arc::from(&buf[..]));
-                        contents.push(None);
-                        records.push(None);
-                    }
                 }
-                b.file(&name, idx, Some(size), None);
-                Ok(true)
-            })
-            .map_err(|e| ArchiveError::SevenZ(e.to_string()))?;
+            }
+        }
+        let SevenZLoad {
+            b, held, too_large, ..
+        } = load;
         if let Some(name) = too_large {
             return Err(ArchiveError::TooLarge { name, limit });
         }
         Ok(ArchiveAdapter {
+            ordinals: Default::default(),
             nodes: b.nodes,
-            contents: RefCell::new(contents),
+            contents: RefCell::new(held.contents),
             zip_names: Vec::new(),
             zip_indices: Vec::new(),
             source: Source::Tar,
             decoding,
-            records: RefCell::new(records),
-            raw: HashMap::new(),
-            bins: RefCell::new(bins),
+            records: RefCell::new(held.records),
+            raw: held.raw,
+            bins: RefCell::new(held.bins),
+            unread: RefCell::new(held.unread),
         })
     }
 
     fn open_zip(path: &Path, decoding: SourceDecoding) -> Result<Self, ArchiveError> {
         let f = std::fs::File::open(path)?;
-        let mut zip = zip::ZipArchive::new(f)?;
+        let mut zip = zip::ZipArchive::new(f).map_err(|e| {
+            let (head, tail) = ends_of(path);
+            zip_failure(e, &head, &tail)
+        })?;
         let (nodes, zip_names, zip_indices) = Self::zip_tree(&mut zip, &decoding)?;
         let n = zip_names.len();
         Ok(ArchiveAdapter {
+            ordinals: Default::default(),
             nodes,
             contents: RefCell::new(vec![None; n]),
             zip_names,
@@ -1118,6 +1703,7 @@ impl ArchiveAdapter {
             records: RefCell::new(vec![None; n]),
             raw: HashMap::new(),
             bins: RefCell::default(),
+            unread: RefCell::default(),
         })
     }
 
@@ -1133,10 +1719,15 @@ impl ArchiveAdapter {
         bytes: &[u8],
         decoding: SourceDecoding,
     ) -> Result<Self, ArchiveError> {
-        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec()))?;
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).map_err(|e| {
+            let head = &bytes[..bytes.len().min(4)];
+            let tail = &bytes[bytes.len().saturating_sub(66_000)..];
+            zip_failure(e, head, tail)
+        })?;
         let (nodes, zip_names, zip_indices) = Self::zip_tree(&mut zip, &decoding)?;
         let n = zip_names.len();
         Ok(ArchiveAdapter {
+            ordinals: Default::default(),
             nodes,
             contents: RefCell::new(vec![None; n]),
             zip_names,
@@ -1146,6 +1737,7 @@ impl ArchiveAdapter {
             records: RefCell::new(vec![None; n]),
             raw: HashMap::new(),
             bins: RefCell::default(),
+            unread: RefCell::default(),
         })
     }
 
@@ -1164,9 +1756,43 @@ impl ArchiveAdapter {
     ) -> Result<Self, ArchiveError> {
         if bytes.starts_with(b"PK") {
             Self::from_zip_bytes_with_decoding(bytes, decoding)
+        } else if bytes.starts_with(&[b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C]) {
+            // A 7z inside an archive is opened where it stands, as a
+            // zip or a tar inside one is. (It was taken for a tar
+            // and told as a file that "holds no tar", so a path into
+            // it reached nothing: lang's finding of 2026-12-22,
+            // against the manual's "to any depth".)
+            Self::from_7z_bytes(bytes, decoding)
+        } else if bytes.starts_with(b"Rar!\x1a\x07") {
+            // A RAR inside an archive is not opened: its reader, the
+            // vendor's library, takes a file on a disk and no bytes.
+            // Said so, where it too was told as a file that holds no
+            // tar.
+            Err(ArchiveError::Rar(
+                "a RAR inside another archive is not opened (its reader takes a file, and \
+                 this one is a member): unpack it and mount it alone"
+                    .to_string(),
+            ))
         } else {
             Self::from_tar_bytes_with_decoding(bytes, decoding)
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_7z_bytes(bytes: &[u8], decoding: SourceDecoding) -> Result<Self, ArchiveError> {
+        Self::read_7z(
+            std::io::Cursor::new(bytes),
+            bytes.len() as u64,
+            decoding,
+            MAX_ARCHIVE_BYTES,
+        )
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn from_7z_bytes(_bytes: &[u8], _decoding: SourceDecoding) -> Result<Self, ArchiveError> {
+        Err(ArchiveError::SevenZ(
+            "the 7z reader is not part of the browser build".into(),
+        ))
     }
 
     /// The bytes of a member, as the archive holds them: a zip's
@@ -1174,12 +1800,137 @@ impl ArchiveAdapter {
     /// archives themselves. What a nested archive opens from; a
     /// member that is no archive in a tar answers none.
     pub fn member_bytes(&self, node: NodeId) -> Option<Vec<u8>> {
+        let node = self.through(node)?;
+        let n = self.nodes.get(node.0 as usize)?;
+        let entry = n.entry?;
+        match &self.source {
+            Source::Zip(zip) => self.read_member(&mut zip.borrow_mut(), entry).ok(),
+            Source::ZipBytes(zip) => self.read_member(&mut zip.borrow_mut(), entry).ok(),
+            Source::Tar if archive_member(&n.name) => self.raw.get(&entry).cloned(),
+            Source::Tar => None,
+        }
+    }
+
+    /// The bytes of a member as the archive stores them, any member
+    /// of any format: what a reader that takes a file's bytes is
+    /// handed (a Word member under `text:`, any document under
+    /// `corpus:`). A zip's are read now. Of a member read at the
+    /// open they are the bytes kept beside its text, else the bytes
+    /// of a member that is no text, else the text's own: a text held
+    /// without its bytes decoded as UTF-8, and its bytes are those,
+    /// save a byte-order mark.
+    pub fn member_octets(&self, node: NodeId) -> Option<Vec<u8>> {
+        let node = self.through(node)?;
         let entry = self.nodes.get(node.0 as usize)?.entry?;
         match &self.source {
-            Source::Zip(zip) => self.read_member(&mut zip.borrow_mut(), entry),
-            Source::ZipBytes(zip) => self.read_member(&mut zip.borrow_mut(), entry),
-            Source::Tar => self.raw.get(&entry).cloned(),
+            Source::Zip(zip) => self.read_member(&mut zip.borrow_mut(), entry).ok(),
+            Source::ZipBytes(zip) => self.read_member(&mut zip.borrow_mut(), entry).ok(),
+            Source::Tar => {
+                if let Some(raw) = self.raw.get(&entry) {
+                    return Some(raw.clone());
+                }
+                if let Some(octets) = self.bins.borrow().get(&entry) {
+                    return Some(octets.to_vec());
+                }
+                self.contents.borrow()[entry]
+                    .as_ref()
+                    .map(|text| text.as_bytes().to_vec())
+            }
         }
+    }
+
+    /// The node a read of `node` goes through to: the node itself,
+    /// and for a symbolic link the node it names, by the path a file
+    /// system would walk (a link on the way followed, a chain to its
+    /// end). `None` for a link that names nothing in the archive: a
+    /// target is looked for inside the archive and nowhere else
+    /// (ruled 2026-12-21, lang's L25), so an absolute one and one
+    /// that climbs out of the root lead to nothing.
+    fn through(&self, node: NodeId) -> Option<NodeId> {
+        self.followed(node, 0)
+    }
+
+    fn followed(&self, node: NodeId, hops: u8) -> Option<NodeId> {
+        let n = self.nodes.get(node.0 as usize)?;
+        let Some(target) = &n.link else {
+            return Some(node);
+        };
+        // (forty links in one walk, the bound a Linux kernel has)
+        if hops >= 40 || target.is_empty() || target.starts_with('/') {
+            return None;
+        }
+        let mut at = n.parent?;
+        for step in target.split('/') {
+            match step {
+                "" | "." => {}
+                ".." => {
+                    at = self.followed(at, hops + 1)?;
+                    at = self.nodes[at.0 as usize].parent?;
+                }
+                name => {
+                    at = self.followed(at, hops + 1)?;
+                    at = self.nodes[at.0 as usize]
+                        .children
+                        .iter()
+                        .copied()
+                        .find(|c| self.nodes[c.0 as usize].name == name)?;
+                }
+            }
+        }
+        self.followed(at, hops + 1)
+    }
+
+    /// The path a symbolic link points at, as the archive stores it,
+    /// where the link leads to nothing in the archive. `None` for a
+    /// link that names a member, and for a node that is no link.
+    pub fn link_to_nothing(&self, node: NodeId) -> Option<String> {
+        let target = self.nodes.get(node.0 as usize)?.link.as_ref()?;
+        self.through(node).is_none().then(|| target.clone())
+    }
+
+    /// Why a member's content cannot be read, where it cannot: it is
+    /// encrypted, or packed in a way this reader does not unpack.
+    /// `None` for a member that reads, for a directory, and for a
+    /// member past the bound on its size, which is refused and not
+    /// told of. The member is read to learn it, and what was read is
+    /// kept as its value's is, so the value asked next is not read
+    /// again. For a layer that opens members under their notations
+    /// and tells of one it could not open in words of its own, where
+    /// the value's READING speaks of a null.
+    pub fn member_unread(&self, node: NodeId) -> Option<String> {
+        let node = self.through(node)?;
+        let entry = self.nodes.get(node.0 as usize)?.entry?;
+        match self.value_of(entry) {
+            Err(Unread::Why(why)) => Some(why),
+            _ => None,
+        }
+    }
+
+    /// A file entry's value, read on first touch and kept: its text,
+    /// or its bytes where it is no text under the mount's rule
+    /// (spec: Bytes; until 0.76.0 such a member answered nothing).
+    /// `Ok(None)` for a member of a tar that holds neither.
+    fn value_of(&self, entry: usize) -> Result<Option<Value>, Unread> {
+        if let Some(text) = self.content(entry) {
+            return Ok(Some(Value::Str(text)));
+        }
+        if let Some(octets) = self.bins.borrow().get(&entry) {
+            return Ok(Some(Value::Bytes(octets.clone())));
+        }
+        let buf = match &self.source {
+            Source::Zip(zip) => self.read_member(&mut zip.borrow_mut(), entry)?,
+            Source::ZipBytes(zip) => self.read_member(&mut zip.borrow_mut(), entry)?,
+            // (a member that the open listed and did not read)
+            Source::Tar => {
+                return match self.unread.borrow().get(&entry) {
+                    Some(why) => Err(why.clone()),
+                    None => Ok(None),
+                };
+            }
+        };
+        let octets: std::sync::Arc<[u8]> = std::sync::Arc::from(buf);
+        self.bins.borrow_mut().insert(entry, octets.clone());
+        Ok(Some(Value::Bytes(octets)))
     }
 
     /// The members of a zip as the tree, with each file's name and
@@ -1203,19 +1954,62 @@ impl ArchiveAdapter {
                 .decode("", e.name_raw())
                 .map(|d| d.text)
                 .map_err(ArchiveError::Name)?;
+            // What the archive stores of the member beside its bytes.
+            // Its time, where the Unix extra field or the NTFS one
+            // holds it: that is an instant, and the plain time of a
+            // zip is a local time with no zone, which answers none. Its mode, the bits of
+            // its type with its permissions'.
+            let modified = e
+                .extra_data_fields()
+                .find_map(|f| match f {
+                    zip::ExtraField::ExtendedTimestamp(t) => {
+                        t.mod_time().map(|secs| (i64::from(secs), 0))
+                    }
+                    _ => None,
+                })
+                .or_else(|| {
+                    // (the NTFS field holds one too, in ticks of a
+                    // hundred nanoseconds since 1601: a zip written
+                    // on Windows has this field and not the other)
+                    e.extra_data_fields().find_map(|f| match f {
+                        zip::ExtraField::Ntfs(t) => {
+                            let nanos = i128::from(t.mtime()) * 100 - 11_644_473_600_000_000_000;
+                            Some((
+                                nanos.div_euclid(1_000_000_000) as i64,
+                                nanos.rem_euclid(1_000_000_000) as u32,
+                            ))
+                        }
+                        _ => None,
+                    })
+                });
+            let mode = e.unix_mode();
             if e.is_dir() {
-                b.dir(&name);
+                let at = b.dir(&name);
+                b.stored(at, modified, mode);
                 continue;
+            }
+            let (size, compressed, link) = (e.size(), e.compressed_size(), e.is_symlink());
+            drop(e);
+            // A symbolic link is a node of its own, and its content
+            // is the path it names. (It was listed as a file that
+            // holds the target's path as its text.) One whose path
+            // cannot be read stays the file it was.
+            if link {
+                let target = zip
+                    .by_index(i)
+                    .ok()
+                    .and_then(|mut m| read_bounded(&mut m, 4096).ok().flatten());
+                if let Some(target) = target {
+                    b.link(&name, stored_name(decoding, &target));
+                    continue;
+                }
             }
             let idx = zip_names.len();
             zip_names.push(name.clone());
             zip_indices.push(i);
-            b.file(
-                &name,
-                idx,
-                Some(e.size() as i64),
-                Some(e.compressed_size() as i64),
-            );
+            if let Some(at) = b.file(&name, idx, Some(size as i64), Some(compressed as i64)) {
+                b.stored(at, modified, mode);
+            }
         }
         Ok((b.nodes, zip_names, zip_indices))
     }
@@ -1249,7 +2043,23 @@ impl ArchiveAdapter {
         Self::read_tar(std::fs::File::open(path)?, compression, decoding, limit)
     }
 
+    /// A tar read from a stream. A read that failed because the
+    /// stream ended is told as a file cut short, by its packing.
     fn read_tar<'a, R: Read + 'a>(
+        f: R,
+        compression: Compression,
+        decoding: SourceDecoding,
+        limit: u64,
+    ) -> Result<Self, ArchiveError> {
+        Self::read_tar_whole(f, compression, decoding, limit).map_err(|e| match e {
+            ArchiveError::Io(io) if cut_short(&io) => {
+                ArchiveError::Broken(cut_short_words(compression))
+            }
+            other => other,
+        })
+    }
+
+    fn read_tar_whole<'a, R: Read + 'a>(
         f: R,
         compression: Compression,
         decoding: SourceDecoding,
@@ -1269,10 +2079,7 @@ impl ArchiveAdapter {
         let reader = std::io::Cursor::new(head).chain(reader);
         let mut ar = tar::Archive::new(reader);
         let mut b = TreeBuilder::new();
-        let mut contents = Vec::new();
-        let mut bins: HashMap<usize, std::sync::Arc<[u8]>> = HashMap::new();
-        let mut records = Vec::new();
-        let mut raw = HashMap::new();
+        let mut held = Held::default();
         let mut total: u64 = 0;
         for entry in ar.entries()? {
             let mut e = entry?;
@@ -1282,60 +2089,116 @@ impl ArchiveAdapter {
                 .decode("", &e.path_bytes())
                 .map(|d| d.text)
                 .map_err(ArchiveError::Name)?;
-            if e.header().entry_type().is_dir() {
-                b.dir(&name);
+            // What the archive stores of the member beside its bytes:
+            // its time, and its mode, which a file system has with
+            // the bits of the file's type and a tar without them.
+            let kind = e.header().entry_type();
+            let modified = e.header().mtime().ok().map(|secs| (secs as i64, 0));
+            let permissions = e.header().mode().ok().map(|m| m & 0o7777);
+            if kind.is_dir() {
+                let at = b.dir(&name);
+                b.stored(at, modified, permissions.map(|p| 0o040000 | p));
                 continue;
             }
-            if !e.header().entry_type().is_file() {
+            // A symbolic link is a node of its own. (It was passed
+            // by, and the tree had no word of it.)
+            if kind.is_symlink() {
+                if let Some(target) = e.link_name_bytes() {
+                    b.link(&name, stored_name(&decoding, &target));
+                }
                 continue;
             }
+            // A name hard-linked to a member read before it is a file
+            // with that member's content. (It was passed by too, and
+            // the content had one name where the tree has two.)
+            if kind.is_hard_link() {
+                if let Some(of) = e.link_name_bytes()
+                    && let Some(at) = b.alias(&name, &stored_name(&decoding, &of))
+                {
+                    b.stored(at, modified, permissions.map(|p| 0o100000 | p));
+                }
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let before = total;
             total = total.saturating_add(e.header().size().unwrap_or(0));
             if total > limit {
                 return Err(ArchiveError::TooLarge { name, limit });
             }
-            let mut buf = Vec::new();
-            e.read_to_end(&mut buf)?;
-            let idx = contents.len();
+            // (what is read counts: a sparse member reads longer
+            // than the blocks its header counts)
+            let Some(buf) = read_bounded(&mut e, limit - before)? else {
+                return Err(ArchiveError::TooLarge { name, limit });
+            };
+            total = before.saturating_add(buf.len() as u64);
             let size = buf.len() as i64;
-            // an archive inside the archive opens from its bytes
-            if archive_member(&name) {
-                raw.insert(idx, buf.clone());
+            // (a member that does not decode under the rule has no
+            // text, an image, a binary: the leaf stays a leaf)
+            let idx = held.member(&name, buf, &decoding);
+            if let Some(at) = b.file(&name, idx, Some(size), None) {
+                b.stored(at, modified, permissions.map(|p| 0o100000 | p));
             }
-            // A member that does not decode under the rule has no
-            // text (an image, a binary): the leaf stays a leaf.
-            match decoding.decode(&name, &buf) {
-                Ok(d) => {
-                    contents.push(Some(d.text));
-                    records.push(Some((d.encoding, d.replaced)));
-                }
-                Err(_) => {
-                    // no text under the rule: the member's bytes
-                    bins.insert(idx, std::sync::Arc::from(&buf[..]));
-                    contents.push(None);
-                    records.push(None);
-                }
+        }
+        // The stream is read to its end. A tar ends at its two empty
+        // blocks, and the packing's own check of the whole stream
+        // stands after them, in the trailer of a gzip or a bzip2
+        // stream: left unread it was never held, and a tar whose
+        // checksum is wrong, or whose last bytes are cut off, was
+        // read with nothing said, where the same damage is refused
+        // under xz, in a 7z and in a lone compressed file (lang's
+        // finding of 2026-12-21). What follows the last member counts
+        // against the bound as the members do.
+        let mut rest = ar.into_inner();
+        let room = limit.saturating_sub(total);
+        let after = std::io::copy(
+            &mut (&mut rest).take(room.saturating_add(1)),
+            &mut std::io::sink(),
+        )
+        .map_err(|e| {
+            if cut_short(&e) {
+                ArchiveError::Io(e)
+            } else {
+                ArchiveError::Broken(
+                    "a checksum of the archive does not hold: the file is damaged or cut short",
+                )
             }
-            b.file(&name, idx, Some(size), None);
+        })?;
+        if after > room {
+            return Err(ArchiveError::TooLarge {
+                name: "what follows the last member".to_string(),
+                limit,
+            });
         }
         Ok(ArchiveAdapter {
+            ordinals: Default::default(),
             nodes: b.nodes,
-            contents: RefCell::new(contents),
+            contents: RefCell::new(held.contents),
             zip_names: Vec::new(),
             zip_indices: Vec::new(),
             source: Source::Tar,
             decoding,
-            records: RefCell::new(records),
-            raw,
-            bins: RefCell::new(bins),
+            records: RefCell::new(held.records),
+            raw: held.raw,
+            bins: RefCell::new(held.bins),
+            unread: RefCell::new(held.unread),
         })
     }
 
     /// A human-readable locator: the entry path, each name as a path
-    /// step writes it (`"[Content_Types].xml"` in quotes), so the
-    /// locator reads as a query. For printing: the path an entry is
-    /// stored under is [`entry_path`](Self::entry_path).
+    /// step writes it (`"[Content_Types].xml"` in quotes) and with
+    /// its ordinal where two entries of a directory share a name, so
+    /// the locator reads as a query. For printing: the path an entry
+    /// is stored under is [`entry_path`](Self::entry_path).
     pub fn locator(&self, node: NodeId) -> String {
-        format!("/{}", self.steps(node, quarb::step_name).join("/"))
+        // The node's path (spec: Data Provenance, "A node prints as
+        // this locator on every mount"), as `:path` answers it: a
+        // name a bare step does not spell in quotes, an ordinal
+        // wherever a name repeats.
+        // (The adapter wrote the names alone, and two entries of one
+        // name under one directory printed as one path, `/d` and `/d`.)
+        quarb::locator_path_held(self, node, &self.ordinals)
     }
 
     /// An entry's path as the archive holds it: its names as they
@@ -1413,8 +2276,8 @@ impl ArchiveAdapter {
             return Some(c.clone());
         }
         let buf = match &self.source {
-            Source::Zip(zip) => self.read_member(&mut zip.borrow_mut(), entry)?,
-            Source::ZipBytes(zip) => self.read_member(&mut zip.borrow_mut(), entry)?,
+            Source::Zip(zip) => self.read_member(&mut zip.borrow_mut(), entry).ok()?,
+            Source::ZipBytes(zip) => self.read_member(&mut zip.borrow_mut(), entry).ok()?,
             Source::Tar => return None,
         };
         let d = self.decoding.decode(&self.zip_names[entry], &buf).ok()?;
@@ -1423,25 +2286,224 @@ impl ArchiveAdapter {
         Some(d.text)
     }
 
+    /// A zip's member read into memory, or why it gave no bytes. A
+    /// member that failed is not opened again: what it failed for is
+    /// kept, and the refusal of one past the bound is recorded again
+    /// from what is kept, every run that reads it being refused.
     fn read_member<R: Read + std::io::Seek>(
         &self,
         zip: &mut zip::ZipArchive<R>,
         entry: usize,
-    ) -> Option<Vec<u8>> {
-        let mut e = zip.by_index(self.zip_indices[entry]).ok()?;
+    ) -> Result<Vec<u8>, Unread> {
+        if let Some(failed) = self.unread.borrow().get(&entry) {
+            if let Unread::Refused(why) = failed {
+                quarb::record_refusal(why.clone());
+            }
+            return Err(failed.clone());
+        }
+        let read = self.read_member_now(zip, entry);
+        if let Err(failed) = &read {
+            self.unread.borrow_mut().insert(entry, failed.clone());
+        }
+        read
+    }
+
+    /// A zip's member under LZMA, unpacked from its packed bytes.
+    /// `None` for a member under another method, and for one the
+    /// ordinary read refuses or tells of in its own words (a member
+    /// under a password, one past the bound on its size).
+    ///
+    /// The zip library reads the head of such a member's stream as a
+    /// `.lzma` file's, five bytes of properties and a size of eight,
+    /// where a zip's member opens with a head of its own: two bytes
+    /// of the packer's version, two of the properties' length, the
+    /// properties, and no size, the member's size standing in the
+    /// archive's directory (APPNOTE 5.8.8). So every member under
+    /// LZMA failed in the middle of its stream, "LZ distance … is
+    /// beyond output size 0", also one that Python's `zipfile` wrote
+    /// whole, and the line read as damage (lang's use of the fourth
+    /// working pin, 2026-12-23). The stream is unpacked here to the
+    /// size the directory gives, and held to the directory's
+    /// checksum as the library holds every other member.
+    fn read_lzma_member<R: Read + std::io::Seek>(
+        &self,
+        zip: &mut zip::ZipArchive<R>,
+        entry: usize,
+    ) -> Option<Result<Vec<u8>, Unread>> {
+        use lzma_rs::decompress::{Options, UnpackedSize};
+        let mut raw = zip.by_index_raw(self.zip_indices[entry]).ok()?;
+        if raw.compression() != zip::CompressionMethod::Lzma
+            || raw.encrypted()
+            || raw.size() > MAX_ARCHIVE_BYTES
+        {
+            return None;
+        }
+        let (size, attested) = (raw.size(), raw.crc32());
+        let unpacked = (|| {
+            let mut head = [0u8; 4];
+            raw.read_exact(&mut head)?;
+            if u16::from_le_bytes([head[2], head[3]]) != 5 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the head of its LZMA stream is none this reader knows",
+                ));
+            }
+            let options = Options {
+                unpacked_size: UnpackedSize::UseProvided(Some(size)),
+                memlimit: Some(MAX_ARCHIVE_BYTES as usize),
+                allow_incomplete: false,
+            };
+            let mut out = Vec::new();
+            lzma_rs::lzma_decompress_with_options(
+                &mut std::io::BufReader::new(raw),
+                &mut out,
+                &options,
+            )
+            .map_err(std::io::Error::from)?;
+            let mut sum = flate2::Crc::new();
+            sum.update(&out);
+            if sum.sum() != attested {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Invalid checksum",
+                ));
+            }
+            Ok(out)
+        })();
+        Some(unpacked.map_err(|e| Unread::Why(member_not_unpacked(&e))))
+    }
+
+    fn read_member_now<R: Read + std::io::Seek>(
+        &self,
+        zip: &mut zip::ZipArchive<R>,
+        entry: usize,
+    ) -> Result<Vec<u8>, Unread> {
+        if let Some(read) = self.read_lzma_member(zip, entry) {
+            return read;
+        }
+        // (the packing as the entry names it, for the words of a
+        // member that does not open)
+        let method = zip
+            .by_index_raw(self.zip_indices[entry])
+            .ok()
+            .map(|raw| raw.compression());
+        let mut e = zip
+            .by_index(self.zip_indices[entry])
+            .map_err(|e| Unread::Why(member_not_opened(e, method)))?;
         // A member past the bound is refused, not read: the query
         // errors instead of the process filling memory.
         if e.size() > MAX_ARCHIVE_BYTES {
-            quarb::record_refusal(format!(
+            let why = format!(
                 "archive: {}: {} bytes decompressed exceeds the {MAX_ARCHIVE_BYTES}-byte bound on a member read into memory",
                 self.zip_names[entry],
                 e.size()
-            ));
-            return None;
+            );
+            quarb::record_refusal(why.clone());
+            return Err(Unread::Refused(why));
         }
-        let mut buf = Vec::new();
-        e.read_to_end(&mut buf).ok()?;
-        Some(buf)
+        // (and the header's word is not taken for the read)
+        match read_bounded(&mut e, MAX_ARCHIVE_BYTES)
+            .map_err(|e| Unread::Why(member_not_unpacked(&e)))?
+        {
+            Some(buf) => Ok(buf),
+            None => {
+                let why = format!(
+                    "archive: {}: more than {MAX_ARCHIVE_BYTES} bytes decompressed, where its header declares {}: exceeds the bound on a member read into memory",
+                    self.zip_names[entry],
+                    e.size()
+                );
+                quarb::record_refusal(why.clone());
+                Err(Unread::Refused(why))
+            }
+        }
+    }
+}
+
+/// What the read of a 7z gathers, a member at a time.
+#[cfg(not(target_arch = "wasm32"))]
+struct SevenZLoad<'a> {
+    b: TreeBuilder,
+    held: Held,
+    total: u64,
+    too_large: Option<String>,
+    decoding: &'a SourceDecoding,
+    limit: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SevenZLoad<'_> {
+    /// What the archive stores of a member beside its bytes: its
+    /// time, and a Unix mode where the writer set the mark for one in
+    /// the attributes (the upper half then holds it, as p7zip and 7zz
+    /// write).
+    fn stored(entry: &sevenz_rust::SevenZArchiveEntry) -> (Option<(i64, u32)>, Option<u32>) {
+        let modified = entry.has_last_modified_date.then(|| {
+            let nanos = entry.last_modified_date.to_unix_time_nanos();
+            (
+                nanos.div_euclid(1_000_000_000) as i64,
+                nanos.rem_euclid(1_000_000_000) as u32,
+            )
+        });
+        let mode = (entry.has_windows_attributes && entry.windows_attributes & 0x8000 != 0)
+            .then(|| entry.windows_attributes >> 16);
+        (modified, mode)
+    }
+
+    /// One entry with its bytes. `false` where the bound is passed.
+    fn member(
+        &mut self,
+        entry: &sevenz_rust::SevenZArchiveEntry,
+        r: &mut dyn Read,
+    ) -> Result<bool, sevenz_rust::Error> {
+        let name = entry.name().replace('\\', "/");
+        let (modified, mode) = Self::stored(entry);
+        if entry.is_directory() {
+            let at = self.b.dir(&name);
+            self.b.stored(at, modified, mode);
+            return Ok(true);
+        }
+        let before = self.total;
+        self.total = self.total.saturating_add(entry.size());
+        if self.total > self.limit {
+            self.too_large = Some(name);
+            return Ok(false);
+        }
+        // (what is read counts, whatever the entry declared)
+        let Some(buf) = read_bounded(r, self.limit - before)? else {
+            self.too_large = Some(name);
+            return Ok(false);
+        };
+        self.total = before.saturating_add(buf.len() as u64);
+        // A symbolic link is a node of its own, and its content is
+        // the path it names. (It was listed as a file that holds the
+        // target's path as its text.)
+        if mode.is_some_and(|m| m & 0o170000 == 0o120000) {
+            self.b.link(&name, stored_name(self.decoding, &buf));
+            return Ok(true);
+        }
+        let size = buf.len() as i64;
+        // (the bytes of an archive inside this one are kept: it
+        // stayed closed, where one inside a zip or a tar opened)
+        let idx = self.held.member(&name, buf, self.decoding);
+        if let Some(at) = self.b.file(&name, idx, Some(size), None) {
+            self.b.stored(at, modified, mode);
+        }
+        Ok(true)
+    }
+
+    /// The members of a block that was not read, for its password:
+    /// each listed with the size its header declares.
+    fn unread(&mut self, entries: &[sevenz_rust::SevenZArchiveEntry]) {
+        for entry in entries {
+            let name = entry.name().replace('\\', "/");
+            let (modified, mode) = Self::stored(entry);
+            let idx = self
+                .held
+                .unread_member("it is encrypted, and this reader takes no password");
+            if let Some(at) = self.b.file(&name, idx, Some(entry.size() as i64), None) {
+                self.b.stored(at, modified, mode);
+            }
+        }
     }
 }
 
@@ -1805,14 +2867,7 @@ fn normalize(path: &str) -> String {
 impl TreeBuilder {
     fn new() -> Self {
         TreeBuilder {
-            nodes: vec![Node {
-                name: String::new(),
-                parent: None,
-                children: Vec::new(),
-                entry: None,
-                size: None,
-                compressed: None,
-            }],
+            nodes: vec![Node::default()],
             by_path: HashMap::new(),
         }
     }
@@ -1834,34 +2889,81 @@ impl TreeBuilder {
         self.nodes.push(Node {
             name,
             parent: Some(NodeId(parent as u64)),
-            children: Vec::new(),
-            entry: None,
-            size: None,
-            compressed: None,
+            ..Node::default()
         });
         self.nodes[parent].children.push(NodeId(id as u64));
         self.by_path.insert(path, id);
         id
     }
 
-    fn file(&mut self, path: &str, entry: usize, size: Option<i64>, compressed: Option<i64>) {
+    /// What the archive stores of a node's time and mode.
+    fn stored(&mut self, at: usize, modified: Option<(i64, u32)>, mode: Option<u32>) {
+        self.nodes[at].modified = modified;
+        self.nodes[at].mode = mode;
+    }
+
+    /// A file member: its node, which is new or the one its path
+    /// already has. `None` for a path that names no member.
+    fn file(
+        &mut self,
+        path: &str,
+        entry: usize,
+        size: Option<i64>,
+        compressed: Option<i64>,
+    ) -> Option<usize> {
+        let at = self.leaf(path)?;
+        let n = &mut self.nodes[at];
+        n.entry = Some(entry);
+        n.size = size;
+        n.compressed = compressed;
+        n.link = None;
+        Some(at)
+    }
+
+    /// A symbolic link: a node of its own that holds the target as
+    /// the archive stores it, with no content of its own.
+    fn link(&mut self, path: &str, target: String) -> Option<usize> {
+        let at = self.leaf(path)?;
+        let n = &mut self.nodes[at];
+        n.link = Some(target);
+        n.entry = None;
+        n.size = None;
+        n.compressed = None;
+        Some(at)
+    }
+
+    /// A name hard-linked to the member at `of` (a tar): a file of
+    /// that name with the member's content and size. `None` where
+    /// `of` names no file read before it.
+    fn alias(&mut self, path: &str, of: &str) -> Option<usize> {
+        let &at = self.by_path.get(&normalize(of))?;
+        let (entry, size) = (self.nodes[at].entry?, self.nodes[at].size);
+        self.file(path, entry, size, None)
+    }
+
+    /// The node of a member's path, made with its directories where
+    /// the path is new.
+    fn leaf(&mut self, path: &str) -> Option<usize> {
         let path = normalize(path);
         // A member whose path names the archive's own root, or climbs
         // out of it (`d/..`), names no file: it became a child of the
         // root with no name.
         if path.is_empty() {
-            return;
+            return None;
         }
         // A member named twice is one file, the later member's (a tar
         // appended to: what extracting it leaves). A tar listed two
         // nodes of one name where a zip lists one.
-        if let Some(&at) = self.by_path.get(&path)
-            && self.nodes[at].entry.is_some()
-        {
-            self.nodes[at].entry = Some(entry);
-            self.nodes[at].size = size;
-            self.nodes[at].compressed = compressed;
-            return;
+        //
+        // And a member named as a directory that members stand under
+        // is that node, a file with children, as it is where the
+        // file comes first (`f`, then `f/under.txt`). It was folded
+        // only where the earlier node was a file, so `d` after
+        // `d/y.json` made a second node of the one name, `/d[1]` a
+        // directory and `/d[2]` a file. (The review of 2026-12-17,
+        // adapters W9.)
+        if let Some(&at) = self.by_path.get(&path) {
+            return Some(at);
         }
         let (parent, name) = match path.rsplit_once('/') {
             Some((p, n)) => (self.dir(p), n.to_string()),
@@ -1871,17 +2973,15 @@ impl TreeBuilder {
         self.nodes.push(Node {
             name,
             parent: Some(NodeId(parent as u64)),
-            children: Vec::new(),
-            entry: Some(entry),
-            size,
-            compressed,
+            ..Node::default()
         });
         self.nodes[parent].children.push(NodeId(id as u64));
         self.by_path.insert(path, id);
+        Some(id)
     }
 }
 
-impl AstAdapter for ArchiveAdapter {
+impl ArborAdapter for ArchiveAdapter {
     /// The member table knows how many members a step reaches and
     /// their uncompressed sizes; nothing is decoded.
     fn estimate(&self, scope: &[&str], plan: &quarb::StepPlan<'_>) -> Option<quarb::Estimate> {
@@ -1908,6 +3008,16 @@ impl AstAdapter for ArchiveAdapter {
         self.nodes[node.0 as usize].children.clone()
     }
 
+    /// The members of an archive and of a directory in it are a set
+    /// under their names, as a directory's entries are on the disk
+    /// (spec: Digests, "The chain and the nesting"): the order they
+    /// were packed in is no part of the data. A node that has
+    /// children here is the archive or a directory.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        (!self.nodes[node.0 as usize].children.is_empty())
+            .then_some(quarb::adapter::ChildrenStand::Members)
+    }
+
     fn name(&self, node: NodeId) -> Option<String> {
         let n = &self.nodes[node.0 as usize].name;
         (!n.is_empty()).then(|| n.clone())
@@ -1917,45 +3027,141 @@ impl AstAdapter for ArchiveAdapter {
         self.nodes[node.0 as usize].parent
     }
 
-    /// The kind (spec: Traits): `<archive>` at the root, `<file>` or
-    /// `<dir>` under it.
+    /// The kind (spec: Traits): `<archive>` at the root, and under
+    /// it what a file of a directory bears (ruled 2026-12-21, lang's
+    /// L25, "(a)": a member reads as a file of a directory does):
+    /// `<file>`, `<dir>` or `<symlink>`, then the class of the
+    /// name's extension and the language, the extension itself on a
+    /// file, and `<hidden>` on a name that begins with a dot. Until
+    /// 0.80 a member bore its kind alone, so `//*<data>` and
+    /// `//*<hidden>` selected nothing in an archive of the directory
+    /// they select in.
     fn traits(&self, node: NodeId) -> Vec<String> {
         if node.0 == 0 {
             return vec!["archive".to_string()];
         }
-        let t = if self.nodes[node.0 as usize].entry.is_some() {
+        let n = &self.nodes[node.0 as usize];
+        let is_file = n.link.is_none() && n.entry.is_some();
+        let kind = if n.link.is_some() {
+            "symlink"
+        } else if is_file {
             "file"
         } else {
             "dir"
         };
-        vec![t.to_string()]
+        let mut out = vec![kind.to_string()];
+        // (a directory's name gives it nothing, as on the disk)
+        if kind != "dir" {
+            quarb::adapter::file_name_traits(Path::new(&n.name), is_file, &mut out);
+        }
+        // (every member is listed, a dot file too: what an archive
+        // holds is what someone packed)
+        if n.name.starts_with('.') {
+            out.push("hidden".into());
+        }
+        out
     }
 
-    /// A file entry's content, text.
+    /// A symbolic link to a directory of the archive lends that
+    /// directory's children to an explicit child step, as the file
+    /// system's does. A link that names nothing hosts nothing new.
+    fn child_host(&self, node: NodeId) -> NodeId {
+        match self.nodes[node.0 as usize].link {
+            Some(_) => self.through(node).unwrap_or(node),
+            None => node,
+        }
+    }
+
+    /// A symbolic link has one outgoing crosslink, labelled `target`,
+    /// to the node it names, where that node is in the archive.
+    fn links(&self, node: NodeId) -> Vec<(String, NodeId)> {
+        if self.nodes[node.0 as usize].link.is_none() {
+            return Vec::new();
+        }
+        match self.through(node) {
+            Some(target) => vec![("target".to_string(), target)],
+            None => Vec::new(),
+        }
+    }
+
+    /// Incoming crosslinks: the symbolic links of the archive that
+    /// name `node`.
+    fn backlinks(&self, node: NodeId) -> Vec<(String, NodeId)> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.link.is_some())
+            .map(|(i, _)| NodeId(i as u64))
+            .filter(|&link| self.through(link) == Some(node))
+            .map(|link| ("target".to_string(), link))
+            .collect()
+    }
+
+    /// A file entry's content: its text, or its bytes where it is
+    /// no text under the mount's rule.
+    ///
+    /// A member whose content cannot be read, because the reader
+    /// does not read its encryption or its packing, has the value
+    /// null, and READING, the warning, names it with the reason (the
+    /// user's ruling of 2026-12-21, lang's L28). It was listed and
+    /// answered null with nothing said. The member is named by its
+    /// path in the archive, the one name it has, and told of once a
+    /// run. A member past the bound on its size is refused where it
+    /// is read, and nothing more is said of it here.
+    ///
+    /// A symbolic link answers what the file it names answers.
     fn default_value(&self, node: NodeId) -> Option<Value> {
-        let entry = self.nodes[node.0 as usize].entry?;
-        if let Some(text) = self.content(entry) {
-            return Some(Value::Str(text));
-        }
-        // A member that is no text under the mount's rule answers
-        // its bytes (spec: Bytes; until 0.76.0 it answered nothing).
-        if let Some(octets) = self.bins.borrow().get(&entry) {
-            return Some(Value::Bytes(octets.clone()));
-        }
-        let buf = match &self.source {
-            Source::Zip(zip) => self.read_member(&mut zip.borrow_mut(), entry)?,
-            Source::ZipBytes(zip) => self.read_member(&mut zip.borrow_mut(), entry)?,
-            Source::Tar => return None,
+        let Some(node) = self.through(node) else {
+            // A symbolic link that leads to nothing in the archive
+            // has no value, and READING says so in the link's own
+            // words, as the composing layer does where a path enters
+            // it (lang's reading of the ruling of READING,
+            // 2026-12-23). It read null with no word.
+            if let Some(points_at) = self.link_to_nothing(node) {
+                let at = quarb::name_path(self, node);
+                quarb::warn_once_from_source(
+                    quarb::diagnostic::READING,
+                    &at,
+                    &format!("'{at}' "),
+                    &format!(
+                        "is a symbolic link to nothing (it points at '{points_at}'); its value \
+                         is null"
+                    ),
+                );
+            }
+            return None;
         };
-        let octets: std::sync::Arc<[u8]> = std::sync::Arc::from(buf);
-        self.bins.borrow_mut().insert(entry, octets.clone());
-        Some(Value::Bytes(octets))
+        let entry = self.nodes[node.0 as usize].entry?;
+        match self.value_of(entry) {
+            Ok(value) => value,
+            Err(Unread::Why(why)) => {
+                let at = quarb::name_path(self, node);
+                quarb::warn_once_from_source(
+                    quarb::diagnostic::READING,
+                    &at,
+                    &format!("'{at}' "),
+                    &format!("could not be read: {why}; its value is null"),
+                );
+                None
+            }
+            Err(Unread::Refused(_)) => None,
+        }
     }
 
     /// The `:::` keys this adapter answers (`:meta` lists the ones
     /// a node answers).
     fn metadata_catalogue(&self) -> &'static [&'static str] {
-        &["encoding", "size", "compressed"]
+        &[
+            "size",
+            "is-dir",
+            "is-file",
+            "modified",
+            "extension",
+            "mode",
+            "permissions",
+            "encoding",
+            "compressed",
+        ]
     }
 
     /// An entry has no `::` properties of its own (its content, when
@@ -1964,13 +3170,44 @@ impl AstAdapter for ArchiveAdapter {
     /// user's mirroring rule, ruling #29): `::size` and
     /// `::compressed` on an entry, `::n-entries` on the root, as the
     /// file system mirrors `::size`.
+    ///
+    /// And what the file system mirrors of a file a member mirrors
+    /// too: `::extension`, `::modified`, `::is-dir`, `::is-file`,
+    /// `::mode`, `::permissions`.
     fn aliased_metadata(&self, _node: NodeId) -> &'static [&'static str] {
-        &["size", "compressed", "n-entries"]
+        &[
+            "size",
+            "modified",
+            "extension",
+            "is-dir",
+            "is-file",
+            "mode",
+            "permissions",
+            "compressed",
+            "n-entries",
+        ]
     }
 
-    /// `:::size`, `:::compressed` (zip), `:::n-entries` (root).
+    /// `:::size`, `:::compressed` (zip), `:::n-entries` (root), and
+    /// what a file of a directory answers: `:::extension`,
+    /// `:::is-dir`, `:::is-file`, and of `:::modified`, `:::mode` and
+    /// `:::permissions` what the archive stores (a time as an
+    /// instant, a Unix mode). A member has no pathname, so
+    /// `:::fspath` answers none.
+    ///
+    /// A symbolic link answers of the node it names, as a file
+    /// system's does, and nothing where it names nothing. Its
+    /// extension is its own name's.
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
-        let n = &self.nodes[node.0 as usize];
+        // A member whose content is there and cannot be read, encrypted
+        // or packed in a way this reader does not unpack: such a node
+        // has no digest ([`quarb::adapter::CONTENT_UNREAD`]). The
+        // member is read to learn it, as its value's read does.
+        if key == quarb::adapter::CONTENT_UNREAD {
+            return self.member_unread(node).map(|_| Value::Bool(true));
+        }
+        let own = &self.nodes[node.0 as usize];
+        let n = &self.nodes[self.through(node)?.0 as usize];
         if matches!(key, "encoding" | "replaced")
             && let Some(entry) = n.entry
         {
@@ -1990,6 +3227,20 @@ impl AstAdapter for ArchiveAdapter {
             "size" => n.size.map(Value::bytes),
             "compressed" => n.compressed.map(Value::bytes),
             "n-entries" if node.0 == 0 => Some(Value::Int(self.nodes.len() as i64 - 1)),
+            "is-dir" => Some(Value::Bool(n.entry.is_none())),
+            "is-file" => Some(Value::Bool(n.entry.is_some())),
+            "extension" => Path::new(&own.name)
+                .extension()
+                .map(|e| Value::Str(e.to_string_lossy().into_owned())),
+            // an epoch, a point of the timeline, as a file's time is
+            "modified" => n.modified.map(|(secs, nanos)| Value::Instant {
+                secs,
+                nanos,
+                offset_min: Some(0),
+                calendar: Default::default(),
+            }),
+            "mode" => n.mode.map(|m| Value::Int(i64::from(m))),
+            "permissions" => n.mode.map(|m| Value::Str(format!("{:o}", m & 0o7777))),
             _ => None,
         }
     }
@@ -1998,6 +3249,62 @@ impl AstAdapter for ArchiveAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream that fails while a member is unpacked is told of in
+    /// words, never in the debug print the LZMA library hands over.
+    #[test]
+    fn a_failed_stream_is_told_in_words() {
+        use lzma_rs::error::Error as E;
+        let told = |e: std::io::Error| member_not_unpacked(&e);
+        // the library's words, out of the print around them
+        assert_eq!(
+            told(E::LzmaError("LZ distance 9 is beyond output size 0".into()).into()),
+            "its packing could not be undone: LZ distance 9 is beyond output size 0"
+        );
+        assert_eq!(
+            told(E::XzError("Invalid footer CRC32".into()).into()),
+            "its packing could not be undone: Invalid footer CRC32"
+        );
+        // a print that holds an I/O error and no words of its own
+        let cut = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        for e in [E::IoError(cut()), E::HeaderTooShort(cut())] {
+            assert_eq!(
+                told(e.into()),
+                "its packing could not be undone: the packed data ends early or is damaged"
+            );
+        }
+        // another reader's words are a sentence already
+        assert_eq!(
+            told(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "corrupt deflate stream"
+            )),
+            "its packing could not be undone: corrupt deflate stream"
+        );
+    }
+
+    /// The bound of a member read into memory is on what is read:
+    /// a reader that gives more than its room is refused whatever a
+    /// header said of it, and one that fits is whole.
+    #[test]
+    fn a_member_is_bounded_by_what_is_read() {
+        let data = vec![7u8; 4096];
+        let fits = read_bounded(&mut data.as_slice(), 4096).unwrap();
+        assert_eq!(fits.map(|b| b.len()), Some(4096));
+        assert!(read_bounded(&mut data.as_slice(), 4095).unwrap().is_none());
+        assert!(read_bounded(&mut data.as_slice(), 0).unwrap().is_none());
+        let empty: &[u8] = &[];
+        assert_eq!(
+            read_bounded(&mut { empty }, 0).unwrap().map(|b| b.len()),
+            Some(0)
+        );
+        // an endless reader is cut one byte past its room
+        assert!(
+            read_bounded(&mut std::io::repeat(0), 1 << 16)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn normalize_drops_dot_and_dotdot_segments() {
@@ -2034,6 +3341,37 @@ mod tests {
         assert!(b.nodes.iter().skip(1).all(|n| !n.name.is_empty()));
     }
 
+    /// A member named as a directory that other members stand under
+    /// is one node in either order: the file, with those members its
+    /// children. `d` after `d/y.json` made a second node of the name
+    /// (the review of 2026-12-17, adapters W9).
+    #[test]
+    fn a_member_named_as_a_directory_is_one_node_in_either_order() {
+        let names = |b: &TreeBuilder, of: usize| -> Vec<String> {
+            b.nodes[of]
+                .children
+                .iter()
+                .map(|c| b.nodes[c.0 as usize].name.clone())
+                .collect()
+        };
+        // the members under it first
+        let mut b = TreeBuilder::new();
+        b.file("d/y.json", 0, Some(4), None);
+        b.file("d", 1, Some(9), None);
+        assert_eq!(names(&b, 0), ["d"]);
+        let d = b.nodes[0].children[0].0 as usize;
+        assert_eq!((b.nodes[d].entry, b.nodes[d].size), (Some(1), Some(9)));
+        assert_eq!(names(&b, d), ["y.json"]);
+        // the file first, as before
+        let mut b = TreeBuilder::new();
+        b.file("f", 0, Some(9), None);
+        b.file("f/under.txt", 1, Some(4), None);
+        assert_eq!(names(&b, 0), ["f"]);
+        let f = b.nodes[0].children[0].0 as usize;
+        assert_eq!((b.nodes[f].entry, b.nodes[f].size), (Some(0), Some(9)));
+        assert_eq!(names(&b, f), ["under.txt"]);
+    }
+
     #[test]
     fn dot_prefixed_tar_entries_land_under_root() {
         // GNU tar (`tar -c -C dir .`) stores `./` and `./a.txt`;
@@ -2066,5 +3404,41 @@ mod xz_tests {
         let mut twice = xz.clone();
         twice.extend_from_slice(&xz);
         assert_eq!(xz_uncompressed_size(&twice), Some(2 * plain.len() as u64));
+    }
+
+    /// A 7z that does not open says so in a sentence: the library
+    /// prints its errors as their debug form, and the open handed
+    /// that on (`UnsupportedCompressionMethod("ZSTD")`, `Io(Error {
+    /// kind: UnexpectedEof, message: "failed to fill whole buffer"
+    /// }, "")`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_7z_that_does_not_open_says_so_in_a_sentence() {
+        use sevenz_rust::Error as E;
+        let said = |e: E| super::seven_z(e).to_string();
+        let unpacks = "which this reader does not unpack; it unpacks LZMA, LZMA2, zstd and members \
+                       stored as they are";
+        assert_eq!(
+            said(E::UnsupportedCompressionMethod("BZIP2".into())),
+            format!("archive: 7z: a member is packed with bzip2, {unpacks}")
+        );
+        assert_eq!(
+            said(E::UnsupportedCompressionMethod("[3, 4, 1]".into())),
+            format!("archive: 7z: a member is packed with PPMd, {unpacks}")
+        );
+        let end = || {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            )
+        };
+        assert_eq!(
+            said(E::Io(end(), "".into())),
+            "archive: the file is cut short: the 7z ends before its header says"
+        );
+        assert_eq!(
+            said(E::PasswordRequired),
+            "archive: 7z: the archive is encrypted, and this reader takes no password"
+        );
     }
 }

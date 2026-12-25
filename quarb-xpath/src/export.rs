@@ -24,7 +24,7 @@
 use crate::{Translation, XPathError};
 use quarb::diagnostic as d;
 use quarb::reflect::QueryArbor;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 /// Translate a Quarb query to an XPath 1.0 expression. A construct
 /// whose XPath form answers otherwise is refused, the refusal naming
@@ -150,9 +150,19 @@ impl Exporter {
             }
             let s = commands[0];
             if self.kind(s) != "agg" {
+                // the command by the name it was written with: the
+                // message named the kind of its node, "the 'cmd'
+                // command" for `| upper` (lang's finding of
+                // 2026-12-21)
+                let kind = self.kind(s);
+                let name = self.prop_s(s, "name");
+                let what = if kind == "cmd" && !name.is_empty() {
+                    format!("the '{name}' command")
+                } else {
+                    format!("a command of the kind '{kind}'")
+                };
                 return Err(XPathError::Unsupported(format!(
-                    "the '{}' command (XPath 1.0 has no pipeline)",
-                    self.kind(s)
+                    "{what} after a pipe (XPath 1.0 has no pipeline)"
                 )));
             }
             out = match self.prop_s(s, "name").as_str() {

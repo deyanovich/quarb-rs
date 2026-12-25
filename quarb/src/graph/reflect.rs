@@ -1,7 +1,7 @@
 //! Reflection: the query arbor.
 //!
 //! A Quarb query is itself a tree — an arbor — so a parsed query can
-//! be exposed through the same [`AstAdapter`] surface every data
+//! be exposed through the same [`ArborAdapter`] surface every data
 //! substrate implements, and Quarb can query Quarb:
 //!
 //! ```text
@@ -42,8 +42,8 @@ use std::cell::RefCell;
 
 use crate::QuarbError;
 use crate::error::Result;
-use crate::graph::adapter::{AstAdapter, NodeId};
-use crate::graph::host::{QueryResult, eval};
+use crate::graph::adapter::{ArborAdapter, NodeId};
+use crate::graph::host::QueryResult;
 use crate::pipeline::gate;
 use crate::syntax::ast::{
     Anchor, Arg, Axis, Branch, Command, ConcatMode, Group, Matcher, Operand, PathElem, PredExpr,
@@ -431,10 +431,18 @@ impl QueryArbor {
             }
             _ => {}
         }
-        props.push((
-            "form".to_string(),
-            Value::Str(crate::syntax::unparse::step(s)),
-        ));
+        // A metadata step is written as the two characters together,
+        // `^\` (spec: the metadata step), and the unparse of a step
+        // leaves the `^` to the anchor that stands before it in a
+        // path: alone, the step's text was `\note`, which read as a
+        // query is the parent step (the review of 2026-12-17, graph
+        // W5). The reflected step's form is the step as written,
+        // as its `::axis` is.
+        let form = match s.axis {
+            Axis::Metadata => format!("^{}", crate::syntax::unparse::step(s)),
+            _ => crate::syntax::unparse::step(s),
+        };
+        props.push(("form".to_string(), Value::Str(form)));
         let id = self.intern(Some("step"), props, Some(parent));
         for t in &s.traits {
             self.walk_trait(t, id);
@@ -590,7 +598,7 @@ impl QueryArbor {
                 let id = self.intern(Some("not"), Vec::new(), Some(parent));
                 self.walk_pred_expr(a, id);
             }
-            PredExpr::Compare(l, op, r) => {
+            PredExpr::Compare(l, op, r, _) => {
                 let id = self.intern(
                     Some("compare"),
                     vec![("op".to_string(), Value::Str(op.symbol().to_string()))],
@@ -599,7 +607,7 @@ impl QueryArbor {
                 self.walk_operand(l, id);
                 self.walk_operand(r, id);
             }
-            PredExpr::Chain(operands, ops) => {
+            PredExpr::Chain(operands, ops, _) => {
                 let ops = ops
                     .iter()
                     .map(|op| Value::Str(op.symbol().to_string()))
@@ -1953,7 +1961,7 @@ impl QueryArbor {
 /// node is renamed `data` and reparented under the expansion root.
 pub(crate) struct ExpansionAdapter<'a> {
     params: QueryArbor,
-    data: &'a dyn AstAdapter,
+    data: &'a dyn ArborAdapter,
     /// Interning table: the synthetic data id `DATA_BASE + i` stands
     /// for the adapter's real `data_ids[i]`. Interior mutability
     /// because ids are minted lazily as nodes surface through `&self`
@@ -1969,7 +1977,7 @@ pub(crate) struct ExpansionAdapter<'a> {
 const DATA_BASE: u64 = 1 << 63;
 
 impl<'a> ExpansionAdapter<'a> {
-    pub(crate) fn new(params: QueryArbor, data: &'a dyn AstAdapter) -> Self {
+    pub(crate) fn new(params: QueryArbor, data: &'a dyn ArborAdapter) -> Self {
         ExpansionAdapter {
             params,
             data,
@@ -1991,13 +1999,26 @@ impl<'a> ExpansionAdapter<'a> {
         NodeId(DATA_BASE + i as u64)
     }
 
-    /// Recover the real data `NodeId` a synthetic handle stands for,
-    /// or `None` for a handle this adapter never minted.
+    /// Recover the real data `NodeId` a synthetic handle stands for:
+    /// `None` for a node of the expansion arbor, and for a handle
+    /// this adapter never minted.
     fn untag(&self, n: NodeId) -> Option<NodeId> {
-        self.data_ids
-            .borrow()
-            .get((n.0 - DATA_BASE) as usize)
-            .copied()
+        // (an id below the range is a node of the expansion arbor:
+        // the difference wrapped, and a checked build stopped there)
+        let at = n.0.checked_sub(DATA_BASE)?;
+        self.data_ids.borrow().get(at as usize).copied()
+    }
+
+    /// The data's own ids of `nodes`, where every one is a data
+    /// node.
+    fn all_data(&self, nodes: &[NodeId]) -> Option<Vec<NodeId>> {
+        nodes.iter().map(|n| self.untag(*n)).collect()
+    }
+
+    /// A declared scope `/data<rest>` as the data declared it.
+    fn data_scope(scope: &str) -> Option<&str> {
+        let rest = scope.strip_prefix("/data")?;
+        rest.starts_with('/').then_some(rest)
     }
 
     fn is_data(n: NodeId) -> bool {
@@ -2010,7 +2031,7 @@ impl<'a> ExpansionAdapter<'a> {
     fn data_rows(
         &self,
         node: NodeId,
-        read: impl Fn(&dyn AstAdapter, NodeId) -> Vec<(String, NodeId, Option<NodeId>)>,
+        read: impl Fn(&dyn ArborAdapter, NodeId) -> Vec<(String, NodeId, Option<NodeId>)>,
     ) -> Vec<(String, NodeId, Option<NodeId>)> {
         if !Self::is_data(node) {
             return Vec::new();
@@ -2034,7 +2055,7 @@ impl<'a> ExpansionAdapter<'a> {
     }
 }
 
-impl AstAdapter for ExpansionAdapter<'_> {
+impl ArborAdapter for ExpansionAdapter<'_> {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -2331,8 +2352,11 @@ impl AstAdapter for ExpansionAdapter<'_> {
         self.data.edge_weights(source, label, target, row, forward)
     }
 
-    fn acyclic_link(&self, label: &str) -> Option<String> {
-        self.data.acyclic_link(label)
+    fn acyclic_link(&self, node: NodeId, label: &str) -> Option<String> {
+        if !Self::is_data(node) {
+            return None;
+        }
+        self.data.acyclic_link(self.untag(node)?, label)
     }
 
     fn prefetch_links(&self, nodes: &[NodeId], dir: crate::LinkDir) {
@@ -2377,6 +2401,34 @@ impl AstAdapter for ExpansionAdapter<'_> {
         }
     }
 
+    /// The expansion's root holds the dataset under `data`, the
+    /// macro's name for it, as the root of an arbor of named mounts
+    /// holds a source under the reader's name for it (spec: Digests,
+    /// "The chain and the nesting"): it holds sources, and is no link
+    /// of the chains beneath it, so a digest read in a macro's body
+    /// is the one read in the query. A node of the dataset answers
+    /// as the dataset does, its root among them, which holds sources
+    /// itself where the dataset is an arbor of named mounts; the
+    /// reflection's nodes answer for themselves.
+    fn children_stand(&self, node: NodeId) -> Option<crate::graph::adapter::ChildrenStand> {
+        if node == NodeId(0) {
+            return Some(crate::graph::adapter::ChildrenStand::Sources);
+        }
+        if Self::is_data(node) {
+            return self.data.children_stand(self.untag(node)?);
+        }
+        self.params.children_stand(node)
+    }
+
+    fn declared_children(&self, node: NodeId) -> Option<crate::graph::adapter::DeclaredChildren> {
+        // the data's own answer (a database's tables under `/data`);
+        // the reflection's nodes declare nothing
+        if !Self::is_data(node) {
+            return None;
+        }
+        self.data.declared_children(self.untag(node)?)
+    }
+
     fn resolve(&self, node: NodeId, property: &str, hint: Option<&str>) -> Option<NodeId> {
         if Self::is_data(node) {
             return self
@@ -2418,6 +2470,340 @@ impl AstAdapter for ExpansionAdapter<'_> {
 
     fn unit_names(&self) -> Vec<String> {
         self.data.unit_names()
+    }
+
+    // The rest of the trait, each method handed to the data for a
+    // data node, its answers under their handles. Forty-two of the
+    // trait's eighty-eight were the defaults here, so a query in the
+    // body of a data-aware macro answered less than the same query
+    // outside: no text grafted at a step (`/data/row/payload<json>/k`
+    // counted none), no reference followed by the node's own
+    // property (`/data/use-->::v` read null), no step handed to the
+    // source (the review of 2026-12-17, graph W1). Four stay the
+    // defaults, each by its reason: `metadata_catalogue` is a list
+    // read through `metadata_keys` alone, which goes to the adapter
+    // that holds the node, and `mount_names` is asked of a root of
+    // mounts, which this root is not (it holds the macro's
+    // parameters beside the data, and the data's own mounts stand
+    // below `data`). `elevated` and `elevated_from` say that a node
+    // was made from a value and name the origins of that value,
+    // which are the data's own nodes and no handles of this arbor:
+    // such a node of the data answers here the list its adapter
+    // hands (`provenance_list`), the entries of that value, and a
+    // key that reads one entry reads the first. The test
+    // `every_method_of_the_trait_is_forwarded` holds the list.
+
+    fn answers_to(&self, node: NodeId, name: &str) -> bool {
+        match self.untag(node) {
+            // the dataset's root is the child `data` here
+            Some(real) if real == self.data.root() => name == "data",
+            Some(real) => self.data.answers_to(real, name),
+            None => !Self::is_data(node) && self.params.answers_to(node, name),
+        }
+    }
+
+    fn has_trait(&self, node: NodeId, name: &str) -> bool {
+        match self.untag(node) {
+            Some(real) => self.data.has_trait(real, name),
+            None => !Self::is_data(node) && self.params.has_trait(node, name),
+        }
+    }
+
+    fn not_in_notation(&self, node: NodeId, name: &str) -> Option<String> {
+        self.data.not_in_notation(self.untag(node)?, name)
+    }
+
+    fn declared_notation(&self, node: NodeId) -> Option<String> {
+        self.data.declared_notation(self.untag(node)?)
+    }
+
+    fn graft_node(
+        &self,
+        node: NodeId,
+        notation: Option<&str>,
+    ) -> Option<std::result::Result<NodeId, crate::GraftRefusal>> {
+        let grafted = self.data.graft_node(self.untag(node)?, notation)?;
+        Some(grafted.map(|n| self.tag(n)))
+    }
+
+    fn graft_property(
+        &self,
+        node: NodeId,
+        name: &str,
+        notation: &str,
+    ) -> Option<std::result::Result<NodeId, crate::GraftRefusal>> {
+        let grafted = self
+            .data
+            .graft_property(self.untag(node)?, name, notation)?;
+        Some(grafted.map(|n| self.tag(n)))
+    }
+
+    fn graft_text(
+        &self,
+        text: &str,
+        notation: Option<&str>,
+    ) -> Option<std::result::Result<NodeId, crate::GraftRefusal>> {
+        Some(self.data.graft_text(text, notation)?.map(|n| self.tag(n)))
+    }
+
+    fn grafts_on_demand(&self) -> bool {
+        self.data.grafts_on_demand()
+    }
+
+    fn metadata_keys(&self, node: NodeId) -> Vec<String> {
+        match self.untag(node) {
+            Some(real) => self.data.metadata_keys(real),
+            None if Self::is_data(node) => Vec::new(),
+            None => self.params.metadata_keys(node),
+        }
+    }
+
+    fn aliased_metadata(&self, node: NodeId) -> &'static [&'static str] {
+        match self.untag(node) {
+            Some(real) => self.data.aliased_metadata(real),
+            None if Self::is_data(node) => &[],
+            None => self.params.aliased_metadata(node),
+        }
+    }
+
+    fn external_ref(
+        &self,
+        node: NodeId,
+        property: &str,
+        hint: Option<&str>,
+    ) -> Option<crate::ExternalRef> {
+        // (the identifier names a document outside: no id in it)
+        self.data.external_ref(self.untag(node)?, property, hint)
+    }
+
+    fn resolve_fragment(&self, node: NodeId, fragment: &str) -> Option<NodeId> {
+        let found = self.data.resolve_fragment(self.untag(node)?, fragment)?;
+        Some(self.tag(found))
+    }
+
+    fn ref_property(&self, node: NodeId) -> Option<String> {
+        self.data.ref_property(self.untag(node)?)
+    }
+
+    fn ref_label(&self, node: NodeId, property: &str) -> Option<String> {
+        self.data.ref_label(self.untag(node)?, property)
+    }
+
+    fn document_by_ref(&self, id: &str) -> Option<NodeId> {
+        self.data.document_by_ref(id).map(|n| self.tag(n))
+    }
+
+    fn reverse_resolve(
+        &self,
+        node: NodeId,
+        property: Option<&str>,
+        hint: Option<&str>,
+    ) -> Option<Vec<NodeId>> {
+        let found = self
+            .data
+            .reverse_resolve(self.untag(node)?, property, hint)?;
+        Some(found.into_iter().map(|n| self.tag(n)).collect())
+    }
+
+    fn descendants_named(&self, node: NodeId, name: &str) -> Option<Vec<(NodeId, usize)>> {
+        let found = self.data.descendants_named(self.untag(node)?, name)?;
+        Some(
+            found
+                .into_iter()
+                .map(|(n, depth)| (self.tag(n), depth))
+                .collect(),
+        )
+    }
+
+    fn descendants_where(
+        &self,
+        node: NodeId,
+        name: &str,
+        property: &str,
+        value: &Value,
+    ) -> Option<Vec<(NodeId, usize)>> {
+        let found = self
+            .data
+            .descendants_where(self.untag(node)?, name, property, value)?;
+        Some(
+            found
+                .into_iter()
+                .map(|(n, depth)| (self.tag(n), depth))
+                .collect(),
+        )
+    }
+
+    fn may_hold_below(&self, node: NodeId, name: Option<&str>, traits: &[&str]) -> bool {
+        match self.untag(node) {
+            Some(real) => self.data.may_hold_below(real, name, traits),
+            // (the expansion's root holds the whole of the data)
+            None => true,
+        }
+    }
+
+    fn select(&self, from: NodeId, plan: &crate::StepPlan<'_>) -> Option<crate::Selection> {
+        // (from the expansion's own nodes, the child `data` among
+        // their children, the step is taken by the hooks above)
+        let Some(real) = self.untag(from) else {
+            return crate::graph::adapter::select_by_hooks(self, from, plan);
+        };
+        let found = self.data.select(real, plan)?;
+        Some(crate::Selection {
+            nodes: found
+                .nodes
+                .into_iter()
+                .map(|(n, depth)| (self.tag(n), depth))
+                .collect(),
+            applied: found.applied,
+        })
+    }
+
+    fn select_plan(&self, scope: &[&str], plan: &crate::StepPlan<'_>) -> Option<Vec<bool>> {
+        let (first, rest) = scope.split_first()?;
+        (*first == "data")
+            .then(|| self.data.select_plan(rest, plan))
+            .flatten()
+    }
+
+    fn estimate(&self, scope: &[&str], plan: &crate::StepPlan<'_>) -> Option<crate::Estimate> {
+        let (first, rest) = scope.split_first()?;
+        (*first == "data")
+            .then(|| self.data.estimate(rest, plan))
+            .flatten()
+    }
+
+    fn count(&self, from: NodeId, plan: &crate::StepPlan<'_>) -> Option<usize> {
+        self.data.count(self.untag(from)?, plan)
+    }
+
+    fn row_columns(&self, node: NodeId) -> Option<Vec<String>> {
+        self.data.row_columns(self.untag(node)?)
+    }
+
+    fn row_text(&self, node: NodeId, f: &mut dyn FnMut(&[&str])) -> bool {
+        match self.untag(node) {
+            Some(real) => self.data.row_text(real, f),
+            None => false,
+        }
+    }
+
+    fn prefetch_properties(&self, nodes: &[NodeId], names: &[&str]) {
+        let real = self.data_nodes(nodes);
+        if !real.is_empty() {
+            self.data.prefetch_properties(&real, names);
+        }
+    }
+
+    fn whole_listings(&self) {
+        self.data.whole_listings();
+    }
+
+    fn refresh(&self) {
+        self.data.refresh();
+    }
+
+    fn link_property_names(&self, source: NodeId, label: &str, target: NodeId) -> Vec<String> {
+        match (self.untag(source), self.untag(target)) {
+            (Some(source), Some(target)) => self.data.link_property_names(source, label, target),
+            _ => Vec::new(),
+        }
+    }
+
+    fn property_withheld(&self, node: NodeId, name: &str) -> bool {
+        self.untag(node)
+            .is_some_and(|real| self.data.property_withheld(real, name))
+    }
+
+    fn withheld_properties(&self) -> Vec<String> {
+        self.data.withheld_properties()
+    }
+
+    fn nodes_withheld(&self) -> bool {
+        self.data.nodes_withheld()
+    }
+
+    fn graph_bound(&self) -> usize {
+        self.data.graph_bound()
+    }
+
+    fn graph_declarations(&self) -> Vec<crate::GraphDeclaration> {
+        // the scopes as a query here writes them: under the mount
+        self.data
+            .graph_declarations()
+            .into_iter()
+            .map(|d| crate::GraphDeclaration {
+                scope: format!("/data{}", d.scope),
+                step: d.step,
+                measures: d.measures,
+            })
+            .collect()
+    }
+
+    fn graph_measure(
+        &self,
+        scope: &str,
+        step: &str,
+        measure: &str,
+        nodes: &[NodeId],
+    ) -> Option<Vec<Value>> {
+        let real = self.all_data(nodes)?;
+        self.data
+            .graph_measure(Self::data_scope(scope)?, step, measure, &real)
+    }
+
+    fn store_graph_measure(
+        &self,
+        scope: &str,
+        step: &str,
+        measure: &str,
+        nodes: &[NodeId],
+        values: &[Value],
+    ) {
+        if let Some(scope) = Self::data_scope(scope)
+            && let Some(real) = self.all_data(nodes)
+        {
+            self.data
+                .store_graph_measure(scope, step, measure, &real, values);
+        }
+    }
+
+    fn provenance(&self, node: NodeId) -> crate::Provenance {
+        match self.untag(node) {
+            Some(real) => self.data.provenance(real),
+            None => crate::Provenance::default(),
+        }
+    }
+
+    fn provenance_list(&self, node: NodeId) -> crate::ProvenanceList {
+        match self.untag(node) {
+            Some(real) => self.data.provenance_list(real),
+            None => crate::ProvenanceList::default(),
+        }
+    }
+
+    fn has_node(&self, node: NodeId) -> bool {
+        if Self::is_data(node) {
+            // a handle minted here, for a node the data still holds
+            return self
+                .untag(node)
+                .is_some_and(|real| self.data.has_node(real));
+        }
+        self.params.has_node(node)
+    }
+
+    fn prose_between(
+        &self,
+        start: NodeId,
+        start_at: Option<i64>,
+        end: Option<NodeId>,
+        end_at: Option<i64>,
+    ) -> Option<String> {
+        let from = self.untag(start)?;
+        let to = match end {
+            Some(end) => Some(self.untag(end)?),
+            None => None,
+        };
+        self.data.prose_between(from, start_at, to, end_at)
     }
 }
 
@@ -2544,7 +2930,7 @@ fn reg_spelling(r: &RegRef) -> String {
     }
 }
 
-impl AstAdapter for QueryArbor {
+impl ArborAdapter for QueryArbor {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -2577,6 +2963,27 @@ impl AstAdapter for QueryArbor {
             .iter()
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.clone())
+    }
+
+    /// The names of the node's properties: what
+    /// [`property`](Self::property) answers by name. The reflection
+    /// keeps a construct's facts off the tree (a step's axis, a
+    /// literal's value and type, a group's bounds), and it answered
+    /// each when it was asked by name and named none: `| %` on a
+    /// literal was the empty record, `:props` named the children,
+    /// and UNKNOWN_PROPERTY listed "its properties" without the ones
+    /// the same query had just read (the review of 2026-12-17, graph
+    /// W2). A construct's parts are its children, nodes of their own
+    /// and no property of it: the default would name them here.
+    ///
+    /// [`properties`](ArborAdapter::properties) stays the default, so
+    /// the serializers write a reflected query as they did, by its
+    /// nodes and their default values.
+    fn property_names(&self, node: NodeId) -> Vec<String> {
+        self.nodes
+            .get(node.0 as usize)
+            .map(|n| n.props.iter().map(|(k, _)| k.clone()).collect())
+            .unwrap_or_default()
     }
 
     fn default_value(&self, node: NodeId) -> Option<Value> {
@@ -2810,7 +3217,7 @@ fn collect_usage(arbor: &QueryArbor) -> RegUsage {
 /// own path is walked again as far as the step ([`own_steps_reached`]);
 /// a step that stands only inside a predicate or a sub-query is told
 /// from the query's words, as every step was.
-pub(crate) fn kinds_renamed(q: &Query, adapter: &impl AstAdapter, run: &crate::Run) {
+pub(crate) fn kinds_renamed(q: &Query, adapter: &impl ArborAdapter, run: &crate::Run) {
     let Some(Value::Record(renamed)) =
         adapter.metadata(adapter.root(), crate::adapter::KINDS_RENAMED)
     else {
@@ -2840,9 +3247,13 @@ pub(crate) fn kinds_renamed(q: &Query, adapter: &impl AstAdapter, run: &crate::R
             }
         };
         let asked = a.nodes.iter().filter(asks).count();
-        // (a trait is worn or not by the nodes a step reached: there
-        // is no walk to take again for it)
-        let reached = old_trait.is_none() && own_steps_reached(q, adapter, run, was, asked);
+        // (a trait that a node of the source carries where the query
+        // asks for it is a right word there too, as a name that
+        // reached a node is: [`own_traits_reached`])
+        let reached = match old_trait {
+            None => own_steps_reached(q, adapter, run, was, asked),
+            Some(t) => own_traits_reached(q, adapter, run, t, asked),
+        };
         if asked > 0 && !reached {
             crate::value::ambient::record_warning(
                 crate::diagnostic::KIND_RENAMED,
@@ -2869,7 +3280,7 @@ pub(crate) fn kinds_renamed(q: &Query, adapter: &impl AstAdapter, run: &crate::R
 /// dropped.
 fn own_steps_reached(
     q: &Query,
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     run: &crate::Run,
     was: &str,
     asked: usize,
@@ -2892,27 +3303,91 @@ fn own_steps_reached(
                 last.traits.clear();
                 last.predicates.clear();
             }
-            let mut walk = q.clone();
-            walk.pipeline.clear();
-            walk.join_at = 0;
-            walk.branches = vec![Branch {
-                steps,
-                projection: None,
-                anchor: branch.anchor.clone(),
-                fields: Vec::new(),
-            }];
-            let reached = crate::value::ambient::beside_the_finished_run(|| {
-                matches!(
-                    crate::graph::host::eval_with(&walk, adapter, Some(run.clone())),
-                    QueryResult::Nodes(nodes) if !nodes.is_empty()
-                )
-            });
-            if !reached {
+            if !path_reaches(q, branch, steps, adapter, run) {
                 return false;
             }
         }
     }
     own == asked
+}
+
+/// Whether a node of the source carries the trait `was` where the
+/// query asks for it: every clause that names the trait stands on
+/// a step of the query's own path, and the path walked again as far
+/// as that step, the step under the trait alone, reaches a node.
+/// The word is a right one there. A source's own nodes may carry a
+/// trait of the name that a document grafted under it has left: an
+/// object store's `object`, a stored object, beside the keyed
+/// container of a JSON file, and a code arbor's `array` beside a
+/// JSON list. The note was told all the same, and its sentence, "no
+/// node of this source carries the trait", was false: `//*<object>
+/// @| count` over a bucket answered 3 under it (lang's finding of
+/// 2026-12-24, on the guide of the object stores). A clause that
+/// negates the trait is asked the same thing: where no node carries
+/// the word, it filters nothing and is told.
+fn own_traits_reached(
+    q: &Query,
+    adapter: &impl ArborAdapter,
+    run: &crate::Run,
+    was: &str,
+    asked: usize,
+) -> bool {
+    if asked == 0 || !q.correlations.is_empty() {
+        return false;
+    }
+    let mut own = 0;
+    for branch in &q.branches {
+        for (at, elem) in branch.steps.iter().enumerate() {
+            let PathElem::Step(step) = elem else { continue };
+            let clauses = step
+                .traits
+                .iter()
+                .filter(|c| c.alts.iter().any(|alt| alt.trim_start_matches('!') == was))
+                .count();
+            if clauses == 0 {
+                continue;
+            }
+            own += clauses;
+            let mut steps = branch.steps[..=at].to_vec();
+            if let Some(PathElem::Step(last)) = steps.last_mut() {
+                last.traits = vec![crate::syntax::ast::TraitClause {
+                    alts: vec![was.to_string()],
+                }];
+                last.predicates.clear();
+            }
+            if !path_reaches(q, branch, steps, adapter, run) {
+                return false;
+            }
+        }
+    }
+    own == asked
+}
+
+/// Whether the query's own path, cut to `steps` of `branch`, reaches
+/// a node: a run of its own beside the one that ended, with no
+/// pipeline, and what it raises dropped.
+fn path_reaches(
+    q: &Query,
+    branch: &Branch,
+    steps: Vec<PathElem>,
+    adapter: &impl ArborAdapter,
+    run: &crate::Run,
+) -> bool {
+    let mut walk = q.clone();
+    walk.pipeline.clear();
+    walk.join_at = 0;
+    walk.branches = vec![Branch {
+        steps,
+        projection: None,
+        anchor: branch.anchor.clone(),
+        fields: Vec::new(),
+    }];
+    crate::value::ambient::beside_the_finished_run(|| {
+        matches!(
+            crate::graph::host::eval_with(&walk, adapter, Some(run.clone())),
+            QueryResult::Nodes(nodes) if !nodes.is_empty()
+        )
+    })
 }
 
 pub(crate) fn usage_of_query(q: &Query) -> RegUsage {
@@ -2988,6 +3463,85 @@ mod tests {
         assert_eq!(arbor.metadata(NodeId(0), "vocabulary"), Some(Value::Int(6)));
     }
 
+    /// A reflected node names the properties it answers (the review
+    /// of 2026-12-17, graph W2): `| %` and `:props` read them, and
+    /// its children are no property of it. It named its children,
+    /// and none of what it answered by name.
+    #[test]
+    fn a_reflected_node_names_its_properties() {
+        let arbor = QueryArbor::parse("/a(/b){1;3}[::x = 1]? | @(::name; count(/*))").unwrap();
+        let rows = |q: &str| -> Vec<String> {
+            match crate::run(q, &arbor).unwrap() {
+                crate::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect(),
+                crate::QueryResult::Nodes(_) => panic!("{q}: nodes"),
+            }
+        };
+        assert_eq!(rows("//group:props"), ["@(::min; ::max; ::reach; ::form)"]);
+        assert_eq!(
+            rows("//group | %"),
+            [r#"%(min = 1; max = 3; reach = "?"; form = "(/b){1;3}[::x = 1]?")"#]
+        );
+        // (a literal answers its value as its default projection too,
+        // which is the property with the empty name and stands first
+        // in the record: the user's ruling of 2026-12-22, AT3)
+        assert_eq!(
+            rows("//literal | %"),
+            [r#"%("" = 1; value = 1; type = "int"; form = "1")"#]
+        );
+        // every name listed is one the node answers
+        for (i, node) in arbor.nodes.iter().enumerate() {
+            let id = NodeId(i as u64);
+            let names = arbor.property_names(id);
+            assert_eq!(names.len(), node.props.len());
+            for name in names {
+                assert!(arbor.property(id, &name).is_some(), "{name}");
+            }
+        }
+        // the serializers write the nodes and their default values,
+        // as they did
+        assert_eq!(arbor.properties(NodeId(1)), Vec::new());
+    }
+
+    /// The form of a reflected metadata step is the step as it is
+    /// written, with both of its characters (the review of
+    /// 2026-12-17, graph W5): it read `\note`, the parent step.
+    #[test]
+    fn a_metadata_steps_form_is_the_step_as_written() {
+        for (query, forms) in [
+            (
+                r"^\note/p[::n = 1]::text",
+                vec![(r"^\", r"^\note"), ("/", "/p[::n = 1]")],
+            ),
+            (
+                r"/a | ^\footnote[2]/*",
+                vec![("/", "/a"), (r"^\", r"^\footnote[2]"), ("/", "/*")],
+            ),
+        ] {
+            let arbor = QueryArbor::parse(query).unwrap();
+            let read: Vec<(String, String)> = arbor
+                .nodes
+                .iter()
+                .filter(|n| n.name.as_deref() == Some("step"))
+                .map(|n| {
+                    let prop = |key: &str| {
+                        let found = n.props.iter().find(|(k, _)| k == key);
+                        found.map(|(_, v)| v.to_string()).unwrap_or_default()
+                    };
+                    (prop("axis"), prop("form"))
+                })
+                .collect();
+            let forms: Vec<(String, String)> = forms
+                .into_iter()
+                .map(|(a, f)| (a.to_string(), f.to_string()))
+                .collect();
+            assert_eq!(read, forms, "{query}");
+            // and the step's form reads back as the step
+            for (_, form) in &read {
+                assert!(QueryArbor::parse(form).is_ok(), "{form}");
+            }
+        }
+    }
+
     #[test]
     fn every_reflected_node_carries_its_form() {
         let arbor = QueryArbor::parse(
@@ -3052,7 +3606,7 @@ mod tests {
     /// a different node than the adapter returned.
     struct HighBitData;
 
-    impl AstAdapter for HighBitData {
+    impl ArborAdapter for HighBitData {
         fn root(&self) -> NodeId {
             NodeId(1 << 63)
         }
@@ -3108,6 +3662,192 @@ mod tests {
         // Synthetic ids are stable: re-surfacing a node yields the
         // same id, which the engine's cycle check relies on.
         assert_eq!(ad.children(data_node), kids);
+    }
+
+    /// The expansion adapter forwards the trait by hand: this holds
+    /// what it leaves to the trait's defaults, each by its reason
+    /// (told at the forwarders). A method added to the trait fails
+    /// here until it is forwarded or named.
+    #[test]
+    fn every_method_of_the_trait_is_forwarded() {
+        assert_eq!(
+            crate::graph::adapter::methods_left_to_defaults(
+                include_str!("reflect.rs"),
+                "impl ArborAdapter for ExpansionAdapter<'_> {"
+            ),
+            [
+                "metadata_catalogue",
+                "mount_names",
+                "elevated",
+                "elevated_from"
+            ]
+        );
+    }
+
+    /// A dataset that answers what the trait's defaults would not:
+    /// a root (1) over `row` (2) over `cell` (3), and a record of the
+    /// scopes and nodes it was asked for.
+    #[derive(Default)]
+    struct Told {
+        asked: RefCell<Vec<String>>,
+    }
+
+    impl ArborAdapter for Told {
+        fn root(&self) -> NodeId {
+            NodeId(1)
+        }
+        fn children(&self, node: NodeId) -> Vec<NodeId> {
+            match node.0 {
+                1 => vec![NodeId(2)],
+                2 => vec![NodeId(3)],
+                _ => Vec::new(),
+            }
+        }
+        fn name(&self, node: NodeId) -> Option<String> {
+            match node.0 {
+                1 => Some("top".to_string()),
+                2 => Some("row".to_string()),
+                3 => Some("cell".to_string()),
+                _ => None,
+            }
+        }
+        fn parent(&self, node: NodeId) -> Option<NodeId> {
+            (2..=3).contains(&node.0).then(|| NodeId(node.0 - 1))
+        }
+        fn property(&self, _node: NodeId, _name: &str) -> Option<Value> {
+            None
+        }
+        fn answers_to(&self, node: NodeId, name: &str) -> bool {
+            self.name(node).as_deref() == Some(name) || (node.0 == 2 && name == "line")
+        }
+        fn has_trait(&self, node: NodeId, name: &str) -> bool {
+            node.0 == 3 && name == "chunk"
+        }
+        fn ref_property(&self, node: NodeId) -> Option<String> {
+            (node.0 == 3).then(|| "href".to_string())
+        }
+        fn resolve_fragment(&self, _node: NodeId, fragment: &str) -> Option<NodeId> {
+            (fragment == "top").then_some(NodeId(2))
+        }
+        fn descendants_named(&self, node: NodeId, name: &str) -> Option<Vec<(NodeId, usize)>> {
+            (node.0 == 1 && name == "cell").then(|| vec![(NodeId(3), 2)])
+        }
+        fn select(&self, from: NodeId, _plan: &crate::StepPlan<'_>) -> Option<crate::Selection> {
+            (from.0 == 2).then(|| crate::Selection {
+                nodes: vec![(NodeId(3), 1)],
+                applied: Vec::new(),
+            })
+        }
+        fn select_plan(&self, scope: &[&str], _plan: &crate::StepPlan<'_>) -> Option<Vec<bool>> {
+            self.asked
+                .borrow_mut()
+                .push(format!("select_plan {}", scope.join("/")));
+            Some(vec![true])
+        }
+        fn graph_declarations(&self) -> Vec<crate::GraphDeclaration> {
+            vec![crate::GraphDeclaration {
+                scope: "/row/*".to_string(),
+                step: "->*".to_string(),
+                measures: vec!["rank".to_string()],
+            }]
+        }
+        fn graph_measure(
+            &self,
+            scope: &str,
+            _step: &str,
+            _measure: &str,
+            nodes: &[NodeId],
+        ) -> Option<Vec<Value>> {
+            let ids: Vec<String> = nodes.iter().map(|n| n.0.to_string()).collect();
+            self.asked
+                .borrow_mut()
+                .push(format!("graph_measure {scope} {}", ids.join(" ")));
+            Some(vec![Value::Int(nodes.len() as i64)])
+        }
+        fn has_node(&self, node: NodeId) -> bool {
+            (1..=3).contains(&node.0)
+        }
+        fn provenance(&self, node: NodeId) -> crate::Provenance {
+            crate::Provenance {
+                source: (node.0 == 3).then(|| "shelf".to_string()),
+                ..crate::Provenance::default()
+            }
+        }
+        fn metadata_keys(&self, node: NodeId) -> Vec<String> {
+            if node.0 == 3 {
+                vec!["size".to_string()]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    /// A data node inside an expansion answers as the data does, the
+    /// nodes of an answer under their handles and a scope as the data
+    /// declared it (the review of 2026-12-17, graph W1: each of these
+    /// was the trait's default here).
+    #[test]
+    fn a_data_node_answers_as_the_data_does() {
+        let data = Told::default();
+        let ad = ExpansionAdapter::new(expansion_arbor(&[]), &data);
+        let root = ad.root();
+        let top = *ad.children(root).last().expect("the data's root");
+        let row = ad.children(top)[0];
+        let cell = ad.children(row)[0];
+
+        // the dataset's root is the child `data`, by that name alone
+        assert!(ad.answers_to(top, "data"));
+        assert!(!ad.answers_to(top, "top"));
+        // an alias the data declares, a trait it answers
+        assert!(ad.answers_to(row, "line"));
+        assert!(ad.has_trait(cell, "chunk"));
+        assert!(!ad.has_trait(row, "chunk"));
+        // a node's own reference property, a fragment's landing
+        assert_eq!(ad.ref_property(cell).as_deref(), Some("href"));
+        assert_eq!(ad.resolve_fragment(cell, "top"), Some(row));
+        // a search and a step handed to the data
+        assert_eq!(ad.descendants_named(top, "cell"), Some(vec![(cell, 2)]));
+        let plan = crate::StepPlan {
+            axis: crate::PlanAxis::Child,
+            name: Some("cell"),
+            conjuncts: Vec::new(),
+            traits: Vec::new(),
+            limit: None,
+            cap: crate::Cap::default(),
+            order: None,
+        };
+        assert_eq!(
+            ad.select(row, &plan).map(|s| s.nodes),
+            Some(vec![(cell, 1)])
+        );
+        // a scope under `data` is the data's own, and no other is
+        assert_eq!(ad.select_plan(&["data", "row"], &plan), Some(vec![true]));
+        assert_eq!(ad.select_plan(&["row"], &plan), None);
+        assert_eq!(ad.graph_declarations()[0].scope, "/data/row/*");
+        assert_eq!(
+            ad.graph_measure("/data/row/*", "->*", "rank", &[row, cell]),
+            Some(vec![Value::Int(2)])
+        );
+        assert_eq!(ad.graph_measure("/row/*", "->*", "rank", &[row]), None);
+        assert_eq!(
+            ad.graph_measure("/data/row/*", "->*", "rank", &[row, root]),
+            None
+        );
+        assert_eq!(
+            *data.asked.borrow(),
+            ["select_plan row", "graph_measure /row/* 2 3"]
+        );
+        // what a node records of itself
+        assert_eq!(ad.provenance(cell).source.as_deref(), Some("shelf"));
+        assert_eq!(ad.metadata_keys(cell), ["size"]);
+        // a handle this adapter minted, and one it did not
+        assert!(ad.has_node(cell));
+        assert!(!ad.has_node(NodeId(DATA_BASE + 99)));
+        assert!(ad.has_node(root));
+        // a node of the expansion arbor is no data node
+        assert_eq!(ad.ref_property(root), None);
+        assert!(ad.provenance(root).is_empty());
+        assert_eq!(ad.select_plan(&[], &plan), None);
     }
 
     /// Find every node of `kind` in pre-order.
@@ -3185,7 +3925,7 @@ mod tests {
 
 /// The parser's expander, over the dataset when the caller has one.
 pub(crate) struct Reflector<'a> {
-    data: Option<&'a dyn AstAdapter>,
+    data: Option<&'a dyn ArborAdapter>,
     /// What the expansions told that the query's run is to tell: a
     /// macro's body runs while the query is parsed, where no answer
     /// stands for a line to stand beside, so a deprecated spelling
@@ -3194,7 +3934,7 @@ pub(crate) struct Reflector<'a> {
 }
 
 impl<'a> Reflector<'a> {
-    pub(crate) fn new(data: Option<&'a dyn AstAdapter>) -> Reflector<'a> {
+    pub(crate) fn new(data: Option<&'a dyn ArborAdapter>) -> Reflector<'a> {
         Reflector {
             data,
             told: RefCell::new(Vec::new()),
@@ -3251,10 +3991,10 @@ impl Expander for Reflector<'_> {
             };
             let combined = ExpansionAdapter::new(arbor, data);
             gate(body, &run)?;
-            eval(body, &combined)
+            crate::graph::host::eval_expansion(body, &combined)
         } else {
             gate(body, &run)?;
-            eval(body, &arbor)
+            crate::graph::host::eval_expansion(body, &arbor)
         };
         // a deprecated spelling in the body is told with the query's
         // answer (the deprecations alone: a body's other lines are of

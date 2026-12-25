@@ -1,7 +1,10 @@
 //! Draft 171: the expression head's expression may be left out —
-//! `= .f(0) | …` opens the root thread with no topic and the command
-//! after `=` is the pipeline's first, i.e. `^ | .f(0) | …`; a leading
-//! pipe stays a fragment. With it, the quantified push at the bound:
+//! `= .f(0) | …` opens the head's thread with no topic and the
+//! command after `=` is the pipeline's first; a leading pipe stays a
+//! fragment. The thread stands on no node, as every head's (the
+//! user's ruling of 2026-12-18, AS169): until 0.80 the query was
+//! `^ | .f(0) | …` and stood at the root. With it, the quantified
+//! push at the bound:
 //! an open loop still moving when the bound is reached refuses
 //! naming it (spec: Quantifier bound); an explicit ceiling inside the
 //! bound completes silently.
@@ -37,10 +40,14 @@ fn the_head_expression_may_be_left_out() {
     assert_eq!(one("^ | .f(0) | .f(1) | .f($. + $..){10} | @."), FIB);
     assert_eq!(one("= .x(5) | $.x"), "5");
     assert_eq!(one("= .x(5){2} | @. | count"), "2");
-    // a library command stands there too, on the root thread
+    // a library command stands there too, on the head's thread
     assert_eq!(one("= count"), "1");
-    // the same query: the canonical form is the caret's
-    let q = quarb::Query::parse("= .f(0) | $.f", &doc()).unwrap();
+    // the canonical form keeps the sign: the caret's query stands at
+    // the root and is another
+    for q in ["= .f(0) | $.f", "= count", "= .x(5){2} | @. | count"] {
+        assert_eq!(quarb::Query::parse(q, &doc()).unwrap().canonical(), q);
+    }
+    let q = quarb::Query::parse("^ | .f(0) | $.f", &doc()).unwrap();
     assert_eq!(q.canonical(), "^ | .f(0) | $.f");
     // a value head still reads as a value, a quarq as a quarq
     assert_eq!(one("= 5 | type"), "int");

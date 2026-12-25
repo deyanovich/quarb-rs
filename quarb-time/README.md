@@ -3,7 +3,7 @@
 The time library of [Quarb](https://quarb.org), one path language
 over everything tree-shaped. It holds instants and durations (ISO
 8601 and the compact forms, `strptime` and `strftime` under a
-locale's names), periods and grains, time expressions in eleven
+locale's names), periods and grains, time expressions in twelve
 languages, and the calendar names behind them.
 
 It is a part of the engine and no adapter: the crate `quarb` is

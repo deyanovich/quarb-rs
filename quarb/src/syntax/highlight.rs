@@ -93,12 +93,19 @@ const OPERATORS: &[&str] = &[
     "@|",
     "&&",
     "||",
+    // (the overlap `><=`, its negation and the two negated
+    // orderings: each was coloured as two or three operators, `!`
+    // and `>` and `<=`. The review of 2026-12-17, syntax W5.)
+    "!><=",
     "!>>=",
     "!<<=",
     "!==",
     "!*=",
     "!<=",
     "!>=",
+    "!<",
+    "!>",
+    "><=",
     "==",
     "?=",
     ">>=",
@@ -315,6 +322,13 @@ fn scan(src: &str) -> Vec<(Option<Class>, &str)> {
             continue;
         }
 
+        // The metadata step `^\`, which opens a path: an axis as `/`
+        // is. (It came back with no colour at all.)
+        if src[i..].starts_with("^\\") {
+            spans.push((Some(Class::Path), &src[i..i + 2]));
+            i += 2;
+            continue;
+        }
         // Path axes: the rounded ascent ..// and ../, then // and /.
         if src[i..].starts_with("../") {
             let n = if src[i..].starts_with("..//") { 4 } else { 3 };
@@ -482,6 +496,29 @@ mod tests {
         assert!(u.contains(&format!("{NUMBER}0.2kW{RESET}")));
         // A property name stays uncolored (no keyword escape on it).
         assert!(!highlight_ansi("::draw").contains(&format!("{KEYWORD}draw")));
+    }
+
+    /// An operator is one span, and the metadata step is an axis
+    /// (the review of 2026-12-17, syntax W5).
+    #[test]
+    fn an_operator_of_several_marks_is_one_span() {
+        for op in ["><=", "!><=", "!<", "!>", "!<=", "!>=", ">=", "<<="] {
+            let query = format!("/*[::n {op} 3]");
+            let spans: Vec<&str> = scan(&query)
+                .into_iter()
+                .filter(|(class, _)| matches!(class, Some(Class::Operator)))
+                .map(|(_, s)| s)
+                .collect();
+            assert!(spans.contains(&op), "{op}: {spans:?}");
+        }
+        let query = r"^\footnote";
+        let spans = scan(query);
+        assert!(
+            matches!(spans.first(), Some((Some(Class::Path), r"^\"))),
+            "{:?}",
+            spans.iter().map(|(_, s)| *s).collect::<Vec<_>>()
+        );
+        assert_eq!(spans.iter().map(|(_, s)| *s).collect::<String>(), query);
     }
 
     #[test]

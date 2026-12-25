@@ -49,7 +49,7 @@
 //! account for multi-account setups (the BigQuery pattern).
 
 use quarb::temporal::parse_iso;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_logs::{Field, decode_json, is_duration, percent_decode, str_value};
 use serde_json::Value as Json;
 use std::cell::RefCell;
@@ -183,9 +183,9 @@ fn parse_target(target: &str) -> Result<Target, GclError> {
         && !is_duration(s)
         && parse_iso(s).is_none()
     {
-        return Err(GclError::Target(quarb::target::Quoted::of(&format!(
-            "since={s}: not a span (30min, 1h, 2d) or an ISO instant"
-        ))));
+        return Err(GclError::Target(quarb::target::Quoted::of(
+            &quarb_logs::not_a_span(s),
+        )));
     }
     let until = param("until");
     if let Some(u) = &until
@@ -419,7 +419,12 @@ impl GclAdapter {
 
     /// The log and the `insertId` of the entry the node is, or stands
     /// in: the service tells two entries of one log and one instant apart
-    /// by it.
+    /// by it. Two steps, each written as a step writes a name, the id
+    /// as the log before it (the user's ruling of 2026-12-23, L123:
+    /// "every step is written as a step writes a name, in quotes
+    /// where a bare name does not spell it, whatever the source and
+    /// whoever made the identifier"). Until 0.80 the id stood at the
+    /// end as the service writes it.
     fn entry_id(&self, node: NodeId) -> Option<String> {
         let nodes = self.nodes.borrow();
         let mut at = Some(node);
@@ -430,7 +435,7 @@ impl GclAdapter {
                     let e = &self.entries[*i];
                     e.insert_id
                         .as_ref()
-                        .map(|id| format!("{}/{id}", quarb::step_name(&e.log)))
+                        .map(|id| format!("{}/{}", quarb::step_name(&e.log), quarb::step_name(id)))
                 };
             }
             at = n.parent;
@@ -567,7 +572,7 @@ impl GclAdapter {
     }
 }
 
-impl AstAdapter for GclAdapter {
+impl ArborAdapter for GclAdapter {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false
@@ -605,6 +610,26 @@ impl AstAdapter for GclAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The entries stand in the order the log gave them and bear no
+    /// name (spec: Digests, "The chain and the nesting"): `entry` is
+    /// this reader's word for each.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root => Some(quarb::adapter::ChildrenStand::Items),
+            // an entry's fields: a set under their names
+            Kind::Entry(_) => Some(quarb::adapter::ChildrenStand::Members),
+            Kind::Field(_) => None,
+        }
+    }
+
+    /// `<entry>` with its severity beside it, `<list>`, or the scalar's
+    /// kind. A map below an entry carries no trait: the container that
+    /// holds its members under names is a node and nothing more, so its
+    /// kind reads `node` and `<!*>` selects it (the user's ruling of
+    /// 2026-12-22, AT9: "In quarb, arrays are @-prefixed, scalars are
+    /// properties, and objects are nodes", which lang reads as of the
+    /// container and of no format). It carried `map` until 0.80. An
+    /// entry keeps `<entry>`.
     fn traits(&self, node: NodeId) -> Vec<String> {
         match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Root => vec!["log".into()],
@@ -612,14 +637,11 @@ impl AstAdapter for GclAdapter {
                 "entry".into(),
                 self.entries[*i].severity.to_ascii_lowercase(),
             ],
-            Kind::Field(f) => vec![
-                match f {
-                    Field::Map(_) => "map",
-                    Field::List(_) => "list",
-                    Field::Scalar(v) => quarb::adapter::value_kind(v),
-                }
-                .into(),
-            ],
+            Kind::Field(f) => match f {
+                Field::Map(_) => Vec::new(),
+                Field::List(_) => vec!["list".into()],
+                Field::Scalar(v) => vec![quarb::adapter::value_kind(v).into()],
+            },
         }
     }
 
@@ -734,6 +756,11 @@ impl AstAdapter for GclAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a keyed container carried until 0.80, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(|| quarb::adapter::keyed_trait_renamed("map"));
+        }
         // (the trait a list node carried until 0.79, for the
         // engine's note: KIND_RENAMED)
         if key == quarb::adapter::KINDS_RENAMED {
@@ -947,5 +974,138 @@ mod tests {
             below.extend(a.children(n));
         }
         assert!(seen > 6, "{seen} nodes");
+    }
+
+    /// An entry answers its log and its `insertId`, a step each,
+    /// written as a step writes a name, and a node that stands in the
+    /// entry answers the entry's. (No test held a store's identifier.
+    /// The review of 2026-12-17.) A log's name that holds a slash is
+    /// one step in quotes, and so is an id that a bare step does not
+    /// spell, as the last's here, which holds a colon (the user's
+    /// ruling of 2026-12-23, L123: "every step is written as a step
+    /// writes a name, in quotes where a bare name does not spell it,
+    /// whatever the source and whoever made the identifier"). Until
+    /// 0.80 the id stood at the end as the service writes it.
+    #[test]
+    fn an_entry_answers_its_log_and_insert_id() {
+        let mut docs = fixture();
+        docs.push(
+            serde_json::from_str(
+                r#"{"timestamp": "2026-07-25T10:00:03Z", "severity": "INFO",
+                    "logName": "projects/demo/logs/app",
+                    "insertId": "e3:1",
+                    "textPayload": "an id with a colon"}"#,
+            )
+            .unwrap(),
+        );
+        let a = GclAdapter::from_json("demo", &docs, true);
+        let entries = a.children(a.root());
+        let ids: Vec<Option<String>> = entries.iter().map(|n| a.provenance(*n).dpid).collect();
+        assert_eq!(
+            ids,
+            vec![
+                Some("app/e0".to_string()),
+                Some(r#""run.googleapis.com/stdout"/e1"#.to_string()),
+                Some(r#""run.googleapis.com/stderr"/e2"#.to_string()),
+                Some(r#"app/"e3:1""#.to_string())
+            ]
+        );
+        let below = a.children(entries[0]);
+        assert!(!below.is_empty());
+        assert!(below.iter().all(|n| a.provenance(*n).dpid == ids[0]));
+    }
+
+    /// A map below an entry, one of the payload or one the reader makes
+    /// of the envelope (`resource`, `labels`, `httpRequest`), carries
+    /// no trait: it is a node and nothing more, so its kind reads
+    /// `node`, a word that is no trait, and `<!*>` selects it (the
+    /// user's ruling of 2026-12-22, AT9: "In quarb, arrays are
+    /// @-prefixed, scalars are properties, and objects are nodes",
+    /// which lang reads as of the container and of no format). A list
+    /// keeps `list`, a scalar its type, and an entry `entry` with its
+    /// severity. It carried `map` until 0.80: `:kind` answered "map",
+    /// `<map>` selected it and `<!*>` selected nothing.
+    #[test]
+    fn a_map_carries_no_trait() {
+        let docs: Vec<Json> = serde_json::from_str(
+            r#"[
+              {"timestamp": "2026-07-25T10:00:00Z", "severity": "INFO",
+               "logName": "projects/demo/logs/library",
+               "insertId": "c1",
+               "jsonPayload": {"message": "catalogued",
+                               "shelf": {"title": "Iliad", "lines": 15693},
+                               "authors": ["Homer", {"name": "Herodotus"}]},
+               "resource": {"type": "gce_instance",
+                            "labels": {"zone": "europe-west1-b"}},
+               "labels": {"room": "east"},
+               "httpRequest": {"requestMethod": "GET", "status": 200}}
+            ]"#,
+        )
+        .unwrap();
+        let a = GclAdapter::from_json("demo", &docs, true);
+        let run = |q: &str| match quarb::run(q, &a).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect::<Vec<_>>(),
+            quarb::QueryResult::Nodes(ns) => ns.iter().map(|n| a.locator(*n)).collect(),
+        };
+        // a map of the payload, one in a list, and the envelope's three
+        for map in [
+            "/entry/shelf",
+            "/entry/authors/2",
+            "/entry/resource",
+            "/entry/labels",
+            "/entry/httpRequest",
+        ] {
+            assert_eq!(
+                run(&format!("{map} | @(:kind; :traits)")),
+                [r#"@("node"; @())"#],
+                "{map}"
+            );
+        }
+        assert_eq!(
+            run("//*<!*>"),
+            [
+                "/entry[1]/shelf",
+                "/entry[1]/authors/2",
+                "/entry[1]/resource",
+                "/entry[1]/labels",
+                "/entry[1]/httpRequest"
+            ]
+        );
+        // a list keeps `list`, a scalar its type, an entry its words
+        assert_eq!(
+            run("/entry/authors | @(:kind; :traits)"),
+            [r#"@("list"; @("list"))"#]
+        );
+        assert_eq!(
+            run("/entry/shelf/* | @(:kind; :traits)"),
+            [r#"@("string"; @("string"))"#, r#"@("number"; @("number"))"#]
+        );
+        assert_eq!(
+            run("/entry | @(:kind; :traits)"),
+            [r#"@("entry"; @("entry"; "info"))"#]
+        );
+        // the old word and the kind's word are no traits
+        assert_eq!(run("//*<map> @| count"), ["0"]);
+        assert_eq!(run("//*<node> @| count"), ["0"]);
+    }
+
+    /// The entries stand in the order the log gave them and bear no
+    /// name (spec: Digests, "The chain and the nesting"): `entry` is
+    /// this reader's word for each. An entry holds its fields as a
+    /// set under their names; a map among them and a list say
+    /// nothing, and their traits decide.
+    #[test]
+    fn the_entries_are_items() {
+        use quarb::adapter::ChildrenStand;
+        let a = GclAdapter::from_json("demo", &fixture(), true);
+        assert_eq!(a.children_stand(a.root()), Some(ChildrenStand::Items));
+        let entries = a.children(a.root());
+        assert!(!entries.is_empty());
+        for entry in entries {
+            assert_eq!(a.children_stand(entry), Some(ChildrenStand::Members));
+            for field in a.children(entry) {
+                assert_eq!(a.children_stand(field), None);
+            }
+        }
     }
 }

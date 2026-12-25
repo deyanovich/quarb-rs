@@ -304,6 +304,11 @@ fn scoped(blocks: Vec<Block>, href: &str) -> Vec<Block> {
             Block::Label { onym } => Block::Label {
                 onym: format!("{href}#{onym}"),
             },
+            Block::LabelAt { row, cell, onym } => Block::LabelAt {
+                row,
+                cell,
+                onym: format!("{href}#{onym}"),
+            },
             Block::Anchor { onym } => Block::Anchor {
                 onym: format!("{href}#{onym}"),
             },

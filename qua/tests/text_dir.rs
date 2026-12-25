@@ -105,332 +105,6 @@ fn a_directory_of_editions_reads_at_the_literary_level() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A step that asks a text reading for `dialogue` is told the name
-/// the drama speech bears now (KIND_RENAMED; the user's ruling of
-/// 2026-11-26: "A note for the old name. Where a text reading is
-/// asked for a node named `dialogue`, the engine says the drama
-/// speech is `speech` since 0.75. The note stays through 0.76 and
-/// then goes"). A 0.74 user's `//dialogue @| count` over a play
-/// answered 0 in silence where it had answered every speech.
-#[test]
-fn a_step_that_asks_for_dialogue_is_told_the_speech() {
-    let dir = std::env::temp_dir().join(format!("quarb-old-name-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("editions")).unwrap();
-    let play =
-        "@@@!litogramma\n\n@#() A Play\n\n@: Tom\nHello there.\n:@\n\n@: Huck\nHello.\n:@\n\n#@\n";
-    std::fs::write(dir.join("editions/play.atd"), play).unwrap();
-    std::fs::write(
-        dir.join("books.json"),
-        r#"{"books": [{"title": "Anna Karenina"}]}"#,
-    )
-    .unwrap();
-    const NOTE: &str = "warning KIND_RENAMED (//dialogue): no node of a text reading is named \
-                        'dialogue': the drama speech is 'speech' since 0.75. Spell it another \
-                        way: qua man KIND_RENAMED";
-    let file = dir.join("editions/play.atd");
-    let said = |query: &str, sources: &[&str]| {
-        let mut args = vec![query];
-        args.extend(sources);
-        let (ok, out, err) = qua_full(&args);
-        assert!(ok, "{query} {sources:?}: {err}");
-        (out.trim().to_string(), err.trim().to_string())
-    };
-    // every text reading of the edition, and a directory of editions,
-    // whose root is none of them: the answer as it is, and the note
-    for source in [
-        format!("lit:{}", file.display()),
-        format!("text:{}", file.display()),
-        format!("corpus:{}", file.display()),
-        format!("lit:{}", dir.join("editions").display()),
-    ] {
-        assert_eq!(
-            said("//dialogue @| count", &[&source]),
-            ("0".to_string(), NOTE.to_string()),
-            "{source}"
-        );
-    }
-    let lit = format!("lit:{}", file.display());
-    // wherever the step stands in the query, once
-    for query in [
-        "//speech[//dialogue] @| count",
-        "//speech @| count | (^//dialogue @| count)",
-        "//dialogue | (^//dialogue @| count)",
-    ] {
-        let (_, err) = said(query, &[&lit]);
-        assert_eq!(err, NOTE, "{query}");
-    }
-    // quiet: the name as it is; a name tested in a predicate, which
-    // is no step; a kind the reading never had
-    for (query, answer) in [
-        ("//speech @| count", "2"),
-        (r#"//speech[:name = "dialogue"] @| count"#, "0"),
-        ("//paragraf @| count", "0"),
-    ] {
-        assert_eq!(
-            said(query, &[&lit]),
-            (answer.to_string(), String::new()),
-            "{query}"
-        );
-    }
-    // mounted under a name, alone or beside another source: the
-    // root is none of them, and the reading answers for it (the
-    // named mount every page uses was not told)
-    let json = dir.join("books.json").display().to_string();
-    let play = format!("play={lit}");
-    let books = format!("books={json}");
-    for (query, sources) in [
-        ("//dialogue @| count", &[play.as_str()][..]),
-        ("/play//dialogue @| count", &[play.as_str()][..]),
-        ("//dialogue @| count", &[play.as_str(), books.as_str()][..]),
-        (
-            "/play//dialogue @| count",
-            &[books.as_str(), play.as_str()][..],
-        ),
-    ] {
-        assert_eq!(
-            said(query, sources),
-            ("0".to_string(), NOTE.to_string()),
-            "{query} {sources:?}"
-        );
-    }
-    // beside a source that HAS nodes of that name the step answers
-    // them, and a step that reached a node is told nothing: the name
-    // is a right one there. (The note was told from the query's words
-    // alone through pin 43, on a step that had matched.) A step of
-    // that name that reaches nothing is told, beside it or under it
-    // in the same query.
-    std::fs::write(
-        dir.join("talk.json"),
-        r#"{"scenes": [{"dialogue": "a line"}, {"dialogue": "another"}]}"#,
-    )
-    .unwrap();
-    let talk = format!("talk={}", dir.join("talk.json").display());
-    for (query, answer, told) in [
-        ("//dialogue @| count", "2", ""),
-        ("/talk//dialogue @| count", "2", ""),
-        ("/talk/scenes/*/dialogue::", "a line\nanother", ""),
-        ("/play//dialogue @| count", "0", NOTE),
-        ("/talk//dialogue/dialogue @| count", "0", NOTE),
-        // inside a predicate the step is told from the query's words
-        ("/talk/scenes/*[/dialogue] @| count", "2", NOTE),
-    ] {
-        assert_eq!(
-            said(query, &[&play, &talk]),
-            (answer.to_string(), told.to_string()),
-            "{query}"
-        );
-    }
-    assert_eq!(
-        said("//dialogue @| count", &[&talk]),
-        ("2".to_string(), String::new())
-    );
-    // quiet: sources none of which is a text reading
-    assert_eq!(
-        said("//dialogue @| count", &[&json]),
-        ("0".to_string(), String::new())
-    );
-    assert_eq!(
-        said("//dialogue @| count", &[&books, &format!("more={json}")]),
-        ("0".to_string(), String::new())
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// "stanza and line in 0.75", and of the block that holds them
-/// "Agreed with poetry > stanza > line." (the user's rulings of
-/// 2026-11-27): a block of verse is `poetry` and its parts `stanza`
-/// and `line` in every text reading, and a step that asks for the
-/// names they bore through 0.74, `verse`, `strophe` and `stichos`, is
-/// told as one that asks for `dialogue` is. An atrep document mounted
-/// with no reading keeps its own names, the format's, and is told
-/// nothing.
-#[test]
-fn a_step_that_asks_for_verse_strophe_or_stichos_is_told_the_names_they_bear() {
-    let dir = std::env::temp_dir().join(format!("quarb-verse-names-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let ode = "@@@!koine\n\n@@@=\nHappy the man, whose wish and care\nA few paternal acres \
-               bound,\n\nContent to breathe his native air\nIn his own ground.\n=@@@\n";
-    let file = dir.join("ode.atd");
-    std::fs::write(&file, ode).unwrap();
-    const POETRY: &str = "warning KIND_RENAMED (//verse): no node of a text reading is named \
-                          'verse': the block of verse is 'poetry' since 0.75. Spell it another \
-                          way: qua man KIND_RENAMED";
-    const STANZA: &str = "warning KIND_RENAMED (//strophe): no node of a text reading is named \
-                          'strophe': the stanza of a poetry block is 'stanza' since 0.75. Spell \
-                          it another way: qua man KIND_RENAMED";
-    const LINE: &str = "warning KIND_RENAMED (//stichos): no node of a text reading is named \
-                        'stichos': the line of a poetry block is 'line' since 0.75. Spell it \
-                        another way: qua man KIND_RENAMED";
-    let said = |query: &str, source: &str| {
-        let (ok, out, err) = qua_full(&[query, source]);
-        assert!(ok, "{query} {source}: {err}");
-        (out.trim().replace('\n', " "), err.trim().to_string())
-    };
-    let quiet = |answer: &str| (answer.to_string(), String::new());
-    for reading in ["lit", "text", "koine", "corpus"] {
-        let source = format!("{reading}:{}", file.display());
-        // the names as they are
-        for (query, answer) in [
-            ("//poetry @| count", "1"),
-            ("//stanza @| count", "2"),
-            ("//poetry/stanza/line @| count", "4"),
-            ("//stanza[2]/line[1]::taxis", "3"),
-            ("//line[::taxis = 4]::", "In his own ground."),
-        ] {
-            assert_eq!(said(query, &source), quiet(answer), "{query} {source}");
-        }
-        // the names they bore: the answer as it is, and the note
-        assert_eq!(
-            said("//verse @| count", &source),
-            ("0".to_string(), POETRY.to_string()),
-            "{source}"
-        );
-        assert_eq!(
-            said("//strophe @| count", &source),
-            ("0".to_string(), STANZA.to_string()),
-            "{source}"
-        );
-        assert_eq!(
-            said("//stichos @| count", &source),
-            ("0".to_string(), LINE.to_string()),
-            "{source}"
-        );
-        // both in one query: each told once
-        let (answer, err) = said("//strophe/stichos @| count", &source);
-        assert_eq!(answer, "0", "{source}");
-        let mut told: Vec<&str> = err.lines().collect();
-        told.sort_unstable();
-        assert_eq!(told, [LINE, STANZA], "{source}");
-    }
-    // a step named `verse` that REACHES a node is told nothing: a
-    // directory of that name under a text reading, a key of that name in
-    // a file mounted beside one (the note was told on both, and
-    // `--fail-on-warning` failed a query that was right)
-    std::fs::create_dir_all(dir.join("shelf/verse")).unwrap();
-    std::fs::write(
-        dir.join("shelf/verse/iliad.txt"),
-        "Sing, goddess, the wrath of Achilles.\n\nMany souls it sent to Hades.\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("mark.json"),
-        r#"{"book": "Mark", "verse": [{"n": 1}, {"n": 2}]}"#,
-    )
-    .unwrap();
-    let shelf = format!("corpus:{}", dir.join("shelf").display());
-    let ode = format!("ode=lit:{}", file.display());
-    let data = format!("data={}", dir.join("mark.json").display());
-    for (query, sources, answer, told) in [
-        ("/verse//paragraph @| count", &[shelf.as_str()][..], "2", ""),
-        ("//verse @| count", &[shelf.as_str()][..], "1", ""),
-        ("/verse//verse @| count", &[shelf.as_str()][..], "0", POETRY),
-        (
-            "/data//verse @| count",
-            &[ode.as_str(), data.as_str()][..],
-            "1",
-            "",
-        ),
-        (
-            "//verse @| count",
-            &[ode.as_str(), data.as_str()][..],
-            "1",
-            "",
-        ),
-        (
-            "/ode//verse @| count",
-            &[ode.as_str(), data.as_str()][..],
-            "0",
-            POETRY,
-        ),
-    ] {
-        let mut args = vec!["--fail-on-warning", query];
-        args.extend(sources);
-        let (ok, out, err) = qua_full(&args);
-        assert_eq!(
-            (ok, out.trim(), err.trim()),
-            (told.is_empty(), answer, told),
-            "{query} {sources:?}"
-        );
-    }
-    // with no reading named the document is atrep's own tree, and
-    // the words are the format's: answered, and nothing said
-    let bare = file.display().to_string();
-    for (query, answer) in [
-        ("//stichoi/strophe/stichos @| count", "4"),
-        ("//strophe @| count", "2"),
-        ("//stichos[4]::", "In his own ground."),
-    ] {
-        assert_eq!(said(query, &bare), quiet(answer), "{query}");
-    }
-}
-
-/// A reference that resolves to nothing wears the traits of
-/// reference with `undef-` before each (the user's rulings of
-/// 2026-11-27: "simply prefix with undef-"; "confirmed, <undef-siglum>
-/// it is"), and the trait it wore through 0.74, `<dangling>`, is worn
-/// by no node of a text reading: a step that filters by it, negated
-/// or not, is told as one that asks for `dialogue` is. An atrep
-/// document mounted with no reading keeps the trait, there
-/// litogramma's own, and is told nothing.
-#[test]
-fn a_step_that_filters_by_dangling_is_told_the_undefined_reference() {
-    let dir = std::env::temp_dir().join(format!("quarb-undef-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("wrath.html");
-    std::fs::write(
-        &file,
-        "<html><body>\n\
-         <p id=\"one\">Sing, goddess<a role=\"doc-noteref\" href=\"#fn9\">9</a>, the wrath.</p>\n\
-         <p>See <a href=\"#one\">above</a> and <a href=\"#nowhere\">elsewhere</a>.</p>\n\
-         </body></html>\n",
-    )
-    .unwrap();
-    const TOLD: &str = "warning KIND_RENAMED (//*<dangling>): no node of a text reading carries \
-                        'dangling': an undefined reference carries 'undef-ref' since 0.75. Spell \
-                        it another way: qua man KIND_RENAMED";
-    let said = |query: &str, source: &str| {
-        let (ok, out, err) = qua_full(&[query, source]);
-        assert!(ok, "{query} {source}: {err}");
-        (out.trim().replace('\n', " "), err.trim().to_string())
-    };
-    let quiet = |answer: &str| (answer.to_string(), String::new());
-    let text = format!("text:{}", file.display());
-    for (query, answer) in [
-        // the callout that reaches no note: no node, its place marked
-        ("//*<undef-noteref> | :name", "paragraph"),
-        ("//*<undef-deixis> @| count", "1"),
-        ("//footnote @| count", "0"),
-        // the link that lands nowhere keeps its node and its name
-        ("//ref<undef-ref>::target", "#nowhere"),
-        ("//ref<!undef-ref>::target", "#one"),
-        ("//*<undef-ref> @| count", "2"),
-        ("//*<noteref> @| count", "0"),
-    ] {
-        assert_eq!(said(query, &text), quiet(answer), "{query}");
-    }
-    // the trait they wore: the answer as it is, and the note
-    assert_eq!(
-        said("//*<dangling> @| count", &text),
-        ("0".to_string(), TOLD.to_string())
-    );
-    assert_eq!(
-        said("//ref<!dangling> @| count", &text),
-        ("2".to_string(), TOLD.to_string())
-    );
-    // with tokens the place is the token the callout follows
-    let corpus = format!("corpus:{}", file.display());
-    assert_eq!(said("//token<undef-noteref>::", &corpus), quiet("goddess"));
-    // a bare atrep document keeps litogramma's trait, and is told
-    // nothing
-    let atd = dir.join("wrath.atd");
-    std::fs::write(&atd, "@@@!koine\n\nSing, goddess@^(n9), the wrath.\n").unwrap();
-    let (_, err) = said("//*<dangling> @| count", &atd.display().to_string());
-    assert_eq!(err, "");
-}
-
 /// `?notes=mounted` and `?notes=hidden` (the user's words of
 /// 2026-11-27: "?notes=mounted and ?notes=hidden (for mounted but
 /// hidden tokens as we have it now with ?notes=omit)"), on each of
@@ -594,10 +268,7 @@ fn notes_mount_in_the_tree_by_the_option() {
             format!("p=koine:{md}?notes=all"),
             "notes=all — notes= takes mounted or hidden",
         ),
-        (
-            format!("p={md}?notes=mounted"),
-            "unknown option \"notes=mounted\"",
-        ),
+        (format!("p={md}?notes=mounted"), "unknown option 'notes='"),
     ] {
         let (ok, _, err) = qua_full(&["/p/* | :name", &source]);
         assert!(!ok && err.contains(told), "{source}: {err}");
@@ -797,7 +468,7 @@ fn a_directorys_leaves_and_an_office_file_take_the_mounts_options() {
     assert_eq!(said("//bib @| count", &format!("text:{odt}")), "0");
     assert_eq!(
         said("//bib[2] | %", &format!("text:{odt}?references=cmos")),
-        r#"%(onym = "2"; auctor = "Homer"; titulus = "The Iliad"; locus = "London"; officina = "Longmans"; annus = "1898")"#
+        r#"%("" = "Homer. The Iliad. Translated by Samuel Butler. London: Longmans, 1898."; onym = "2"; auctor = "Homer"; titulus = "The Iliad"; locus = "London"; officina = "Longmans"; annus = "1898")"#
     );
     assert_eq!(
         said("//cit @| count", &format!("text:{odt}?references=cmos")),
@@ -939,5 +610,55 @@ fn the_plan_prices_the_files_the_directory_exposes() {
         &mount,
     ]);
     assert!(plan.contains("bytes-min=41\n"), "{plan}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The names a kind of a text reading bore through 0.74 are told
+/// nothing any more: `dialogue` for the speech, `verse`, `strophe`
+/// and `stichos` for the block of verse and its parts, the trait
+/// `dangling` for an undefined reference. A step that asked for one
+/// was told the name the kind bears now (KIND_RENAMED), by the user's
+/// ruling of 2026-11-26: "The note stays through 0.76 and then goes".
+/// It was still told in 0.79, and went in 0.80: such a step matches
+/// nothing, as a step by any name no node bears, and the names of
+/// today answer.
+#[test]
+fn the_older_names_of_a_text_reading_are_told_nothing() {
+    let dir = std::env::temp_dir().join(format!("quarb-older-names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let play =
+        "@@@!litogramma\n\n@#() A Play\n\n@: Tom\nHello there.\n:@\n\n@: Huck\nHello.\n:@\n\n#@\n";
+    std::fs::write(dir.join("play.atd"), play).unwrap();
+    let ode = "@@@!koine\n\n@@@=\nHappy the man, whose wish and care\nA few paternal acres \
+               bound,\n\nContent to breathe his native air\nIn his own ground.\n=@@@\n";
+    std::fs::write(dir.join("ode.atd"), ode).unwrap();
+    let said = |query: &str, source: &str| {
+        let (ok, out, err) = qua_full(&[query, source]);
+        assert!(ok, "{query} {source}: {err}");
+        (out.trim().to_string(), err.trim().to_string())
+    };
+    let quiet = |answer: &str| (answer.to_string(), String::new());
+    for reading in ["lit", "text", "corpus"] {
+        let play = format!("{reading}:{}", dir.join("play.atd").display());
+        assert_eq!(said("//dialogue @| count", &play), quiet("0"), "{reading}");
+        assert_eq!(said("//speech @| count", &play), quiet("2"), "{reading}");
+        assert_eq!(
+            said("//*<dangling> @| count", &play),
+            quiet("0"),
+            "{reading}"
+        );
+    }
+    let ode = format!("lit:{}", dir.join("ode.atd").display());
+    for old in ["verse", "strophe", "stichos"] {
+        assert_eq!(
+            said(&format!("//{old} @| count"), &ode),
+            quiet("0"),
+            "{old}"
+        );
+    }
+    assert_eq!(said("//poetry @| count", &ode), quiet("1"));
+    assert_eq!(said("//stanza @| count", &ode), quiet("2"));
+    assert_eq!(said("//line @| count", &ode), quiet("4"));
     let _ = std::fs::remove_dir_all(&dir);
 }

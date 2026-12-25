@@ -197,7 +197,7 @@ fn bytes_compare_by_their_octets_and_take_no_part_in_text_tests() {
     // a text column beside it is pushed as it was
     let (_, out, err) = qua(&d, &["--info", "/covers/*[::title *= \"Fau\"]::title", db]);
     assert_eq!(out, "Faust");
-    assert!(err.contains("instr(title, 'Fau') > 0"), "{err}");
+    assert!(err.contains("instr(covers.title, 'Fau') > 0"), "{err}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -339,8 +339,8 @@ fn decode_reads_bytes_and_answers_them() {
     assert_eq!(
         err,
         "error SYNTAX (query): parse error: decode: 'klingon' is not a decodable format \
-         (base64, base64url, base32, crockford32, hex, json, yaml, toml, xml) and no character \
-         encoding (utf-8, windows-1251, …)"
+         (base64, base64url, base32, crockford32, hex, json, yaml, toml, xml, provenance) and no \
+         character encoding (utf-8, windows-1251, …) (at character 29)"
     );
     let _ = std::fs::remove_dir_all(&d);
 }

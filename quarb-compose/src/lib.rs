@@ -31,7 +31,7 @@
 //! `store.json!/books/1`.
 
 use quarb::source::SourceDecoding;
-use quarb::{AstAdapter, GraftRefusal, NodeId, Value};
+use quarb::{ArborAdapter, GraftRefusal, NodeId, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -53,7 +53,7 @@ enum Inner {
 }
 
 impl Inner {
-    fn adapter(&self) -> &dyn AstAdapter {
+    fn adapter(&self) -> &dyn ArborAdapter {
         match self {
             Inner::Json(a) => a,
             Inner::Xml(a) => a,
@@ -228,6 +228,41 @@ fn link_to_nothing(path: &std::path::Path, failed: &std::io::Error) -> Option<St
 /// [`ComposeAdapter::with_source_bytes`].
 pub fn archive_member_bytes(a: &quarb_archive::ArchiveAdapter, node: NodeId) -> Option<Vec<u8>> {
     a.member_bytes(node)
+}
+
+/// Why a leaf's content cannot be read, as its substrate says it
+/// ([`ComposeAdapter::with_source_unread`]).
+pub enum Unread {
+    /// The reason, in words: the member is encrypted, or packed in a
+    /// way the reader does not unpack.
+    Why(String),
+    /// The leaf is a symbolic link that leads to nothing, and this
+    /// is the path it points at.
+    LinkToNothing(String),
+}
+
+/// Why an archive's member cannot be read, where it cannot (it is
+/// encrypted, or packed in a way the reader does not unpack, or it
+/// is a symbolic link that leads to nothing in the archive): the
+/// hook an archive mount and every archive grafted inside another
+/// hand to [`ComposeAdapter::with_source_unread`].
+pub fn archive_member_unread(a: &quarb_archive::ArchiveAdapter, node: NodeId) -> Option<Unread> {
+    match a.link_to_nothing(node) {
+        Some(points_at) => Some(Unread::LinkToNothing(points_at)),
+        None => a.member_unread(node).map(Unread::Why),
+    }
+}
+
+/// Why an archive inside another did not open, without the word that
+/// opens every error of the archive adapter: the line that tells it
+/// names the notation already, "could not be read as archive: …",
+/// and read "as archive: archive: …".
+fn archive_said(e: &quarb_archive::ArchiveError) -> String {
+    let said = format!("{e:#}");
+    match said.strip_prefix("archive: ") {
+        Some(rest) => rest.to_string(),
+        None => said,
+    }
 }
 
 /// Whether a leaf's name says archive: the one list quarb-archive
@@ -638,7 +673,7 @@ pub type StringReader =
 /// (`graft(text:markdown)`), as the mount prefixes spell them.
 pub const READINGS: &[&str] = &["text", "corpus", "lit", "koine", "code", "web"];
 
-pub struct ComposeAdapter<A: AstAdapter> {
+pub struct ComposeAdapter<A: ArborAdapter> {
     outer: A,
     grafts: RefCell<Vec<Graft>>,
     /// Outer leaf → its graft index (`None`: probed, not
@@ -664,6 +699,12 @@ pub struct ComposeAdapter<A: AstAdapter> {
     /// holds them and has no path to give (a member of an archive).
     /// Enables the graft of an archive inside an archive.
     source_bytes: Option<fn(&A, NodeId) -> Option<Vec<u8>>>,
+    /// Maps an outer leaf to the reason its content cannot be read,
+    /// when the outer substrate can say (a member of an archive that
+    /// is encrypted, or packed in a way its reader does not unpack).
+    /// The layer tells of such a leaf as it tells of a file it
+    /// could not open.
+    source_unread: Option<fn(&A, NodeId) -> Option<Unread>>,
     /// The level source-file leaves graft at.
     source_graft: SourceGraft,
     /// The level marked-up documents graft at.
@@ -698,6 +739,11 @@ pub struct ComposeAdapter<A: AstAdapter> {
     default_notation: Option<String>,
     /// The host's reading of document leaves that have no path.
     document_nodes: Option<DocumentNodes<A>>,
+    /// The host's reading of the members of an archive grafted
+    /// beneath this layer: handed to the layer over each such
+    /// archive as its own reading of document leaves, and on to the
+    /// archives inside it.
+    member_documents: Option<DocumentNodes<quarb_archive::ArchiveAdapter>>,
     /// The grafts made on demand from a text (`graft(NOTATION)`):
     /// each a free root, its `outer` the composite id of its own
     /// inner root rather than an outer leaf, so nothing of the
@@ -724,7 +770,7 @@ pub struct ComposeAdapter<A: AstAdapter> {
     property_origin: RefCell<HashMap<usize, (NodeId, String)>>,
 }
 
-impl<A: AstAdapter> ComposeAdapter<A> {
+impl<A: ArborAdapter> ComposeAdapter<A> {
     pub fn new(outer: A) -> Self {
         ComposeAdapter {
             outer,
@@ -737,6 +783,7 @@ impl<A: AstAdapter> ComposeAdapter<A> {
             source_path: None,
             told_path: None,
             source_bytes: None,
+            source_unread: None,
             source_graft: SourceGraft::default(),
             document_graft: DocumentGraft::default(),
             data_graft: DataGraft::default(),
@@ -748,6 +795,7 @@ impl<A: AstAdapter> ComposeAdapter<A> {
             csv: quarb_csv::CsvOptions::default(),
             default_notation: None,
             document_nodes: None,
+            member_documents: None,
             free: RefCell::new(std::collections::HashSet::new()),
             string_reader: None,
             on_demand_only: false,
@@ -777,6 +825,21 @@ impl<A: AstAdapter> ComposeAdapter<A> {
     /// `?doc=` names, a model file's `document` members).
     pub fn with_document_nodes(mut self, reader: DocumentNodes<A>) -> Self {
         self.document_nodes = Some(reader);
+        self
+    }
+
+    /// The host's reading of the members of an archive grafted
+    /// beneath this layer (an archive inside an archive, at any
+    /// depth): a member the reader answers grafts as that text-level
+    /// model, as a leaf does under
+    /// [`with_document_nodes`](Self::with_document_nodes). A mount of
+    /// an archive under a reading hands its reader to both, so that a
+    /// member reads alike at every depth.
+    pub fn with_member_documents(
+        mut self,
+        reader: DocumentNodes<quarb_archive::ArchiveAdapter>,
+    ) -> Self {
+        self.member_documents = Some(reader);
         self
     }
 
@@ -891,6 +954,17 @@ impl<A: AstAdapter> ComposeAdapter<A> {
         self
     }
 
+    /// A hook mapping outer leaves to the reason their content
+    /// cannot be read, where it cannot (builder-style): a member of
+    /// an archive that is encrypted, or packed in a way the reader
+    /// does not unpack. A path that enters such a leaf under its
+    /// declared notation is told of it (READING), as it is of a file
+    /// that could not be opened.
+    pub fn with_source_unread(mut self, unread: fn(&A, NodeId) -> Option<Unread>) -> Self {
+        self.source_unread = Some(unread);
+        self
+    }
+
     /// The wrapped adapter (for outer-specific calls).
     pub fn outer(&self) -> &A {
         &self.outer
@@ -914,10 +988,10 @@ impl<A: AstAdapter> ComposeAdapter<A> {
                     // a property a step named: the node, the name,
                     // and the path inside the document
                     if let Some((at, name)) = self.property_origin.borrow().get(&g).cloned() {
-                        return format!(
-                            "{}/{name}!{}",
-                            self.locator_of(at, outer_locator),
-                            graft.inner.locator(inner)
+                        return Self::property_path(
+                            &self.locator_of(at, outer_locator),
+                            &name,
+                            &graft.inner.locator(inner),
                         );
                     }
                     // A graft on demand has no outer leaf: the text
@@ -1106,6 +1180,26 @@ impl<A: AstAdapter> ComposeAdapter<A> {
         (inner == self.grafts.borrow()[g].inner.adapter().root()).then_some(origin)
     }
 
+    /// Why an outer leaf's content cannot be read, where the
+    /// substrate says so
+    /// ([`with_source_unread`](Self::with_source_unread)).
+    fn leaf_unread(&self, node: NodeId) -> Option<Unread> {
+        self.source_unread.and_then(|why| why(&self.outer, node))
+    }
+
+    /// READING's line of a leaf its substrate cannot read: a symbolic
+    /// link to nothing in the words a directory's has, and any other
+    /// in the words of a file that could not be opened as `notation`.
+    fn told_unread(&self, node: NodeId, notation: &str, unread: &Unread) {
+        match unread {
+            Unread::Why(why) => self.unread(node, notation, why),
+            Unread::LinkToNothing(points_at) => self.told(
+                node,
+                &format!("is a symbolic link to nothing (it points at '{points_at}')"),
+            ),
+        }
+    }
+
     /// The text an outer leaf holds, as the probe reads it: through
     /// its path under the mount's rule where it has one, its value
     /// otherwise. `None` for a leaf that holds no text.
@@ -1192,6 +1286,26 @@ impl<A: AstAdapter> ComposeAdapter<A> {
         format!("{}!{inner_path}", self.outer_path(outer_leaf))
     }
 
+    /// The path of a node of the document a step grafted from a
+    /// named property (spec: Grafting, "its root is located by that
+    /// name, `/row[1]/meta`, and the nodes within it through the
+    /// notation boundary, `/row[1]/meta!/geo/city`"): the path of the
+    /// node that has the property, the name as a step writes it, and
+    /// after `!` the path inside the document, which the root has
+    /// none of. One text for the print and for `:path`. (The path
+    /// was the place inside the document alone, `/geo/city`, which
+    /// names no node under the mount, and the root printed
+    /// `/row[1]/meta!/`: the review of 2026-12-17, fix F19.)
+    fn property_path(at: &str, name: &str, inner_path: &str) -> String {
+        let at = if at == "/" { "" } else { at };
+        let step = quarb::step_name(name);
+        if inner_path == "/" {
+            format!("{at}/{step}")
+        } else {
+            format!("{at}/{step}!{inner_path}")
+        }
+    }
+
     /// The fill for a node of a graft made on demand: no outer leaf
     /// stands behind it, so only the node's path inside the parsed
     /// document is known here; the text's own origins ride the
@@ -1244,7 +1358,7 @@ impl<A: AstAdapter> ComposeAdapter<A> {
     }
 
     /// Whether an outer node has no child. Asked as a child step
-    /// that keeps one result ([`AstAdapter::select`] under a limit
+    /// that keeps one result ([`ArborAdapter::select`] under a limit
     /// of one): an adapter that reads a prefix by key answers from
     /// one row. Where it does not say, the node's listing is asked.
     /// (The listing was asked always: to learn that a table is not
@@ -1331,8 +1445,9 @@ impl<A: AstAdapter> ComposeAdapter<A> {
             // The grafted archive composes in turn, and hands its
             // own members' bytes on, so the nesting has no fixed
             // depth.
-            // (`Err`: an archive by its name that does not open, with
-            // the reason; `Ok(None)`: no bytes to open)
+            // (`Err`: an archive by its name that does not open, or
+            // whose bytes its holder cannot read, with the reason;
+            // `Ok(None)`: no bytes to open)
             let nested = || -> Result<Option<quarb_archive::ArchiveAdapter>, String> {
                 if let Some(path_of) = self.source_path
                     && let Some(path) = path_of(&self.outer, node)
@@ -1342,17 +1457,23 @@ impl<A: AstAdapter> ComposeAdapter<A> {
                         self.decoding.clone(),
                     )
                     .map(Some)
-                    .map_err(|e| format!("{e:#}"));
+                    .map_err(|e| archive_said(&e));
                 }
                 let Some(bytes) = self.source_bytes.and_then(|f| f(&self.outer, node)) else {
-                    return Ok(None);
+                    return match self.leaf_unread(node) {
+                        Some(Unread::Why(why)) => Err(why),
+                        Some(Unread::LinkToNothing(points_at)) => Err(format!(
+                            "it is a symbolic link to nothing (it points at '{points_at}')"
+                        )),
+                        None => Ok(None),
+                    };
                 };
                 quarb_archive::ArchiveAdapter::from_bytes_with_decoding(
                     &bytes,
                     self.decoding.clone(),
                 )
                 .map(Some)
-                .map_err(|e| format!("{e:#}"))
+                .map_err(|e| archive_said(&e))
             };
             let opened = if archive_name(&name) {
                 nested().unwrap_or_else(|why| {
@@ -1363,16 +1484,23 @@ impl<A: AstAdapter> ComposeAdapter<A> {
                 None
             };
             if let Some(a) = opened {
-                let inner = Inner::Archive(Box::new(
-                    ComposeAdapter::new(a)
-                        .with_source_bytes(archive_member_bytes)
-                        .with_source_graft(self.source_graft)
-                        .with_document_graft(self.document_graft)
-                        .with_data_graft(self.data_graft)
-                        .with_decoding(self.decoding.clone())
-                        .with_csv_options(self.csv.clone())
-                        .with_default_notation(self.default_notation.clone()),
-                ));
+                let mut composed = ComposeAdapter::new(a)
+                    .with_source_bytes(archive_member_bytes)
+                    .with_source_unread(archive_member_unread)
+                    .with_source_graft(self.source_graft)
+                    .with_document_graft(self.document_graft)
+                    .with_data_graft(self.data_graft)
+                    .with_decoding(self.decoding.clone())
+                    .with_csv_options(self.csv.clone())
+                    .with_default_notation(self.default_notation.clone());
+                // (the host's reading of an archive's members goes
+                // down with the archive, and on to those inside it)
+                if let Some(read) = &self.member_documents {
+                    composed = composed
+                        .with_document_nodes(read.clone())
+                        .with_member_documents(read.clone());
+                }
+                let inner = Inner::Archive(Box::new(composed));
                 let mut grafts = self.grafts.borrow_mut();
                 grafts.push(Graft {
                     outer: node,
@@ -1467,10 +1595,28 @@ impl<A: AstAdapter> ComposeAdapter<A> {
                     }
                     return None;
                 }
-                None => match self.outer.default_value(node)? {
-                    Value::Str(s) => s,
-                    _ => return None,
-                },
+                None => {
+                    // A leaf with no path whose content its substrate
+                    // cannot read (a member of an archive that is
+                    // encrypted, or packed in a way the reader does
+                    // not unpack) is told of as a file that cannot be
+                    // opened is (the user's ruling of 2026-12-21,
+                    // lang's L28). It was listed, and a path into it
+                    // read as an empty answer with nothing said.
+                    // Asked before the value is: the value's own
+                    // READING speaks of a null, and one file is told
+                    // of once.
+                    if let Some(unread) = self.leaf_unread(node) {
+                        if declares {
+                            self.told_unread(node, &told_as, &unread);
+                        }
+                        return None;
+                    }
+                    match self.outer.default_value(node)? {
+                        Value::Str(s) => s,
+                        _ => return None,
+                    }
+                }
             };
             let notation = declared.or_else(|| self_declared(&content).map(str::to_string))?;
             let mut inner = match parse_told(
@@ -1520,6 +1666,13 @@ impl<A: AstAdapter> ComposeAdapter<A> {
     /// answers as. Raised where the mounts' diagnostics are (a run in
     /// progress tells it with its own): the probe is remembered, so a
     /// file is told of once while the mount's reading stands.
+    ///
+    /// The message opens with the file's name, as the one its adapter
+    /// raises of a value it could not read does
+    /// ([`quarb::warn_once_from_source`]), and a file has one READING
+    /// in a run: this one. The value's line is not raised where this
+    /// one waits, and where the value was asked first its line is
+    /// taken back here.
     fn told(&self, node: NodeId, said: &str) {
         // A file's alone (the ruling was given of a grafted directory's
         // files): a substrate that hands the layer neither paths nor
@@ -1542,10 +1695,25 @@ impl<A: AstAdapter> ComposeAdapter<A> {
             .and_then(|path_of| path_of(&self.outer, node))
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| at.clone());
+        let head = format!("'{file}' ");
+        let of_this_file = |d: &quarb::Diagnostic| {
+            d.code == quarb::diagnostic::READING && d.message.starts_with(&head)
+        };
+        quarb::retract_diagnostics(&of_this_file);
+        for waits in quarb::take_at_mount() {
+            if !of_this_file(&waits) {
+                quarb::raise_at_mount(waits);
+            }
+        }
+        // (Not as the run's own, which a source's warning is: a run
+        // whose diagnostics are dropped, a model's count over its
+        // base, would take the line along, and the probe is
+        // remembered, so the file would stay silent while the mount
+        // stands.)
         quarb::raise_at_mount(quarb::Diagnostic::warning(
             quarb::diagnostic::READING,
             at,
-            format!("'{file}' {said}; it answers as a node with no children"),
+            format!("{head}{said}; it answers as a node with no children"),
         ));
     }
 
@@ -1562,7 +1730,7 @@ impl<A: AstAdapter> ComposeAdapter<A> {
     }
 }
 
-impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
+impl<A: ArborAdapter> ArborAdapter for ComposeAdapter<A> {
     fn root(&self) -> NodeId {
         self.outer.root()
     }
@@ -1639,7 +1807,11 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
                     self.source_bytes.is_some()
                         && self.outer.name(node).is_some_and(|n| archive_name(&n))
                 };
+                // (or a leaf whose content the substrate cannot
+                // read: the listing probes it and tells of it, where
+                // its value, asked here, would be told of as a null)
                 if self.source_path.is_none()
+                    && self.leaf_unread(node).is_none()
                     && !matches!(self.outer.default_value(node), Some(Value::Str(_)))
                     && !holds_archive()
                 {
@@ -1868,6 +2040,13 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
             // document's root — `::key` dual exposure works *at*
             // the graft, not only one level in.
             None => self.outer.property(node, name).or_else(|| {
+                // (the empty name is the node's default projection,
+                // which is the leaf's own value: a leaf whose value
+                // is null is not opened under its notation to look
+                // for a member of that name)
+                if name.is_empty() {
+                    return None;
+                }
                 let g = self.graft_at(node)?;
                 let grafts = self.grafts.borrow();
                 let a = grafts[g].inner.adapter();
@@ -1911,15 +2090,30 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
             // grafted document's root may (`:::level`, a reader's
             // own key, on the file that holds the document).
             None => self.outer.metadata(node, key).or_else(|| {
-                // (to leave in 0.77) the names the kinds of the
-                // documents under this root bore: asked of the root
-                // after a run, and answered by any document the run
-                // opened (`lit:DIR`, a directory of editions)
+                // The names the kinds of the documents under this
+                // root bore: asked of the root after a run, and
+                // answered by every document the run opened, their
+                // fields gathered, as a mount gathers its mounts'
+                // (`lit:DIR`, a directory of editions). The first
+                // document that answered was taken alone, so beside
+                // a text a JSON document's `<array>` was not told
+                // (KIND_RENAMED): an archive of `a.txt` and `b.json`
+                // answered 0 with no word, one of `a.json` and
+                // `b.txt` with the warning. (The review of
+                // 2026-12-17, adapters W5.)
                 if key == quarb::adapter::KINDS_RENAMED && node == self.outer.root() {
-                    return self.grafts.borrow().iter().find_map(|g| {
+                    let mut renamed: Vec<(String, Value)> = Vec::new();
+                    for g in self.grafts.borrow().iter() {
                         let a = g.inner.adapter();
-                        a.metadata(a.root(), key)
-                    });
+                        if let Some(Value::Record(fields)) = a.metadata(a.root(), key) {
+                            for (was, now) in fields.iter() {
+                                if !renamed.iter().any(|(k, _)| k == was) {
+                                    renamed.push((was.clone(), now.clone()));
+                                }
+                            }
+                        }
+                    }
+                    return (!renamed.is_empty()).then(|| Value::record(renamed));
                 }
                 let g = self.graft_at(node)?;
                 if matches!(key, "encoding" | "replaced") {
@@ -2001,9 +2195,13 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
                 };
                 let inner_path = self.inner_path(g, inner_prov.path.take(), inner);
                 if self.free.borrow().contains(&g) {
-                    if let Some((at, _)) = self.property_origin.borrow().get(&g).cloned() {
+                    if let Some((at, name)) = self.property_origin.borrow().get(&g).cloned() {
                         let mut fill = self.provenance(at);
-                        fill.path = Some(inner_path);
+                        fill.path = Some(Self::property_path(
+                            fill.path.as_deref().unwrap_or("/"),
+                            &name,
+                            &inner_path,
+                        ));
                         fill.document = false;
                         return inner_prov.or(fill);
                     }
@@ -2038,9 +2236,13 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
                 }
                 let inner_path = self.inner_path(g, said, inner);
                 if self.free.borrow().contains(&g) {
-                    if let Some((at, _)) = self.property_origin.borrow().get(&g).cloned() {
+                    if let Some((at, name)) = self.property_origin.borrow().get(&g).cloned() {
                         let mut fill = self.provenance(at);
-                        fill.path = Some(inner_path);
+                        fill.path = Some(Self::property_path(
+                            fill.path.as_deref().unwrap_or("/"),
+                            &name,
+                            &inner_path,
+                        ));
                         fill.document = false;
                         return Self::layered(inner_list, fill);
                     }
@@ -2440,8 +2642,14 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
         }
     }
 
-    fn acyclic_link(&self, label: &str) -> Option<String> {
-        self.outer.acyclic_link(label)
+    fn acyclic_link(&self, node: NodeId, label: &str) -> Option<String> {
+        match self.split(node) {
+            Some((g, inner)) => self.grafts.borrow()[g]
+                .inner
+                .adapter()
+                .acyclic_link(inner, label),
+            None => self.outer.acyclic_link(node, label),
+        }
     }
 
     fn nodes_withheld(&self) -> bool {
@@ -2575,6 +2783,55 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
     /// leaves and leaves the root as it is.
     fn mount_names(&self) -> Option<Vec<String>> {
         self.outer.mount_names()
+    }
+
+    /// As the adapter that owns the node's children says. A node of a
+    /// grafted document answers as the document does. The leaf a
+    /// graft stands at has the document's root's children, so it
+    /// answers as that root does, by the root's own traits where the
+    /// document says nothing: the leaf wears the file's traits beside
+    /// them, and read by those the members of a JSON object in a file
+    /// of a directory stood as the elements of a document, in the
+    /// order they were written. Every other node is the outer
+    /// source's.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        match self.split(node) {
+            Some((g, inner)) => self.grafts.borrow()[g]
+                .inner
+                .adapter()
+                .children_stand(inner),
+            None => match self.graft_at(node) {
+                Some(g) => {
+                    let grafts = self.grafts.borrow();
+                    let a = grafts[g].inner.adapter();
+                    let root = a.root();
+                    Some(a.children_stand(root).unwrap_or_else(|| {
+                        quarb::adapter::ChildrenStand::of_traits(&a.traits(root))
+                    }))
+                }
+                None => self.outer.children_stand(node),
+            },
+        }
+    }
+
+    /// The children the source that owns the node declares for it: a
+    /// grafted document's own answer for its nodes, the outer
+    /// source's for the rest (a database's tables under the layer
+    /// that grafts its cells). A leaf that holds a grafted document
+    /// stands for the document's root, as its children do.
+    fn declared_children(&self, node: NodeId) -> Option<quarb::adapter::DeclaredChildren> {
+        match self.split(node) {
+            Some((g, inner)) => self.grafts.borrow()[g]
+                .inner
+                .adapter()
+                .declared_children(inner),
+            None => self.outer.declared_children(node).or_else(|| {
+                let g = self.graft_at(node)?;
+                let grafts = self.grafts.borrow();
+                let a = grafts[g].inner.adapter();
+                a.declared_children(a.root())
+            }),
+        }
     }
 
     fn intrinsic(&self, node: NodeId) -> NodeId {

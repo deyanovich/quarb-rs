@@ -18,7 +18,7 @@ fn fixture(name: &str) -> std::path::PathBuf {
     dir
 }
 
-fn values(a: &impl quarb::AstAdapter, q: &str) -> Vec<String> {
+fn values(a: &impl quarb::ArborAdapter, q: &str) -> Vec<String> {
     match quarb::run(q, a).unwrap() {
         quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
         quarb::QueryResult::Nodes(ns) => ns.iter().map(|n| format!("{:?}", n)).collect(),
@@ -163,10 +163,12 @@ fn dual_exposure_at_graft_root() {
         quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
         _ => panic!("expected values"),
     };
-    assert!(
-        names.contains(&"device".to_string()) && names.contains(&"geo".to_string()),
-        "{names:?}"
-    );
+    // (`geo` is an object, a child node reached by the step, and no
+    // property: the user's ruling of 2026-12-22, L103. It was listed.)
+    // (the file's own text is its default projection, which is the
+    // property with the empty name and stands first: the user's
+    // ruling of 2026-12-22 on the digests, AT3)
+    assert_eq!(names, ["", "device"]);
 }
 
 /// Source leaves graft at the level the mount chose: the syntax
@@ -381,7 +383,7 @@ fn data_graft_level_is_per_mount() {
 /// word that names nothing is refused with spellings that answer.
 #[test]
 fn graft_command_takes_the_property_readings() {
-    use quarb::AstAdapter;
+    use quarb::ArborAdapter;
     use quarb_compose::DataGraft;
     let dir = fixture("data-graft-command");
     let a = ComposeAdapter::new(FsAdapter::with_options(&dir, FsOptions::default()).unwrap());
@@ -469,7 +471,7 @@ struct CountedTable {
     listed: std::cell::Cell<usize>,
 }
 
-impl quarb::AstAdapter for CountedTable {
+impl quarb::ArborAdapter for CountedTable {
     fn root(&self) -> quarb::NodeId {
         quarb::NodeId(0)
     }
@@ -564,7 +566,7 @@ fn a_plan_does_not_list_a_table_to_learn_it_has_rows() {
         cap: quarb::Cap::NONE,
         order: None,
     };
-    use quarb::AstAdapter;
+    use quarb::ArborAdapter;
     // a row by its name and every row: the table's own estimate
     // stands, and the listing was not asked
     for plan in [child(Some("7")), child(None)] {
@@ -579,4 +581,88 @@ fn a_plan_does_not_list_a_table_to_learn_it_has_rows() {
     let e = composed.estimate(&["empty"], &child(None)).unwrap();
     assert_eq!(e.nodes.1, u64::MAX);
     assert_eq!(e.confidence, quarb::Confidence::Bound);
+}
+
+/// A run's answer and what it was told beside it, as a host tells
+/// it: what waits from the reads outside a run, then the run's own.
+#[cfg(unix)]
+fn told(query: &str, adapter: &impl quarb::ArborAdapter) -> (Vec<String>, Vec<String>) {
+    let (result, diagnostics) =
+        quarb::run_told_with_defs(query, &quarb::Defs::default(), adapter).unwrap();
+    let values = match result {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect(),
+        quarb::QueryResult::Nodes(ns) => ns.iter().map(|n| format!("{:?}", n)).collect(),
+    };
+    let lines = quarb::take_at_mount()
+        .iter()
+        .chain(diagnostics.iter())
+        .map(|d| d.line())
+        .collect();
+    (values, lines)
+}
+
+/// A file that cannot be read, under the layer that opens files (the
+/// user's ruling of 2026-12-21, lang's L28). A path into it is told
+/// of as it was, in the words of a file that could not be opened
+/// under its notation. Its value is null and is told of by the
+/// directory's adapter, in the words of a null. A run that does both
+/// is told once, of the read that came first: the two lines begin
+/// with the file's name, and the second is dropped.
+#[test]
+#[cfg(unix)]
+fn a_file_that_cannot_be_read_is_told_of_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fixture("locked");
+    let locked = dir.join("notes.json");
+    std::fs::write(&locked, r#"{"keeper": "Aristarchus"}"#).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // (a run as root reads it all the same: nothing to hold then)
+    if std::fs::read(&locked).is_ok() {
+        return;
+    }
+    // the layer as a host puts it over a directory
+    let composed = || {
+        ComposeAdapter::with_source_paths(
+            FsAdapter::with_options(&dir, FsOptions::default()).unwrap(),
+            |fs, n| Some(fs.path(n)),
+        )
+        .with_told_paths(|fs, n| Some(fs.written_path(n)))
+    };
+    let opened = format!(
+        "warning READING (/notes.json): '{}' could not be read as json: Permission denied (os \
+         error 13); it answers as a node with no children. Repair or unpack it: qua man READING",
+        locked.display()
+    );
+    let value = format!(
+        "warning READING (/notes.json): '{}' could not be read: Permission denied (os error \
+         13); its value is null. Repair or unpack it: qua man READING",
+        locked.display()
+    );
+    let _ = quarb::take_at_mount();
+    let (values, lines) = told("/notes.json/keeper::", &composed());
+    assert_eq!(values, [] as [&str; 0]);
+    assert_eq!(lines, [opened.clone()]);
+    let (values, lines) = told("/notes.json::", &composed());
+    assert_eq!(values, ["null"]);
+    assert_eq!(lines, [value.clone()]);
+    // both in one run, in either order: one line, the opening's
+    let (values, lines) = told("/notes.json | %(v = ::; k = /keeper::)", &composed());
+    assert_eq!(values, ["%(v = null; k = null)"]);
+    assert_eq!(lines, [opened.clone()]);
+    let (values, lines) = told("/notes.json | %(k = /keeper::; v = ::)", &composed());
+    assert_eq!(values, ["%(k = null; v = null)"]);
+    assert_eq!(lines, [opened.clone()]);
+    // while the mount stands the opening is told once, the probe
+    // being remembered; the value is told of in every run that asks
+    // it
+    let a = composed();
+    let (_, lines) = told("/notes.json::", &a);
+    assert_eq!(lines, [value.clone()]);
+    let (_, lines) = told("/notes.json/keeper::", &a);
+    assert_eq!(lines, [opened]);
+    let (_, lines) = told("/notes.json::", &a);
+    assert_eq!(lines, [value]);
+    let (_, lines) = told("/notes.json/keeper::", &a);
+    assert_eq!(lines, [] as [&str; 0]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
 }

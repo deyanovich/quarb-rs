@@ -417,7 +417,7 @@ fn a_float_sum_is_asked_in_key_order() {
             plan.sums[0].table.as_str(),
             plan.sums[0].column.as_str()
         ),
-        ("SUM(x)", "prices", "x")
+        ("SUM(prices.x)", "prices", "x")
     );
     // the ordered form is the scan's sum, the careful one, on these
     // columns, and the same on every run
@@ -756,5 +756,242 @@ fn the_schema_the_mount_names_is_the_one_read() {
         refused,
         "duckdb: schema=archiv: the database has no such schema (its schemas: archive, main)"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A table's name goes into a statement quoted, as its columns do
+/// and as the other drivers write it. It was written bare in the
+/// fetch and in the count, so a table the catalog listed under a
+/// reserved word or a name with a space could not be read (the
+/// review of 2026-12-17, bridges-sql W-10).
+#[test]
+fn a_table_whose_name_needs_quotes_is_read() {
+    let dir = std::env::temp_dir().join(format!("quarb-duckdb-quoted-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("quoted.duckdb");
+    let _ = std::fs::remove_file(&path);
+    let conn = duckdb::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, item TEXT);
+         INSERT INTO \"order\" VALUES (1, 'lyre'), (2, 'aulos');
+         CREATE TABLE \"my table\" (id INTEGER PRIMARY KEY, v INTEGER);
+         INSERT INTO \"my table\" VALUES (1, 7);",
+    )
+    .unwrap();
+    drop(conn);
+    let a = DuckdbAdapter::open(&path).unwrap();
+    let v = |q: &str| match quarb::run(q, &a).unwrap() {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+        quarb::QueryResult::Nodes(ns) => ns.iter().map(|&n| a.locator(n)).collect(),
+    };
+    // the count, asked of a table not read yet
+    assert_eq!(v("/order:::n-rows"), ["2"]);
+    assert_eq!(v("/order/*::item"), ["lyre", "aulos"]);
+    assert_eq!(v("/'my table'/*::v"), ["7"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A float that is nan is no number, and DuckDB orders one above
+/// every number: a column that holds one is not numeric to a plan
+/// that takes it for a number, where the type alone was taken at its
+/// word. And the key the rows of a `top` are fetched by: the table's
+/// one key column, where the scan reads the command's column as a
+/// number, with the test that keeps a nan out of the order.
+#[test]
+fn a_column_holding_a_nan_is_no_number_to_a_plan() {
+    let dir = std::env::temp_dir().join(format!("quarb-duckdb-nan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("nan.duckdb");
+    {
+        let db = duckdb::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE readings (id INTEGER PRIMARY KEY, f DOUBLE, g DOUBLE, r FLOAT,
+               d DECIMAL(8,2), w DECIMAL(30,4), n INTEGER, t VARCHAR);
+             INSERT INTO readings VALUES
+               (1, 1.5, 1.5, 1.5, 1.50, 1.5, 1, 'a'),
+               (2, 'NaN'::DOUBLE, 2.5, 'NaN'::FLOAT, 2.25, 2.25, 2, 'b'),
+               (3, 'Infinity'::DOUBLE, NULL, 0.5, 9.99, 9.99, NULL, 'c');
+             CREATE TABLE loose (id INTEGER, n INTEGER);",
+        )
+        .unwrap();
+    }
+    let door = quarb_duckdb::PlanDoor::open(&path).unwrap();
+    let columns = ["f", "g", "r", "d", "w", "n"];
+    let numeric = |facts: &[(String, bool, bool, bool)]| {
+        columns.map(|c| facts.iter().find(|f| f.0 == c).unwrap().1)
+    };
+    // the type's word
+    assert_eq!(
+        numeric(&door.column_catalog(&["readings"]).unwrap()),
+        [true; 6]
+    );
+    // asked of the columns a plan takes for numbers
+    let asked: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
+    assert_eq!(
+        numeric(&door.column_catalog_asked(&["readings"], &asked).unwrap()),
+        [false, true, false, true, true, true]
+    );
+    // a column the plan does not take for a number is not asked of
+    assert_eq!(
+        numeric(
+            &door
+                .column_catalog_asked(&["readings"], &["g".to_string()])
+                .unwrap()
+        ),
+        [true; 6]
+    );
+    let key = |table: &str, column: &str| door.top_rows_key(table, Some(column)).unwrap();
+    let id = || "\"id\"".to_string();
+    assert_eq!(key("readings", "n"), Some((id(), None)));
+    assert_eq!(key("readings", "f"), Some((id(), Some("isnan({})"))));
+    assert_eq!(key("readings", "r"), Some((id(), Some("isnan({})"))));
+    assert_eq!(key("readings", "d"), Some((id(), None)));
+    // a decimal of more digits than a float holds, a text, a column
+    // the table lacks, a table with no key
+    assert_eq!(key("readings", "w"), None);
+    assert_eq!(key("readings", "t"), None);
+    assert_eq!(key("readings", "nosuch"), None);
+    assert_eq!(key("loose", "n"), None);
+    // for a cut of the first rows: the key alone
+    assert_eq!(
+        door.top_rows_key("readings", None).unwrap(),
+        Some((id(), None))
+    );
+    assert_eq!(door.top_rows_key("loose", None).unwrap(), None);
+    // no column of these tables refers to another
+    assert_eq!(door.reference_target("readings", "n").unwrap(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a column refers to, for a plan that follows the reference in
+/// its statement: the far table and its key, by the catalog's one
+/// declared key.
+#[test]
+fn the_door_names_what_a_column_refers_to() {
+    let dir = std::env::temp_dir().join(format!("quarb-duckdb-ref-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lib.duckdb");
+    {
+        let db = duckdb::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE authors (id INTEGER PRIMARY KEY, name VARCHAR, code VARCHAR UNIQUE);
+             CREATE TABLE books (id INTEGER PRIMARY KEY, title VARCHAR,
+               author_id INTEGER REFERENCES authors(id),
+               code VARCHAR REFERENCES authors(code));",
+        )
+        .unwrap();
+    }
+    let door = quarb_duckdb::PlanDoor::open(&path).unwrap();
+    let target = |table: &str, column: &str| door.reference_target(table, column).unwrap();
+    let to = |table: &str, key: &str| Some((table.to_string(), key.to_string()));
+    assert_eq!(target("books", "author_id"), to("authors", "id"));
+    assert_eq!(target("books", "code"), to("authors", "code"));
+    assert_eq!(target("books", "title"), None);
+    assert_eq!(target("books", "nosuch"), None);
+    assert_eq!(target("nosuch", "author_id"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The door of a session's line, beside the adapter that stands,
+/// answers what it is asked of the catalog from what the adapter read
+/// at the mount (the user's ruling of 2026-12-23, L119): the tables'
+/// specs, their columns' types, their unique keys. For a database
+/// that is as it was read, the answers are a one-shot run's door's:
+/// the column types a plan is held against, the forms of its float
+/// sums, the order of its rows, and whether a first-witness join is
+/// bound by a unique key.
+#[test]
+fn a_door_beside_the_adapter_answers_from_the_catalog_it_read() {
+    let dir = std::env::temp_dir().join(format!("quarb-duckdb-held-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("t.duckdb");
+    let _ = std::fs::remove_file(&path);
+    {
+        let conn = duckdb::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE codes (id INTEGER PRIMARY KEY, code INTEGER UNIQUE, part INTEGER,
+               pair_a INTEGER, pair_b INTEGER, UNIQUE (pair_a, pair_b));
+             INSERT INTO codes VALUES (1,10,1,1,1), (2,20,2,1,2), (3,30,NULL,2,1), (4,NULL,3,2,2);
+             CREATE TABLE items (id INTEGER PRIMARY KEY, code INTEGER, part INTEGER, a INTEGER,
+               b INTEGER, x DOUBLE, f FLOAT, label VARCHAR);
+             INSERT INTO items VALUES (1,10,1,1,1,1.5,0.5,'one'), (2,20,2,1,2,2.25,1.5,'two'),
+               (3,20,9,2,1,0.1,2.5,'three'), (4,NULL,3,9,9,0.2,3.5,'four'),
+               (5,30,NULL,2,2,0.3,4.5,'five'), (6,99,1,1,1,1e10,5.5,'six');",
+        )
+        .unwrap();
+    }
+    let adapter = DuckdbAdapter::open(&path).unwrap();
+    adapter.hold_catalog().unwrap();
+    for q in [
+        "/items/*[::part > 1]::label",
+        "/items/*::x @| sum",
+        "/items/*::f @| mean",
+        "/items/* @| sort_by(::x) @| [..2] | ::label",
+        "/items/* <=> /codes/*[::id = $$0::id] | %(i = ::id; c = $$1::id)",
+        "/items/* <=> /codes/*[::code = $$0::code] | %(i = ::id; c = $$1::id)",
+        "/items/* <=> /codes/*[::pair_a = $$0::a && ::pair_b = $$0::b] | %(i = ::id; c = $$1::id)",
+        // (declined by both: no unique key binds the joined table)
+        "/items/* <=> /codes/*[::part = $$0::part] | %(i = ::id; c = $$1::id)",
+        "/codes/* <=> /items/*[::code = $$0::code] | %(c = ::id; i = $$1::id)",
+    ] {
+        let plan = quarb_sql::pushdown(q, None).unwrap_or_else(|| panic!("expected a plan: {q}"));
+        let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
+        let numeric = plan.column_types.asked();
+        let join = plan
+            .join_left
+            .as_ref()
+            .map(|(t, c)| (t.as_str(), c.as_slice()));
+        let sums: Vec<quarb_relational::FloatSum<'_>> = plan
+            .sums
+            .iter()
+            .map(|s| quarb_relational::FloatSum {
+                mean: s.mean,
+                table: &s.table,
+                column: &s.column,
+                column_sql: &s.column_sql,
+                order: s
+                    .order
+                    .iter()
+                    .map(|(t, n)| (t.as_str(), n.as_str()))
+                    .collect(),
+            })
+            .collect();
+        // what a door answers a plan, each as its text
+        let asked = |door: &quarb_duckdb::PlanDoor| {
+            format!(
+                "{:?}\n{:?}\n{:?}\n{:?}",
+                door.column_catalog(&tables).unwrap(),
+                door.column_catalog_asked(&tables, &numeric).unwrap(),
+                door.float_sum_forms(&sums).unwrap(),
+                door.raw_query(&plan.sql, &order_of(&plan), join)
+                    .map_err(|e| e.to_string()),
+            )
+        };
+        let own = asked(&quarb_duckdb::PlanDoor::open(&path).unwrap());
+        assert_eq!(asked(&adapter.door().unwrap()), own, "{q}");
+    }
+    let door = adapter.door().unwrap();
+    let own = quarb_duckdb::PlanDoor::open(&path).unwrap();
+    for table in ["codes", "items", "nosuch"] {
+        assert_eq!(
+            door.columns_listed(table).unwrap(),
+            own.columns_listed(table).unwrap(),
+            "{table}"
+        );
+        // (the database asked itself lists what both catalogs list)
+        assert_eq!(
+            door.columns_now(table).unwrap(),
+            own.columns_listed(table).unwrap(),
+            "{table}"
+        );
+        assert_eq!(
+            door.top_rows_key(table, Some("x")).unwrap(),
+            own.top_rows_key(table, Some("x")).unwrap(),
+            "{table}"
+        );
+    }
+    drop((door, own, adapter));
     let _ = std::fs::remove_dir_all(&dir);
 }

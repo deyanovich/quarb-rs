@@ -6,7 +6,7 @@ use super::*;
 use std::collections::HashMap;
 
 /// The node's name-path from the adapter's root: `/teams/1/members/1`.
-pub fn name_path<A: AstAdapter + ?Sized>(adapter: &A, node: NodeId) -> String {
+pub fn name_path<A: ArborAdapter + ?Sized>(adapter: &A, node: NodeId) -> String {
     let mut parts = Vec::new();
     let mut cur = Some(node);
     while let Some(n) = cur {
@@ -24,14 +24,17 @@ pub fn name_path<A: AstAdapter + ?Sized>(adapter: &A, node: NodeId) -> String {
 
 /// The repeats among the children of the parents asked about, kept
 /// by a layer that answers many paths over one adapter (a composing
-/// layer, an export): for a child whose name another child of its
-/// parent shares, its ordinal among the children of that name,
-/// counted from one in document order. A child alone of its name is
-/// not held. One listing a parent, however many of its children are
-/// asked for.
-#[derive(Default)]
+/// layer, an export) and by an adapter over a document it holds in
+/// memory, whose nodes are printed many at a time: for a child whose
+/// name another child of its parent shares, its ordinal among the
+/// children of that name, counted from one in document order. A
+/// child alone of its name is not held. One listing a parent,
+/// however many of its children are asked for. (Asked with none
+/// held, [`locator_path`] lists the parent for every node: the
+/// 20,000 functions of one source file printed in 73 seconds.)
+#[derive(Default, Debug)]
 pub struct SiblingOrdinals {
-    by_parent: std::cell::RefCell<HashMap<NodeId, std::rc::Rc<HashMap<NodeId, u32>>>>,
+    by_parent: std::cell::RefCell<HashMap<NodeId, std::sync::Arc<HashMap<NodeId, u32>>>>,
 }
 
 impl SiblingOrdinals {
@@ -41,22 +44,22 @@ impl SiblingOrdinals {
         self.by_parent.borrow_mut().clear();
     }
 
-    fn of<A: AstAdapter + ?Sized>(
+    fn of<A: ArborAdapter + ?Sized>(
         &self,
         adapter: &A,
         parent: NodeId,
-    ) -> std::rc::Rc<HashMap<NodeId, u32>> {
+    ) -> std::sync::Arc<HashMap<NodeId, u32>> {
         if let Some(held) = self.by_parent.borrow().get(&parent) {
             return held.clone();
         }
-        let made = std::rc::Rc::new(repeats_under(adapter, parent));
+        let made = std::sync::Arc::new(repeats_under(adapter, parent));
         self.by_parent.borrow_mut().insert(parent, made.clone());
         made
     }
 }
 
 /// The ordinals of the children of `parent` whose names repeat.
-fn repeats_under<A: AstAdapter + ?Sized>(adapter: &A, parent: NodeId) -> HashMap<NodeId, u32> {
+fn repeats_under<A: ArborAdapter + ?Sized>(adapter: &A, parent: NodeId) -> HashMap<NodeId, u32> {
     let mut by_name: HashMap<String, Vec<NodeId>> = HashMap::new();
     for child in adapter.children(parent) {
         if let Some(name) = adapter.name(child) {
@@ -80,13 +83,13 @@ fn repeats_under<A: AstAdapter + ?Sized>(adapter: &A, parent: NodeId) -> HashMap
 /// typed again as a query it finds that node and no other.
 ///
 /// The siblings are listed only where the adapter says its arbor may
-/// be walked ([`AstAdapter::walks_for_references`]: a document held
+/// be walked ([`ArborAdapter::walks_for_references`]: a document held
 /// in memory) or that it holds them already
-/// ([`AstAdapter::siblings_held`]: a topic's messages, whose keys
+/// ([`ArborAdapter::siblings_held`]: a topic's messages, whose keys
 /// repeat). A store's rows and a directory's files are named by
 /// their keys and their file names, which do not repeat, and to list
 /// a table for one row's path would read the table.
-pub fn locator_path<A: AstAdapter + ?Sized>(adapter: &A, node: NodeId) -> String {
+pub fn locator_path<A: ArborAdapter + ?Sized>(adapter: &A, node: NodeId) -> String {
     // (inside a run, what the run learnt of this adapter's siblings:
     // the paths of a file's rows list the file once)
     let at = std::ptr::from_ref(adapter).cast::<u8>() as usize;
@@ -98,7 +101,7 @@ pub fn locator_path<A: AstAdapter + ?Sized>(adapter: &A, node: NodeId) -> String
 
 /// [`locator_path`] for a layer that answers many: what `held`
 /// learnt of a parent's children it does not ask again.
-pub fn locator_path_held<A: AstAdapter + ?Sized>(
+pub fn locator_path_held<A: ArborAdapter + ?Sized>(
     adapter: &A,
     node: NodeId,
     held: &SiblingOrdinals,
@@ -130,7 +133,7 @@ pub fn locator_path_held<A: AstAdapter + ?Sized>(
 /// common ancestor that a value's entry for many names (spec:
 /// Provenance of a Value). `None` where the two have no node above
 /// both, and for a chain of parents longer than any arbor's.
-pub fn common_ancestor<A: AstAdapter + ?Sized>(
+pub fn common_ancestor<A: ArborAdapter + ?Sized>(
     adapter: &A,
     a: NodeId,
     b: NodeId,
@@ -294,7 +297,7 @@ pub(crate) fn absolute_identity(reference: &str, base: Option<&str>) -> String {
 /// and the walk went on past it to the directory's root: a link written
 /// in a page of a subdirectory was resolved against the directory, so
 /// `searching.html` beside `guide/reading.html` was not found.
-pub(crate) fn identity_of(adapter: &impl AstAdapter, from: NodeId) -> Option<String> {
+pub(crate) fn identity_of(adapter: &impl ArborAdapter, from: NodeId) -> Option<String> {
     let mut document = from;
     loop {
         let p = adapter.provenance(document);
@@ -346,7 +349,7 @@ pub(crate) fn identity_of(adapter: &impl AstAdapter, from: NodeId) -> Option<Str
 /// for the run's record of unresolved references — or nothing,
 /// for a relative reference with no tree to be relative to.
 pub(crate) fn find_tree(
-    adapter: &impl AstAdapter,
+    adapter: &impl ArborAdapter,
     document: &str,
     from: NodeId,
     trace: &Trace,

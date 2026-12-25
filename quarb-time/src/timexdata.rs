@@ -47,6 +47,7 @@ pub fn lang(code: &str) -> Option<&'static Lang> {
         "fr" => &FR,
         "es" => &ES,
         "it" => &IT,
+        "hr" => &HR,
         "pt" => &PT,
         "tr" => &TR,
         "ar" => &AR,
@@ -1170,6 +1171,405 @@ static IT: Lang = Lang {
         r("di recente|recentemente|un tempo", Vague),
         r("(il |la )?{W}", Vague),
         r("per {a} {u}", Dur),
+        r("{n} {u}", Dur),
+    ],
+};
+
+// ---------------------------------------------------------------- Croatian
+
+// The words the Unicode CLDR holds for `hr` are taken from it: the
+// relative terms and the patterns `za {0} …`, `prije {0} …` of its
+// date fields, the number words of its spellout rules, the unit
+// names in their one, few and other forms, the day periods. The case
+// forms and the idioms it does not hold are standard Croatian.
+
+fn hr_numerals() -> Numerals {
+    // One and two agree with the unit in gender and case; three and
+    // four have a genitive. No time unit is neuter, so `jedno` is
+    // left out.
+    let ones = [
+        "jedan/jedna/jednu/jednog/jednoga/jedne",
+        "dva/dvije/dvaju/dviju",
+        "tri/triju",
+        "četiri/četiriju",
+        "pet",
+        "šest",
+        "sedam",
+        "osam",
+        "devet",
+    ];
+    let mut simple = run(1, &ones);
+    simple.extend(run(
+        10,
+        &[
+            "deset",
+            "jedanaest",
+            "dvanaest",
+            "trinaest",
+            "četrnaest",
+            "petnaest",
+            "šesnaest",
+            "sedamnaest",
+            "osamnaest",
+            "devetnaest",
+        ],
+    ));
+    for (n, t) in [
+        (20, "dvadeset"),
+        (30, "trideset"),
+        (40, "četrdeset"),
+        (50, "pedeset"),
+        (60, "šezdeset"),
+        (70, "sedamdeset"),
+        (80, "osamdeset"),
+        (90, "devedeset"),
+    ] {
+        simple.push((t.to_string(), n));
+        // `dvadeset i tri`, and the same without the conjunction.
+        for (i, forms) in ones.iter().enumerate() {
+            for o in forms.split('/') {
+                simple.push((format!("{t} i {o}"), n + i as u32 + 1));
+                simple.push((format!("{t} {o}"), n + i as u32 + 1));
+            }
+        }
+    }
+    simple.extend(words(&[("sto", 100), ("stotinu", 100)]));
+    Numerals {
+        simple,
+        ..Numerals::default()
+    }
+}
+
+static HR: Lang = Lang {
+    spaced: true,
+    // `svi` (May) is the word for all.
+    abbr: false,
+    units: [
+        &["sekunda", "sekundu", "sekunde", "sekundi"],
+        &["minuta", "minutu", "minute"],
+        &["sat", "sata", "sati"],
+        &["dan", "dana"],
+        &["tjedan", "tjedna", "tjedana"],
+        &["mjesec", "mjeseca", "mjeseci"],
+        &["godina", "godinu", "godine"],
+    ],
+    // The locative a month takes after `u`, the accusative of the
+    // one feminine month, the short genitive of November.
+    months: &[
+        (1, "siječnju"),
+        (2, "veljači"),
+        (2, "veljaču"),
+        (3, "ožujku"),
+        (4, "travnju"),
+        (5, "svibnju"),
+        (6, "lipnju"),
+        (7, "srpnju"),
+        (8, "kolovozu"),
+        (9, "rujnu"),
+        (10, "listopadu"),
+        (11, "studenom"),
+        (11, "studenome"),
+        (11, "studenog"),
+        (12, "prosincu"),
+    ],
+    // The accusative (`u srijedu`) and the genitive (`prošlog
+    // petka`).
+    weekdays: &[
+        (0, "ponedjeljka"),
+        (1, "utorka"),
+        (2, "srijedu"),
+        (2, "srijede"),
+        (3, "četvrtka"),
+        (4, "petka"),
+        (5, "subotu"),
+        (5, "subote"),
+        (6, "nedjelju"),
+        (6, "nedjelje"),
+    ],
+    ordinal: "\\.?",
+    numerals: hr_numerals,
+    above: &[
+        "dvjesto",
+        "dvjesta",
+        "tristo",
+        "trista",
+        "četiristo",
+        "petsto",
+        "šeststo",
+        "sedamsto",
+        "osamsto",
+        "devetsto",
+        "stotine",
+        "stotina",
+        "tisuću",
+        "tisuće",
+        "tisuća",
+        "milijun",
+        "milijuna",
+        "sto i",
+        "stotinu i",
+        "dvjesto i",
+        "dvjesta i",
+        "tristo i",
+        "trista i",
+        "četiristo i",
+        "petsto i",
+        "šeststo i",
+        "sedamsto i",
+        "osamsto i",
+        "devetsto i",
+        "stotine i",
+        "stotina i",
+        "tisuću i",
+        "tisuće i",
+        "tisuća i",
+    ],
+    hour_ordinals: &[],
+    // `prije podne` in two words is no part: `dva sata prije podne`
+    // is two hours before noon.
+    parts: &[
+        ("ujutro", Part::Am),
+        ("prijepodne", Part::Am),
+        ("popodne", Part::Pm),
+        ("poslijepodne", Part::Pm),
+        ("poslije podne", Part::Pm),
+        ("navečer", Part::Pm),
+        ("uvečer", Part::Pm),
+        ("noću", Part::Night),
+    ],
+    rules: &[
+        // A day and a year are written with the ordinal's point
+        // (`6. listopada 1899.`); the year's point stays with the
+        // sentence.
+        r("(u )?{W},? {d} {M}( {y}(\\.? godine)?)?", Date),
+        r("{d} {M} {y}(\\.? godine)?", Date),
+        r("{d} {M}", Date),
+        r("(u |od |do )?{M} {y}(\\.? godine)?", Date),
+        // A year is one by its word: a bare number of four digits
+        // is as often a quantity.
+        r(
+            "(u |od |do )?{y}(\\.? (godine|godini|godinu)|\\. (god|g))",
+            Date,
+        ),
+        r("(godine|u godini) {y}", Date),
+        r("u {M}", Date),
+        // The day alone, where the words say it is a day of the
+        // month.
+        r("{dd}\\. (u mjesecu|ovog mjeseca|ovoga mjeseca)", Date),
+        // `u` is taken with the date, so that `u 6.10.1899.` is not
+        // the time 6.10.
+        r("(u )?{dd}\\.\\s*{mm}\\.\\s*{y}", Date),
+        r("(u )?{t}( sati|\\s*h)?( {p})?", Clock(0)),
+        // `u 18.30`, `18.30 sati`: the point as the separator, read
+        // only after `u` or before the hour's word (a bare `18.30`
+        // is a number).
+        r(
+            "u (?P<h>[01]?[0-9]|2[0-3])\\.(?P<m>[0-5][0-9])( sati|\\s*h)?( {p})?",
+            Clock(0),
+        ),
+        r(
+            "(?P<h>[01]?[0-9]|2[0-3])\\.(?P<m>[0-5][0-9])( sati|\\s*h)( {p})?",
+            Clock(0),
+        ),
+        // The minutes beside the hour, where the word `minuta` says
+        // what the count is: a number, `do`, a number is as often a
+        // range (`pet do osam dana`), and after `od` it is one.
+        r(
+            "u {H} (sat|sata|sati) i {n} (minuta|minute|minutu)( {p})?",
+            ClockMin(1),
+        ),
+        rn(
+            "{n} (minuta|minute|minutu) (do|prije) {H}( sat| sata| sati)?( {p})?",
+            ClockMin(-1),
+            &["od"],
+        ),
+        r(
+            "{n} (minuta|minute|minutu) (poslije|nakon|iza) {H}( sat| sata| sati)?( {p})?",
+            ClockMin(1),
+        ),
+        r(
+            "{n} (minuta|minute|minutu) (do|prije) ponoći",
+            ClockAt(0, -1),
+        ),
+        r(
+            "{n} (minuta|minute|minutu) (poslije|nakon|iza) ponoći",
+            ClockAt(0, 1),
+        ),
+        r(
+            "{n} (minuta|minute|minutu) (do|prije) (podne|podneva)",
+            ClockAt(12, -1),
+        ),
+        r(
+            "{n} (minuta|minute|minutu) (poslije|nakon|iza) (podne|podneva)",
+            ClockAt(12, 1),
+        ),
+        // `pola osam` is half past seven: the hour named is the one
+        // coming.
+        r("(u )?pola {H}( sat| sata| sati)?( {p})?", Clock(-30)),
+        r("(u )?četvrt do {H}( sat| sata| sati)?( {p})?", Clock(-15)),
+        // `u osam i pol`, unless a unit follows: `u dva i pol
+        // mjeseca` is a span.
+        rb(
+            "u {H} i pol( sat| sata| sati)?( {p})?",
+            Clock(30),
+            &[
+                "sekunde", "sekundi", "minute", "minuta", "dana", "tjedna", "tjedana", "mjeseca",
+                "mjeseci", "godine", "godina", "puta", "posto",
+            ],
+        ),
+        rb(
+            "u {H} i četvrt( sat| sata| sati)?( {p})?",
+            Clock(15),
+            &[
+                "sekunde", "sekundi", "minute", "minuta", "dana", "tjedna", "tjedana", "mjeseca",
+                "mjeseci", "godine", "godina", "puta", "posto",
+            ],
+        ),
+        r("u {H} (sat|sata|sati)( {p})?", Clock(0)),
+        r("u {Hd}\\s*h( {p})?", Clock(0)),
+        r("{H} (sat|sata|sati) {p}", Clock(0)),
+        r("(u )?{H} {p}", Clock(0)),
+        hour("(u )?(podne|podneva)", "T12"),
+        hour("(u |o )?(ponoć|ponoći)", "T00"),
+        rel("prekosutra|preksutra", "+P2D"),
+        rel("prekjučer|preksinoć", "-P2D"),
+        rel(
+            "(sljedećeg|sljedećega|idućeg|idućega) dana|(sljedeći|idući) dan|sutradan|sutra",
+            "+P1D",
+        ),
+        rel(
+            "(sljedećeg|sljedećega|idućeg|idućega) jutra|(sljedeće|iduće) (jutro|večeri|noći)|(sljedeću|iduću) (večer|noć)",
+            "+P1D",
+        ),
+        rel("jučer|(prethodnog|prethodnoga) dana|prethodni dan", "-P1D"),
+        rel("sinoć|(prošle|prethodne) (noći|večeri)", "-P1D"),
+        rel("danas|(istog|istoga) dana|isti dan", "+P0D"),
+        rel(
+            "(sljedeći|idući) tjedan|(sljedećeg|sljedećega|idućeg|idućega) tjedna",
+            "+P1W",
+        ),
+        rel(
+            "(prošli|protekli) tjedan|(prošlog|prošloga|proteklog|protekloga) tjedna",
+            "-P1W",
+        ),
+        rel(
+            "(sljedeći|idući) mjesec|(sljedećeg|sljedećega|idućeg|idućega) mjeseca",
+            "+P1M",
+        ),
+        rel(
+            "(prošli|protekli) mjesec|(prošlog|prošloga|proteklog|protekloga) mjeseca",
+            "-P1M",
+        ),
+        rel("(sljedeće|iduće) godine|dogodine", "+P1Y"),
+        rel("(prošle|protekle) godine|lani", "-P1Y"),
+        rel("preklani", "-P2Y"),
+        r("(za|nakon|poslije) {n} {u}", Rel(1)),
+        r(
+            "{n} {u} (kasnije|poslije toga|poslije|potom|nakon toga)",
+            Rel(1),
+        ),
+        // A bare unit is one, in the accusative the phrase governs
+        // (`za tjedan`, `dan kasnije`), with the `dana` or `vremena`
+        // that often stands beside it (`za godinu dana`, `sat
+        // vremena kasnije`); `pola sata kasnije` is not an hour.
+        // `za mjesec svibanj` names the month, and `svaki dan prije
+        // posla` no day.
+        rb(
+            "za (?P<u>sekundu|minutu|sat|dan|tjedan|mjesec|godinu)( dana| vremena)?",
+            Rel(1),
+            &["{M}"],
+        ),
+        r(
+            "(nakon|poslije) (?P<u>sat|tjedan|tjedna|mjesec|mjeseca|godinu|godine) (dana|vremena)",
+            Rel(1),
+        ),
+        rn(
+            "(?P<u>sekundu|minutu|sat|dan|tjedan|mjesec|godinu)( dana| vremena)? (kasnije|poslije toga|poslije|potom|nakon toga)",
+            Rel(1),
+            &["svaki", "svaku"],
+        ),
+        r("prije {n} {u}", Rel(-1)),
+        r("{n} {u} (ranije|prije toga|prije)", Rel(-1)),
+        r(
+            "prije (?P<u>sekundu|minutu|sat|dan|tjedan|mjesec|godinu)( dana| vremena)?",
+            Rel(-1),
+        ),
+        rn(
+            "(?P<u>sekundu|minutu|sat|dan|tjedan|mjesec|godinu)( dana| vremena)? (ranije|prije toga|prije)",
+            Rel(-1),
+            &["svaki", "svaku"],
+        ),
+        r(
+            "(u )?(sljedeći|sljedeća|sljedeću|sljedećeg|sljedećega|sljedeće|idući|iduća|iduću|idućeg|idućega|iduće) {W}",
+            Weekday(1),
+        ),
+        r(
+            "(u )?(prošli|prošla|prošlu|prošlog|prošloga|prošle|protekli|protekla|proteklu|proteklog|protekloga|protekle) {W}",
+            Weekday(-1),
+        ),
+        r(
+            "(te|one) (večeri|noći|godine|zime|jeseni)|(tog|toga|onog|onoga) (dana|jutra|popodneva|trenutka|časa|tjedna|mjeseca|ljeta|proljeća)",
+            Vague,
+        ),
+        r(
+            "iste (večeri|noći|godine)|(istog|istoga) (jutra|popodneva|trenutka|časa|tjedna|mjeseca)",
+            Vague,
+        ),
+        r(
+            "u (to|isto) (vrijeme|doba)|u (tom|istom) (trenutku|času)",
+            Vague,
+        ),
+        r(
+            "ovaj (tjedan|mjesec)|(ovog|ovoga) (tjedna|mjeseca)|ove godine",
+            Vague,
+        ),
+        r(
+            "(jednog|jednoga) (dana|jutra|popodneva|ljeta|proljeća)|jedne (večeri|noći|godine|zime|jeseni)",
+            Vague,
+        ),
+        r(
+            "(jednom|nekoć|nekad|nekada) davno|nekoć|nekad|nekada",
+            Vague,
+        ),
+        r(
+            "uskoro|ubrzo|nedavno|odavno|davno|maloprije|ovih dana|neki dan",
+            Vague,
+        ),
+        r(
+            "(nedugo|ubrzo|malo) (zatim|potom|kasnije|poslije|nakon toga|prije|ranije)",
+            Vague,
+        ),
+        // `koji dan` is a few days.
+        r(
+            "(za|nakon|poslije|prije) (koji|koju) (sekundu|minutu|sat|dan|tjedan|mjesec|godinu)",
+            Vague,
+        ),
+        r(
+            "(koji|koju) (sekundu|minutu|sat|dan|tjedan|mjesec|godinu) (kasnije|poslije|potom|nakon toga|ranije|prije)",
+            Vague,
+        ),
+        r("(za|nakon|poslije|prije) (nekoliko|par|mnogo) {u}", Vague),
+        r(
+            "(nekoliko|par|mnogo) {u}( (kasnije|poslije|potom|nakon toga|ranije|prije))?",
+            Vague,
+        ),
+        r(
+            "neko vrijeme (kasnije|poslije|potom|nakon toga)|(nakon|poslije) nekog vremena",
+            Vague,
+        ),
+        r(
+            "ujutro|prijepodne|prije podne|popodne|poslijepodne|poslije podne|navečer|uvečer|noću|jutros|večeras|noćas",
+            Vague,
+        ),
+        r("u zoru|u sumrak|predvečer", Vague),
+        r("(u )?{W}", Vague),
+        r("(tijekom|u roku od|kroz|na) {n} {u}", Dur),
+        r(
+            "tijekom (?P<u>sekunde|minute|sata|dana|tjedna|mjeseca|godine)",
+            Dur,
+        ),
+        // `godinu dana` is a year, `sat vremena` an hour.
+        r("(?P<u>sat|tjedan|mjesec|godinu|godina) (dana|vremena)", Dur),
         r("{n} {u}", Dur),
     ],
 };

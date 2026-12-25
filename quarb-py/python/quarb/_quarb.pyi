@@ -73,19 +73,22 @@ def run_file(query: str, path: str | os.PathLike[str]) -> list[str]:
     """Execute ``query`` against the file at ``path``, inferring
     the format from the extension; result lines as strings."""
 
-def open(path: str, descend: bool = False) -> Document:
+def open(path: str, graft: bool = False, no_graft: bool = False) -> Document:
     """Open path with the adapter its kind calls for (dirs, SQLite,
     kaiv, git:PATH, archives, XLSX, source code); text formats fall
-    back to load()."""
+    back to load(). ``graft=True`` grafts a directory's parseable
+    leaves as subtrees; ``no_graft=True`` holds every boundary
+    opaque."""
     ...
 
 def translate(source: str, lang: str) -> str:
     """Translate a jq / xpath / sql query into Quarb text."""
     ...
 
-def mount(paths: list[str], descend: bool = False) -> Document:
+def mount(paths: list[str], graft: bool = False, no_graft: bool = False) -> Document:
     """Mount several sources under one root so a single query joins
-    across them; a single path just opens."""
+    across them; a single path just opens. ``graft`` and ``no_graft``
+    as open() takes them."""
     ...
 
 def highlight(query: str) -> str:

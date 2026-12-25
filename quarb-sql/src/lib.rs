@@ -57,9 +57,11 @@
 
 mod export;
 pub use export::{
-    ColumnFact, ColumnTypes, Dialect, FloatSum, Partial, Pushdown, TextFold, export,
-    export_lenient, json_key_questions, partial_pushdown, partial_pushdown_explained,
-    partial_pushdown_keyed, pushdown, pushdown_explained,
+    ColumnFact, ColumnTypes, Dialect, FloatSum, HeadRows, Partial, Pushdown, RefUse, TableQuoting,
+    TextFold, TopRows, export, export_lenient, head_rows_where, json_key_questions,
+    json_text_question, partial_pushdown, partial_pushdown_explained, partial_pushdown_keyed,
+    partial_pushdown_resolving, partial_pushdown_under, pushdown, pushdown_explained,
+    pushdown_resolving, top_rows_pushdown, top_rows_where,
 };
 
 use quarb::diagnostic as d;
@@ -296,8 +298,55 @@ fn lex(input: &str) -> Result<Vec<Tok>, SqlError> {
             out.push(Tok::Str(s));
             continue;
         }
-        if c.is_ascii_digit() {
+        // A comment is no part of the statement: `-- …` to the end of
+        // its line, `/* … */`. (The first was "trailing SQL after the
+        // query ('-')" and the second "arithmetic (the '/'
+        // operator)": refusals of a statement that has neither. The
+        // review of 2026-12-17, bridges-sql B-M1.)
+        if c == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            let close = (i + 2..chars.len().saturating_sub(1))
+                .find(|&k| chars[k] == '*' && chars[k + 1] == '/')
+                .ok_or_else(|| SqlError::Syntax("unterminated comment".into()))?;
+            i = close + 2;
+            continue;
+        }
+        // A number as SQL writes one: digits, a fraction, an
+        // exponent, and a fraction that opens with its point (`.3`,
+        // written `0.3` for Quarb). An exponent and a leading point
+        // ended the number where they began, and the rest was
+        // "trailing SQL" or "expected a value".
+        let opens_fraction = c == '.'
+            && chars.get(i + 1).is_some_and(char::is_ascii_digit)
+            && !matches!(out.last(), Some(Tok::Word(_) | Tok::Num(_) | Tok::Sym(')')));
+        if c.is_ascii_digit() || opens_fraction {
+            // a literal in hexadecimal is a number to one dialect and
+            // bytes to another: refused by its name
+            if c == '0'
+                && matches!(chars.get(i + 1), Some('x' | 'X'))
+                && chars.get(i + 2).is_some_and(char::is_ascii_hexdigit)
+            {
+                let written: String = chars[i..]
+                    .iter()
+                    .take_while(|ch| ch.is_ascii_alphanumeric())
+                    .collect();
+                return Err(SqlError::NotTranslated(
+                    d::CONSTRUCT_NOT_TRANSLATED,
+                    format!(
+                        "a hexadecimal literal ('{written}'), which is a number in some \
+                         dialects and bytes in others"
+                    ),
+                ));
+            }
             let mut s = String::new();
+            if opens_fraction {
+                s.push('0');
+            }
             let mut dotted = false;
             while let Some(&ch) = chars.get(i) {
                 if ch.is_ascii_digit() || (ch == '.' && !dotted) {
@@ -306,6 +355,22 @@ fn lex(input: &str) -> Result<Vec<Tok>, SqlError> {
                     i += 1;
                 } else {
                     break;
+                }
+            }
+            // the exponent, where digits follow its letter and sign
+            if matches!(chars.get(i), Some('e' | 'E')) {
+                let signed = matches!(chars.get(i + 1), Some('+' | '-'));
+                let digits = i + 1 + usize::from(signed);
+                if chars.get(digits).is_some_and(char::is_ascii_digit) {
+                    s.push('e');
+                    if signed {
+                        s.push(chars[i + 1]);
+                    }
+                    i = digits;
+                    while let Some(&ch) = chars.get(i).filter(|ch| ch.is_ascii_digit()) {
+                        s.push(ch);
+                        i += 1;
+                    }
                 }
             }
             out.push(Tok::Num(s));
@@ -373,6 +438,20 @@ fn lex(input: &str) -> Result<Vec<Tok>, SqlError> {
 // ---------------------------------------------------------------
 // Parser / translator
 // ---------------------------------------------------------------
+
+/// A select item's alias: after `AS`, or written with no keyword
+/// (`SELECT id k FROM t`), which is the same alias. A word that
+/// follows an item is one unless it is `FROM`. (The bare form was
+/// "expected FROM".)
+fn select_alias(p: &mut Parser) -> Result<Option<String>, SqlError> {
+    if p.kw("AS") {
+        return p.ident().map(Some);
+    }
+    match p.peek() {
+        Some(Tok::Word(w)) if !w.eq_ignore_ascii_case("FROM") => p.ident().map(Some),
+        _ => Ok(None),
+    }
+}
 
 /// A column reference: optionally table-qualified.
 #[derive(Debug, Clone)]
@@ -567,6 +646,13 @@ impl Parser {
     /// CountCol) and its column, `None` for `(*)`.
     fn agg_call(&mut self, mut a: Agg) -> Result<(Agg, Option<ColRef>), SqlError> {
         self.pos += 1; // '('
+        // (`COUNT(DISTINCT n)` was "expected ')' after aggregate")
+        if matches!(self.peek(), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("DISTINCT")) {
+            return Err(SqlError::NotTranslated(
+                d::DISTINCT_NOT_TRANSLATED,
+                "DISTINCT inside an aggregate".into(),
+            ));
+        }
         let col = if self.sym('*') {
             None
         } else {
@@ -616,10 +702,37 @@ impl Parser {
                     format!("the {} predicate", w.to_ascii_uppercase()),
                 ));
             }
+            // the same predicates negated, `n NOT BETWEEN 3 AND 10`
+            // (it was "expected an operator, found 'NOT'")
+            Some(Tok::Word(w))
+                if w.eq_ignore_ascii_case("NOT")
+                    && matches!(self.toks.get(self.pos + 1), Some(Tok::Word(next))
+                        if [
+                            "BETWEEN", "ILIKE", "SIMILAR", "REGEXP", "RLIKE", "GLOB", "MATCH",
+                            "OVERLAPS",
+                        ]
+                        .contains(&next.to_ascii_uppercase().as_str())) =>
+            {
+                let Some(Tok::Word(next)) = self.toks.get(self.pos + 1) else {
+                    unreachable!("matched above")
+                };
+                return Err(SqlError::NotTranslated(
+                    d::CONSTRUCT_NOT_TRANSLATED,
+                    format!("the NOT {} predicate", next.to_ascii_uppercase()),
+                ));
+            }
             Some(Tok::Sym(c @ ('*' | '-'))) => {
                 return Err(SqlError::NotTranslated(
                     d::CONSTRUCT_NOT_TRANSLATED,
                     format!("arithmetic (the '{c}' operator)"),
+                ));
+            }
+            // `(n, g) = (10, 'a')` (it was "expected an operator,
+            // found ','")
+            Some(Tok::Sym(',')) => {
+                return Err(SqlError::NotTranslated(
+                    d::CONSTRUCT_NOT_TRANSLATED,
+                    "a row value, '(a, b)', in a comparison".into(),
                 ));
             }
             Some(Tok::Sym('(')) => {
@@ -827,7 +940,12 @@ fn quarb_key(name: &str) -> Result<String, SqlError> {
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
         && !name.starts_with('.')
-        && !matches!(name, "and" | "or" | "not");
+        && !matches!(name, "and" | "or" | "not")
+        // (and a bare step spells it, which the parser is asked, as
+        // the other translators' writer asks: `"a--b"` was written
+        // bare, an edge step, and `"_"` a query that does not parse.
+        // The review of 2026-12-17, bridges-sql B-N1.)
+        && (name.chars().all(char::is_alphanumeric) || quarb::bare_step_spells(name));
     if bare {
         return Ok(name.to_string());
     }
@@ -1282,7 +1400,7 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
             {
                 p.pos += 1; // the name
                 let (a, col) = p.agg_call(a)?;
-                let alias = p.kw("AS").then(|| p.ident()).transpose()?;
+                let alias = select_alias(&mut p)?;
                 items.push(SelectItem::Agg(a, col, alias));
             } else if matches!(p.toks.get(p.pos + 1), Some(Tok::Sym('('))) {
                 // a call that is no aggregate: SQL, with no
@@ -1293,7 +1411,7 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
                 ));
             } else {
                 let col = p.col_ref()?;
-                let alias = p.kw("AS").then(|| p.ident()).transpose()?;
+                let alias = select_alias(&mut p)?;
                 items.push(SelectItem::Col(col, alias));
             }
         } else {
@@ -1439,10 +1557,15 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
         })
         .transpose()?;
     if let Some(t) = p.peek() {
-        return Err(SqlError::NotTranslated(
-            d::CONSTRUCT_NOT_TRANSLATED,
-            format!("trailing SQL after the query ('{}')", t.written()),
-        ));
+        // what stands there, by its name where it has one
+        let what = match t {
+            Tok::Sym(',') if order_by.is_some() && limit.is_none() => {
+                "an ORDER BY of more than one key".to_string()
+            }
+            Tok::Sym(c @ ('-' | '*')) => format!("arithmetic (the '{c}' operator)"),
+            _ => format!("trailing SQL after the query ('{}')", t.written()),
+        };
+        return Err(SqlError::NotTranslated(d::CONSTRUCT_NOT_TRANSLATED, what));
     }
     if order_by.is_some() {
         notes.push(

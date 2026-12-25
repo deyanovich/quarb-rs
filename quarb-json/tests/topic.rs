@@ -21,9 +21,14 @@ fn values(q: &str) -> Vec<String> {
 
 #[test]
 fn the_topic_reaches_a_path_operands_predicate() {
-    assert_eq!(values(r#"= "Rome" | (^//*[::city = $_]::country)"#), ["IT"]);
     assert_eq!(
-        values(r#"= "Paris Rome" | words | %(form = $_; country = (^//*[::city = $_]::country))"#),
+        values(r#"^ | "Rome" | (^//*[::city = $_]::country)"#),
+        ["IT"]
+    );
+    assert_eq!(
+        values(
+            r#"^ | "Paris Rome" | words | %(form = $_; country = (^//*[::city = $_]::country))"#
+        ),
         [
             r#"%(form = "Paris"; country = "FR")"#,
             r#"%(form = "Rome"; country = "IT")"#
@@ -31,7 +36,7 @@ fn the_topic_reaches_a_path_operands_predicate() {
     );
     // Nothing matches: null, as any missing value.
     assert_eq!(
-        values(r#"= "Oslo" | %(country = (^//*[::city = $_]::country))"#),
+        values(r#"^ | "Oslo" | %(country = (^//*[::city = $_]::country))"#),
         [r#"%(country = null)"#]
     );
 }

@@ -353,21 +353,126 @@ pub(crate) fn parameter_head<'a>(
 }
 
 /// Whether a word so far is the head of a quantity literal: digits
-/// (a decimal point allowed), an underscore, and a unit's first
-/// character.
+/// (a decimal point allowed, and groups, `1_000`), an underscore,
+/// and a unit's first character.
+///
+/// The underscore that opens the unit is the first that no digit
+/// follows: one before a digit groups the magnitude's digits (spec:
+/// the quantity literal, "a digit run followed by `_` and a letter
+/// opens it, an underscore before a digit grouping digits as
+/// before"). (The first underscore of the word was taken for the
+/// opener, so `1_000_km` was no quantity and read as a text: `=
+/// 1_000_km + 1_km` was null with no word. Fix F42 of the review of
+/// 2026-12-17.)
+///
+/// A unit that only divides opens with a digit, the `1` of `1/h`
+/// (the user's ruling of 2026-12-21, L89): there the opener is the
+/// underscore that `1/` and a unit's first character follow,
+/// `5_1/h`, `1_000_1/h`. The lexer makes such a word where a value
+/// may stand ([`lex_name`]); in a path `5_1` is a step's name and
+/// the slash the next step.
 pub(crate) fn is_quantity_head(text: &str) -> bool {
-    let Some((mag, unit)) = text.split_once('_') else {
+    let Some(at) = unit_opener(text) else {
         return false;
     };
+    let (mag, unit) = (&text[..at], &text[at + 1..]);
     // a signed literal is a quantity, as `-1` is a number
     let mag = mag.strip_prefix(['-', '+']).unwrap_or(mag);
     !mag.is_empty()
-        && mag.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && !mag.starts_with('_')
+        && mag
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == '_')
         && mag.chars().any(|c| c.is_ascii_digit())
-        && unit
+        // (a group stands between two digits)
+        && !mag.contains("._")
+        && !mag.contains("__")
+        && (unit
             .chars()
             .next()
             .is_some_and(crate::value::quantity::is_name_char)
+            || crate::value::quantity::only_divides(unit))
+}
+
+/// Where the underscore that opens a quantity literal's unit stands
+/// in `text`: the first that no digit follows, or that the `1/` of a
+/// unit that only divides follows.
+fn unit_opener(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    (0..bytes.len()).find(|&k| {
+        bytes[k] == b'_'
+            && (!bytes.get(k + 1).is_some_and(u8::is_ascii_digit)
+                || crate::value::quantity::only_divides(&text[k + 1..]))
+    })
+}
+
+/// Whether the characters at `j`, a slash first, go on a word that
+/// ends in `_1` as the unit that only divides, `/h`, `/m^2`, `/m/s`:
+/// the whole of the unit's run is divisions by names with their
+/// powers ([`only_divides`]), so `5_1/m*s`, `5_1/2` and `5_1/h/2`
+/// are no such literal and stay what they were.
+///
+/// [`only_divides`]: crate::value::quantity::only_divides
+fn divides_only_at(chars: &[char], j: usize) -> bool {
+    let unit_char = |c: char| {
+        crate::value::quantity::is_name_char(c)
+            || c.is_ascii_digit()
+            || matches!(c, '*' | '/' | '^')
+    };
+    let run: String = chars
+        .get(j..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|c| unit_char(**c))
+        .collect();
+    crate::value::quantity::only_divides(&format!("1{run}"))
+}
+
+/// Whether the word that comes next is a step's name: it follows a
+/// navigation operator, a `>` or a `<` counting where it is glued to
+/// the word (spaced, the two compare).
+fn names_a_step(tokens: &[Token]) -> bool {
+    after_axis(tokens)
+        && !matches!(
+            tokens.last(),
+            Some(Token::Gt { spaced: true, .. } | Token::Lt { spaced: true, .. })
+        )
+}
+
+/// A quantity literal's text with the groups of its magnitude taken
+/// out: `1_000_km` is `1000_km`, `12_345.5_kg` is `12345.5_kg` and
+/// the glued `1_000km` is `1000km`, so each is read, and printed, as
+/// the number it writes. `None` where the leading number has no
+/// group.
+pub(crate) fn ungrouped(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let digit_at = |n: usize| chars.get(n).is_some_and(char::is_ascii_digit);
+    // (the underscore before the `1/` of a unit that only divides
+    // stands between two digits and groups none: `5_1/h` is five per
+    // hour. Every character before it is of one byte, so the index
+    // is the character's too.)
+    let opener = unit_opener(text);
+    let mut out = String::with_capacity(text.len());
+    let mut k = 0;
+    if matches!(chars.first(), Some('-' | '+')) {
+        out.push(chars[0]);
+        k = 1;
+    }
+    let mut groups = false;
+    while let Some(&c) = chars.get(k) {
+        if c.is_ascii_digit() || (c == '.' && digit_at(k + 1)) {
+            out.push(c);
+        } else if c == '_' && k > 0 && digit_at(k - 1) && digit_at(k + 1) && opener != Some(k) {
+            groups = true;
+        } else {
+            break;
+        }
+        k += 1;
+    }
+    groups.then(|| {
+        out.extend(&chars[k..]);
+        out
+    })
 }
 
 /// Where a windowed read stands, for the refusal of one written
@@ -383,6 +488,64 @@ pub(crate) const WINDOWED_READ_PLACES: &str = "a windowed read stands on a read 
 /// back.
 pub(crate) fn is_name_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '*' | '+' | '·')
+}
+
+/// A regula's name where a READ writes it after its dot: `$.name`,
+/// `X:.name` and `:.name`, `${.name}` in a string's braces and a
+/// quarq's. One home for what the readers each spelled by hand, and
+/// spelled apart (the review of 2026-12-17, syntax R2: the private
+/// sigil was unknown to the braces, B2, and the middle dot of a
+/// fresh name to every read, B9, so an expansion's own print did not
+/// read back).
+///
+/// - The name OPENS with a letter or an underscore, or with the
+///   private sigil and a letter (`.&t`, the user's ruling of
+///   2026-11-25): [`opens_regula_name`].
+/// - It GOES ON over letters, digits and underscores, and over the
+///   middle dot that joins a fresh name's number (`t·1`, what an
+///   expansion prints): [`is_regula_name_char`].
+/// - A HYPHEN is the place's to say, since it is also the minus.
+///   After `$.` the lexer has taken the name whole, hyphens and all
+///   (`$.mean-age`), and [`is_regula_name`] judges that word. After
+///   `:.` the name ends at a hyphen, as it did (`x:.a-1` subtracts).
+///   A string's bare `$.name` ([`bare_expansion`]) is narrower by
+///   its own rule: a hyphen counts only between two word characters
+///   and the middle dot is punctuation (`"$.a·$.b"`), so the printer
+///   writes a fresh name in braces, `${.t·1}`, which the braces read
+///   here.
+///
+/// A fold's selector (`@|{.name}`) keeps its own test in the parser:
+/// whether it takes a private regula is asked of the user (IM51).
+pub(crate) fn is_regula_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '·'
+}
+
+/// Whether a regula's name opens at `first`, the character after the
+/// read's dot, `second` the one after it: a letter or an underscore,
+/// or the private sigil before a letter. See
+/// [`is_regula_name_char`].
+pub(crate) fn opens_regula_name(first: Option<char>, second: Option<char>) -> bool {
+    match first {
+        Some('&') => second.is_some_and(char::is_alphabetic),
+        Some(c) => c.is_alphabetic() || c == '_',
+        None => false,
+    }
+}
+
+/// Whether `name` is a regula's name as the lexer hands it over from
+/// `$.name`: the private mark and a letter first, or a letter or an
+/// underscore, then name characters and hyphens. See
+/// [`is_regula_name_char`].
+pub(crate) fn is_regula_name(name: &str) -> bool {
+    let (private, bare) = match name.strip_prefix(crate::syntax::ast::PRIVATE) {
+        Some(bare) => (true, bare),
+        None => (false, name),
+    };
+    let mut chars = bare.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || (c == '_' && !private))
+        && chars.all(|c| is_regula_name_char(c) || c == '-')
 }
 
 /// Whether `text` is the date-and-time head of an ISO instant —
@@ -418,6 +581,10 @@ enum Opener {
     /// algebra (`&&`, `||`, a leading `!`): a bare `/…/` inside is
     /// a regex designator. A nested paren inherits it.
     NameAlgebra,
+    /// `(` directly after a navigation operator holding alternatives,
+    /// `/(a|b/c)`: a word that opens one is a step's name. A nested
+    /// paren inherits it.
+    Steps,
 }
 
 /// Whether a dash at this point is the edge accessor's own name —
@@ -605,7 +772,12 @@ impl Token {
             Token::Bang => spelled("!"),
             Token::Caret => spelled("^"),
             Token::RootOut => spelled("^\\"),
-            Token::Hash => spelled("#("),
+            // (the sigil as it stands in the query: it was spelled
+            // with the parenthesis of a table literal, so a `#` that
+            // opens none was quoted as text the query does not hold,
+            // "unexpected trailing input at '#('" for
+            // `::version#x`. Lang's finding of 2026-12-18, fix F47.)
+            Token::Hash => spelled("#"),
             Token::Dollar => spelled("$"),
             Token::ColonColon => spelled("::"),
             Token::ColonColonColon => spelled(":::"),
@@ -1284,6 +1456,7 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
 fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
     let chars: Vec<char> = input.chars().collect();
     let mut tokens = Vec::new();
+    let mut dollars = DollarNames::default();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut openers: Vec<Opener> = Vec::new();
     let mut i = 0;
@@ -1400,11 +1573,27 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
             // after its `(` or an operand separator (`map(s/, m$//)`,
             // `map(s/a/b/; --to=:::keys)`; 2026-11-09). `\/` escapes a
             // literal slash.
+            // And at the head of a field, after its name and `=`:
+            // "The head of each field and of each item is head
+            // position, as if the command there stood right after
+            // the pipe the constructor follows" (spec: The
+            // Structured Command). `%(b = s/a/A/)` was refused in the
+            // division's words, where `@(s/a/A/)` and `%(b =
+            // (s/a/A/))` answered, and the second prints as the
+            // first. (The review of 2026-12-17, syntax B11.)
             's' if at(i + 1) == Some('/')
-                && matches!(
+                && (matches!(
                     tokens.last(),
                     Some(Token::Pipe | Token::LParen | Token::Semi | Token::Comma)
-                ) =>
+                ) || matches!(
+                    tokens.as_slice(),
+                    [
+                        ..,
+                        Token::LParen | Token::Semi | Token::Comma,
+                        Token::Name { quoted: false, .. },
+                        Token::Eq
+                    ]
+                )) =>
             {
                 i = lex_subst(&chars, i, &mut tokens)?
             }
@@ -2196,7 +2385,7 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
                     '\'' => read_quoted(&chars, i + 3, '\'')?,
                     _ => {
                         let (parts, next) = read_interpolated(&chars, i + 3)?;
-                        let parts = settle_words(parts, &tokens, scope);
+                        let parts = settle_words(parts, &tokens, scope, &mut dollars);
                         match parts.as_slice() {
                             [] => (String::new(), next),
                             [InterpPart::Text(text)] => (text.clone(), next),
@@ -2326,7 +2515,7 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
                     j += 1;
                 }
                 let named = j;
-                while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                while j < chars.len() && is_regula_name_char(chars[j]) {
                     j += 1;
                 }
                 tokens.push(Token::Capsa(if private {
@@ -2358,7 +2547,7 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
                     i + 2
                 };
                 let mut j = named;
-                while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                while j < chars.len() && is_regula_name_char(chars[j]) {
                     j += 1;
                 }
                 tokens.push(Token::Capsa(if private {
@@ -2588,6 +2777,24 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
             '(' if !after_call_head(&tokens, glued)
                 && let Some((unit, next)) = paren_unit(&chars, i) =>
             {
+                // `(*)` was the rounded spelling of the retired
+                // `@*`, and is told as it was written: the pointer
+                // named `@*`, which the query never wrote where a
+                // step to the children was meant, `((*) @| count)`
+                // (lang's note of 2026-12-22).
+                if matches!(
+                    unit.as_slice(),
+                    [Token::At, Token::Name { text, .. }] if text == "*"
+                ) {
+                    return Err(QuarbError::lex(
+                        "'(*)' is retired, the rounded spelling of '@*': the context is \
+                         '@_' (the topics), '@@_' (the positions; '@@_::prop' maps over \
+                         them), '#.*' (the table of the value regulae) or '##.*' (of the \
+                         node regulae), and a step to the children is written '/*', \
+                         '(/* @| count)'",
+                    )
+                    .at(i));
+                }
                 tokens.extend(unit);
                 i = next;
             }
@@ -2711,17 +2918,37 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
             // (a command only: `sh` as a step's name, `/bin/sh(/b|/c)`,
             // and as a fragment's, `&sh($x)`, is a name like any
             // other; the review of 2026-11-10, syntax B12)
+            // A program named `sh` of a mounted environment,
+            // `u:sh("-c"; "wc -c")` under `u=exec:/usr/bin`, is that
+            // environment's command, as `u:wc("-c")` is: the rule saw
+            // no prefix and refused it as the retired call (M13 of
+            // lang's manual review). The retired call stays a lex
+            // error under `SYNTAX`, as every retired spelling is and
+            // as its two sugars are, the backtick command and the
+            // rounded `(;cmd)`.
             '(' if after_call_head(&tokens, glued)
                 && matches!(tokens.last(), Some(Token::Name { text, quoted: false, .. }) if text == "sh")
                 && !after_axis(&tokens[..tokens.len() - 1])
-                && !matches!(tokens.get(tokens.len().wrapping_sub(2)), Some(Token::Amp)) =>
+                && !matches!(
+                    tokens.get(tokens.len().wrapping_sub(2)),
+                    // (`&sh(`, a fragment's name; `u:sh(`, whose colon
+                    // is glued to the name on its right and lexes as
+                    // a field's)
+                    Some(Token::Amp | Token::Field | Token::Colon { spaced: false })
+                ) =>
             {
                 return Err(QuarbError::lex(
                     "the sh(cmd) command is retired: mount the shell, sh=shell:, and write sh:tr(a-z; A-Z)",
                 ));
             }
             '(' => {
-                openers.push(Opener::Paren);
+                // (the alternatives of a group after a navigation
+                // operator are steps, `/(a|b/c)`: the name lexer reads
+                // no value's word there)
+                let steps = names_a_step(&tokens)
+                    || (matches!(openers.last(), Some(Opener::Steps))
+                        && !after_call_head(&tokens, glued));
+                openers.push(if steps { Opener::Steps } else { Opener::Paren });
                 tokens.push(Token::LParen);
                 i += 1;
             }
@@ -2742,7 +2969,7 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
                             before: false,
                         });
                     }
-                    Some(Opener::Paren | Opener::NameAlgebra) => {
+                    Some(Opener::Paren | Opener::NameAlgebra | Opener::Steps) => {
                         openers.pop();
                         tokens.push(Token::RParen);
                     }
@@ -2960,7 +3187,7 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
             }
             '"' => {
                 let (parts, next) = read_interpolated(&chars, i + 1)?;
-                let parts = settle_words(parts, &tokens, scope);
+                let parts = settle_words(parts, &tokens, scope, &mut dollars);
                 match parts.as_slice() {
                     [] => tokens.push(Token::Name {
                         text: String::new(),
@@ -2983,7 +3210,28 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
             // spread), so only `..` directly before `/` is the step;
             // the name lexer breaks on the same shape.
             c if is_name_char(c) => {
-                i = lex_name(&chars, i, glued, &mut tokens)?;
+                // Whether the word stands where a value may, for the
+                // quantity literal whose unit opens with `1/`
+                // (`5_1/h`): after white space, or glued to an
+                // opening parenthesis or bracket or to a separator;
+                // never as a step's name, after a navigation operator
+                // or opening an alternative of its group, where
+                // `/2024_1/total` is two steps as it ever was.
+                let opens_alternative = match openers.last() {
+                    Some(Opener::NameAlgebra) => true,
+                    Some(Opener::Steps) => {
+                        matches!(tokens.last(), Some(Token::LParen | Token::Pipe))
+                    }
+                    _ => false,
+                };
+                let value_word = (!glued
+                    || matches!(
+                        tokens.last(),
+                        Some(Token::LParen | Token::LBracket | Token::Semi | Token::Comma)
+                    ))
+                    && !names_a_step(&tokens)
+                    && !opens_alternative;
+                i = lex_name(&chars, i, glued, value_word, &mut tokens)?;
                 // `.n*(body)` / `.n*(.x)(body)` — the rounded aggregate
                 // push's sigil, `*` for `@` (ruling 2026-11-04), read
                 // into the push name by the name lexer: split it off
@@ -3132,7 +3380,16 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
 }
 
 /// A name (or a number, an instant, a decimal-comma literal): the longest run of name characters, with the operators that end one (`->`, `--`, `-:`, `-;`, `../`, `*=`) and the dot and colon rules.
-fn lex_name(chars: &[char], mut i: usize, glued: bool, tokens: &mut Vec<Token>) -> Result<usize> {
+///
+/// `value_word`: the word stands where a value may and is no step's
+/// name, so a quantity literal may open its unit with `1/` (`5_1/h`).
+fn lex_name(
+    chars: &[char],
+    mut i: usize,
+    glued: bool,
+    value_word: bool,
+    tokens: &mut Vec<Token>,
+) -> Result<usize> {
     let at = |j: usize| chars.get(j).copied();
     let mut text = String::new();
     while let Some(ch) = at(i) {
@@ -3242,10 +3499,23 @@ fn lex_name(chars: &[char], mut i: usize, glued: bool, tokens: &mut Vec<Token>) 
     // `100_km/h` and `12_EUR/kg` are one token and a printed
     // quantity pastes back. `1_000` stays a number: the underscore
     // opens a unit only before a letter or a currency symbol.
+    //
+    // A unit that only divides opens with `1/`, `5_1/h`, the form a
+    // quotient prints (`4_m/s div 2_m` is `2_1/s`), so that it reads
+    // back (the user's ruling of 2026-12-21, L89: "agreed: 1(a)").
+    // The name so far ends in `_1` there, its underscore between two
+    // digits, and the slash that follows is the unit's own where the
+    // word stands as a value. (`= 5_1/h` was refused as a division
+    // written without its spaces.)
     let opens = is_quantity_head(&text)
         || (text.ends_with('_')
             && is_quantity_head(&format!("{text}x"))
-            && at(i).is_some_and(crate::value::quantity::is_name_char));
+            && at(i).is_some_and(crate::value::quantity::is_name_char))
+        || (value_word
+            && text
+                .strip_suffix("_1")
+                .is_some_and(|mag| is_quantity_head(&format!("{mag}_x")))
+            && divides_only_at(chars, i));
     if opens {
         while let Some(ch) = at(i) {
             if crate::value::quantity::is_name_char(ch)
@@ -4008,24 +4278,57 @@ fn read_interpolated_until(
     Err(QuarbError::lex("unterminated quoted name (\"…)"))
 }
 
+/// The names written with a dollar among the tokens of one text,
+/// gathered as they come. The tokens of a text only grow, and a name
+/// after a dollar is never changed once pushed, so each token is read
+/// once. (Every string that holds a `$word` no header wrote, `$HOME`
+/// in a shell line, asked every token lexed so far again: 32,000 such
+/// strings in one definition took 5.4 s where the same without the
+/// dollar took 0.05 s. The review of 2026-12-17, syntax B7.)
+#[derive(Default)]
+struct DollarNames {
+    /// How many of the tokens have been read.
+    upto: usize,
+    names: std::collections::HashSet<String>,
+}
+
+impl DollarNames {
+    fn gather(&mut self, tokens: &[Token]) {
+        // (from the last token read, whose pair with the next was not
+        // there to see)
+        for pair in tokens[self.upto.saturating_sub(1)..].windows(2) {
+            if let [
+                Token::Dollar,
+                Token::Name {
+                    text,
+                    quoted: false,
+                    ..
+                },
+            ] = pair
+            {
+                self.names.insert(text.clone());
+            }
+        }
+        self.upto = tokens.len();
+    }
+}
+
 /// A string's parts with each `$word` settled as far as the lexer
 /// can: a word no header so far wrote with a dollar, nor the scope
 /// the caller lexes in holds, is the text it was written as, and
 /// the texts beside it are one text again. So a string without a
 /// parameter's name is the token it always was.
-fn settle_words(parts: Vec<InterpPart>, tokens: &[Token], scope: &[String]) -> Vec<InterpPart> {
+fn settle_words(
+    parts: Vec<InterpPart>,
+    tokens: &[Token],
+    scope: &[String],
+    dollars: &mut DollarNames,
+) -> Vec<InterpPart> {
     if !parts.iter().any(|p| matches!(p, InterpPart::Word(_))) {
         return parts;
     }
-    let written = |name: &str| {
-        scope.iter().any(|p| p == name)
-            || tokens.windows(2).any(|w| {
-                matches!(
-                    w,
-                    [Token::Dollar, Token::Name { text, quoted: false, .. }] if text == name
-                )
-            })
-    };
+    dollars.gather(tokens);
+    let written = |name: &str| scope.iter().any(|p| p == name) || dollars.names.contains(name);
     let mut out: Vec<InterpPart> = Vec::new();
     for part in parts {
         let part = match part {
@@ -4347,6 +4650,33 @@ mod subst_tests {
         assert!(toks.iter().all(|t| !matches!(t, Token::Subst { .. })));
     }
 
+    /// At the head of a field, after its name and `=`, as at the head
+    /// of an item.
+    #[test]
+    fn subst_lexes_at_a_fields_head() {
+        for query in [
+            "| %(b = s/a/A/)",
+            "| %(u = upper; b = s/a/A/g)",
+            "| @(s/a/A/)",
+        ] {
+            let toks = lex(query).unwrap();
+            assert!(
+                toks.iter()
+                    .any(|t| matches!(t, Token::Subst { pattern, .. } if pattern == "a")),
+                "{query}: {toks:?}"
+            );
+        }
+        // a comparison's `=` opens none, nor does the head's
+        for query in ["/*[::name = s/a/A/]", "= s/a/A/"] {
+            if let Ok(toks) = lex(query) {
+                assert!(
+                    toks.iter().all(|t| !matches!(t, Token::Subst { .. })),
+                    "{query}: {toks:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn subst_modifiers_come_from_gimsx() {
         let toks = lex("| s/a.b/x/gimsx").unwrap();
@@ -4541,6 +4871,12 @@ mod glued_operator_tests {
         ));
         // the environment command keeps its colon spelling
         assert!(lex("sh:tr(a-z; A-Z)").is_ok());
+        // and a program named `sh` of a mounted environment is its
+        // command: the prefix before it makes it no retired call
+        assert!(lex(r#"= "hello" | u:sh("-c"; "wc -c")"#).is_ok());
+        assert!(lex(r#"= "hello" | sh:sh("-c"; "wc -c")"#).is_ok());
+        // the retired call is a refusal, under its own code
+        assert_eq!(lex("= 1 | sh(echo hi)").unwrap_err().code(), "SYNTAX");
         // a comma glued to an option's `=` is its value
         for q in ["sh:cut(--delimiter=, --fields=5)", "sh:cut(-d=, -f=5)"] {
             let toks = lex(q).unwrap();
@@ -5510,5 +5846,96 @@ mod iso_instant_tests {
         );
         // A name that merely starts with digits keeps ending at ':'.
         assert!(lex("/entry[::k = 'a:b']").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod inverse_unit_tests {
+    use super::*;
+
+    /// The bare words of a query, in order.
+    fn words(src: &str) -> Vec<String> {
+        lex(src)
+            .unwrap()
+            .iter()
+            .filter_map(|t| match t {
+                Token::Name {
+                    text,
+                    quoted: false,
+                    ..
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A quantity literal's unit opens with `1/` where the unit only
+    /// divides (the user's ruling of 2026-12-21, L89 1(a)): one word
+    /// where a value stands.
+    #[test]
+    fn a_unit_that_only_divides_is_one_word_where_a_value_stands() {
+        assert_eq!(words("= 5_1/h"), ["5_1/h"]);
+        assert_eq!(words("5_1/h"), ["5_1/h"]);
+        assert_eq!(words("= 5_1/m^2 + 1_1/m/s"), ["5_1/m^2", "+", "1_1/m/s"]);
+        assert_eq!(words("= -5.5_1/h"), ["-5.5_1/h"]);
+        assert_eq!(words("= 1_000_1/h"), ["1_000_1/h"]);
+        assert_eq!(words("= 5_1/€"), ["5_1/€"]);
+        assert_eq!(words("= (5_1/h)"), ["5_1/h"]);
+        assert_eq!(
+            words("= @(5_1/h;2_1/h, 3_1/h)"),
+            ["5_1/h", "2_1/h", "3_1/h"]
+        );
+        assert_eq!(words("/x[5_1/h < ::r]"), ["x", "5_1/h", "r"]);
+        assert_eq!(words("/x[::r > 5_1/h]"), ["x", "r", "5_1/h"]);
+        assert_eq!(words("/x[::r < 5_1/h]"), ["x", "r", "5_1/h"]);
+        assert_eq!(words("/x | 5_1/h"), ["x", "5_1/h"]);
+        assert!(is_quantity_head("5_1/h"));
+        assert!(is_quantity_head("1_000_1/h"));
+        assert!(!is_quantity_head("5_1"));
+        assert!(!is_quantity_head("5_1/2"));
+        assert!(!is_quantity_head("5_1/m*s"));
+        // the opener groups no digits
+        assert_eq!(ungrouped("5_1/h"), None);
+        assert_eq!(ungrouped("1_000_1/h").as_deref(), Some("1000_1/h"));
+        assert_eq!(ungrouped("1_000_km").as_deref(), Some("1000_km"));
+    }
+
+    /// In a path the word is a step's name and the slash the next
+    /// step, as before; and what is no such unit is no such word.
+    #[test]
+    fn a_steps_name_keeps_its_slash() {
+        assert_eq!(words("/x/2024_1/total"), ["x", "2024_1", "total"]);
+        assert_eq!(words("//5_1/h"), ["5_1", "h"]);
+        assert_eq!(words("/x->5_1/h"), ["x", "5_1", "h"]);
+        assert_eq!(words("/x >5_1/h"), ["x", "5_1", "h"]);
+        assert_eq!(words("/x~5_1/h"), ["x", "5_1", "h"]);
+        assert_eq!(words("/x//!5_1/h"), ["x", "5_1", "h"]);
+        assert_eq!(words("/x[/5_1/h = 1]"), ["x", "5_1", "h", "1"]);
+        // the alternatives of a group after a navigation operator
+        assert_eq!(words("/x/(5_1/h|z)"), ["x", "5_1", "h", "z"]);
+        assert_eq!(words("/x/( z | 5_1/h )"), ["x", "z", "5_1", "h"]);
+        assert_eq!(
+            words("/x/(a/(5_1/h|c)|d)"),
+            ["x", "a", "5_1", "h", "c", "d"]
+        );
+        // a condition inside an alternative holds values
+        assert_eq!(
+            words("/x/(a[::r > 5_1/h]|5_1/h)"),
+            ["x", "a", "r", "5_1/h", "5_1", "h"]
+        );
+        // glued to a projection's colons it is a property's name
+        assert_eq!(words("/x::5_1/h"), ["x", "5_1", "h"]);
+        // no such unit: a product, a fraction, a number that goes on,
+        // a unit that goes on in a number
+        assert_eq!(words("= 5_1/m*s"), ["5_1", "m*s"]);
+        assert_eq!(words("= 5_1/2"), ["5_1", "2"]);
+        assert_eq!(words("= 5_10/h"), ["5_10", "h"]);
+        assert_eq!(words("= 5_1/h/2"), ["5_1", "h", "2"]);
+        assert_eq!(words("= x_1/h"), ["x_1", "h"]);
+        // a command's operand is the unit's text, as before
+        assert_eq!(words("= 2_Hz | unit(1/s)"), ["2_Hz", "unit", "1", "s"]);
+        // the literal that opens with a letter is one word in a path
+        // too, as before
+        assert_eq!(words("/x/5_km/h"), ["x", "5_km/h"]);
     }
 }

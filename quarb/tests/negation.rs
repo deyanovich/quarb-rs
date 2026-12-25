@@ -14,13 +14,13 @@
 //!
 //! Every answer and line here was taken from the engine's output.
 
-use quarb::{AstAdapter, NodeId, QueryResult, Value};
+use quarb::{ArborAdapter, NodeId, QueryResult, Value};
 
 /// `/people/*`: a name, an age that one of them lacks, and a flag
 /// one of them carries.
 struct People(Vec<Vec<(&'static str, Value)>>);
 
-impl AstAdapter for People {
+impl ArborAdapter for People {
     fn root(&self) -> NodeId {
         NodeId(0)
     }

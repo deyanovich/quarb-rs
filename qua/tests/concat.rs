@@ -46,10 +46,10 @@ fn a_list_concatenates_a_list_and_takes_anything_else_as_one_element() {
     // binary operand does; gathered, every value
     // a forking right operand forks the expression (draft 164)
     assert_eq!(
-        run("= @(0) ++ (/rows/*::x)").unwrap(),
+        run("^ | @(0) ++ (/rows/*::x)").unwrap(),
         vec!["@(0; 1)", "@(0; 3)", "@(0; 5)"]
     );
-    assert_eq!(one("= @(0) ++ @(/rows/*::x)"), "@(0; 1; 3; 5)");
+    assert_eq!(one("^ | @(0) ++ @(/rows/*::x)"), "@(0; 1; 3; 5)");
     // the operator sits at the additive level, left-associative
     assert_eq!(one("= @(1) ++ 2 * 3"), "@(1; 6)");
     assert_eq!(one("= @(1) ++ @(2) ++ 3"), "@(1; 2; 3)");
@@ -406,24 +406,24 @@ fn a_node_in_the_row_after_a_concatenation_is_its_record() {
         r#"%(n = 1; first = "Leo"; last = "Tolstoy"; m = 2)"#
     );
     assert!(
-        refuse(r#"= %(a = 1) ++ %(^/names/*[1]; first = "x")"#)
+        refuse(r#"^ | %(a = 1) ++ %(^/names/*[1]; first = "x")"#)
             .contains("'first' is named twice in the row")
     );
     // several nodes: lists aligned by node; no node: nothing
     assert_eq!(
-        one("= %(a = 1) ++ %(^/rows/*)"),
+        one("^ | %(a = 1) ++ %(^/rows/*)"),
         r#"%(a = 1; book = @("a"; "b"; "c"); x = @(1; 3; 5); y = @(2; 4; 6))"#
     );
-    assert_eq!(one("= %(a = 1) ++ %(^/none/*)"), "%(a = 1)");
+    assert_eq!(one("^ | %(a = 1) ++ %(^/none/*)"), "%(a = 1)");
     // a list on the left takes the record as one element
     assert_eq!(
-        one("= @(1) ++ %(^/names/*[1])"),
+        one("^ | @(1) ++ %(^/names/*[1])"),
         r#"@(1; %(first = "Leo"; last = "Tolstoy"))"#
     );
     // a table on the left takes a named row, the header growing by
     // the names it lacks
     assert_eq!(
-        one(r#"= #(@(first; n); %("x"; 1)) ++ %(^/names/*[1]) | @"#),
+        one(r#"^ | #(@(first; n); %("x"; 1)) ++ %(^/names/*[1]) | @"#),
         r#"@%(@(first; n; last); %("x"; 1; null); %("Leo"; null; "Tolstoy"))"#
     );
     // the positional row is what it was: its keys are the header's
@@ -433,14 +433,14 @@ fn a_node_in_the_row_after_a_concatenation_is_its_record() {
     );
     // and with a key a path is still its test
     assert_eq!(
-        one("= %(a = 1) ++ %(b = ^/names/*[1])"),
+        one("^ | %(a = 1) ++ %(b = ^/names/*[1])"),
         "%(a = 1; b = true)"
     );
     // a positional item beside a node is refused (0.71): it was laid
     // from the header's first column, over the node's own cell
     for q in [
-        r#"= #(@(first; n); %("x"; 1)) ++ %(^/names/*[1]; "y")"#,
-        r#"= #(@(first; n); %("x"; 1)) ++ %("y"; ^/names/*[1])"#,
+        r#"^ | #(@(first; n); %("x"; 1)) ++ %(^/names/*[1]; "y")"#,
+        r#"^ | #(@(first; n); %("x"; 1)) ++ %("y"; ^/names/*[1])"#,
     ] {
         assert!(
             refuse(q).contains("a positional item beside a node in the row"),
@@ -449,7 +449,7 @@ fn a_node_in_the_row_after_a_concatenation_is_its_record() {
     }
     // a named item beside it is what it was
     assert_eq!(
-        one(r#"= #(@(first; n); %("x"; 1)) ++ %(^/names/*[1]; n = 2) | @"#),
+        one(r#"^ | #(@(first; n); %("x"; 1)) ++ %(^/names/*[1]; n = 2) | @"#),
         r#"@%(@(first; n; last); %("x"; 1; null); %("Leo"; 2; "Tolstoy"))"#
     );
 }

@@ -76,9 +76,9 @@ site.query('//paragraph[:: == (/arbor.*?query/i)] | link | json');
 
 // The site's own structure.
 site.query('//page::title');                         // every page
-site.query('//page[::in_degree = 0]::path');         // orphans
+site.query('//page[:::in-degree = 0]::path');         // orphans
 site.query('/sites/example.org/pages/about.html | <-link::path');
-site.query('//page @| top(5; ::pagerank) | %(::path; ::pagerank)');
+site.query('//page @| top(5; :::pagerank) | %(::path; :::pagerank)');
 ```
 
 `base` is the site's root URL; without it the engine reads the

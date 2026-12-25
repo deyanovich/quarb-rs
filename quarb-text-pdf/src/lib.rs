@@ -34,7 +34,7 @@
 use std::collections::HashMap;
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PdfTextError {
@@ -92,6 +92,10 @@ pub struct PdfText {
     identity: Vec<(String, String)>,
     /// The catalog's `/Lang`: the document's declared language.
     lang: Option<String>,
+    /// The ordinals of the siblings whose names repeat, as the
+    /// node's path writes them, listed once a parent however many
+    /// of its children are printed ([`quarb::SiblingOrdinals`]).
+    ordinals: quarb::SiblingOrdinals,
 }
 
 pub fn parse(bytes: &[u8]) -> Result<PdfText, PdfTextError> {
@@ -235,6 +239,7 @@ fn assemble(lines: &mut Vec<Line>, outline: Vec<OutlineEntry>) -> PdfText {
             }
         }
         return PdfText {
+            ordinals: Default::default(),
             nodes,
             identity: Vec::new(),
             lang: None,
@@ -291,6 +296,7 @@ fn assemble(lines: &mut Vec<Line>, outline: Vec<OutlineEntry>) -> PdfText {
     // Anything after the last destination belongs to the last
     // section (already taken: its stop was None).
     PdfText {
+        ordinals: Default::default(),
         nodes,
         identity: Vec::new(),
         lang: None,
@@ -882,11 +888,11 @@ impl PdfText {
     /// `/section/line` and `/section`. A line's page and place are
     /// read at `:::page`, `:::x` and `:::y`.
     pub fn locator(&self, node: NodeId) -> String {
-        quarb::locator_path(self, node)
+        quarb::locator_path_held(self, node, &self.ordinals)
     }
 }
 
-impl AstAdapter for PdfText {
+impl ArborAdapter for PdfText {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false

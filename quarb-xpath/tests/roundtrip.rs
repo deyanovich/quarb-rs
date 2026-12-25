@@ -352,3 +352,86 @@ fn xpath_with_no_translation_is_not_a_syntax_error() {
     );
     assert!(via_xpath("//chapter[@n=-750]").is_empty());
 }
+
+/// More valid XPath with no translation, told by its name (the
+/// review of 2026-12-17, bridges-sql B-M1). A position against
+/// `last()` and two positions joined were syntax errors; a predicate
+/// on a step of a sibling or ancestor axis was "unexpected trailing
+/// '['"; a path in parentheses and a function at the top were
+/// refused as relative paths, the refusal naming `--lenient`, under
+/// which they were refused again; the self axis in a predicate was
+/// "upward navigation".
+#[test]
+fn more_xpath_with_no_translation_is_told_by_its_name() {
+    use quarb::diagnostic::{
+        CONSTRUCT_NOT_TRANSLATED, FUNCTION_NOT_TRANSLATED, PATH_NOT_TRANSLATED,
+        POSITION_NOT_TRANSLATED,
+    };
+    for (xpath, code, reason) in [
+        (
+            "//book[position() = last()]",
+            POSITION_NOT_TRANSLATED,
+            "position() = last() (the last node is written [last()], one before it [last() - 1])",
+        ),
+        (
+            "//book[position() = 2 or position() = 3]",
+            POSITION_NOT_TRANSLATED,
+            "a position test joined to another condition with 'or'",
+        ),
+        (
+            r#"//book[@id="b2"]/following-sibling::book[1]/@id"#,
+            CONSTRUCT_NOT_TRANSLATED,
+            "a predicate on a step of the following-sibling:: axis",
+        ),
+        (
+            "//ref/ancestor::*[1]",
+            CONSTRUCT_NOT_TRANSLATED,
+            "a predicate on a step of the ancestor:: axis",
+        ),
+        (
+            "(//book)[2]/@id",
+            CONSTRUCT_NOT_TRANSLATED,
+            "a path in parentheses",
+        ),
+        (
+            "string(//book/title)",
+            FUNCTION_NOT_TRANSLATED,
+            "the string function",
+        ),
+        (
+            "//*[self::title or self::author][1]",
+            PATH_NOT_TRANSLATED,
+            "the self:: axis inside a predicate (Quarb predicate paths descend from the \
+             candidate node)",
+        ),
+    ] {
+        // the same under `--lenient`, which lifts none of them
+        for e in [
+            quarb_xpath::translate(xpath).unwrap_err(),
+            quarb_xpath::translate_lenient(xpath).unwrap_err(),
+        ] {
+            assert_eq!(
+                e.not_translated(),
+                Some((code, reason, false)),
+                "{xpath}: {e}"
+            );
+        }
+    }
+    // what translated does: the steps of those axes with no
+    // predicate, a position alone, the last
+    for (xpath, query) in [
+        ("//book/following-sibling::book", "//book>>book"),
+        ("//book[position() = 2]", "(/*)*/book[2]"),
+        ("//book[last()]", "(/*)*/book[-1]"),
+        (
+            r#"//book[@id = "b1" or @id = "b2"]"#,
+            r#"//book[::id = "b1" || ::id = "b2"]"#,
+        ),
+    ] {
+        assert_eq!(
+            quarb_xpath::translate(xpath).unwrap().query,
+            query,
+            "{xpath}"
+        );
+    }
+}

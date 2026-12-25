@@ -247,6 +247,63 @@ fn first_year(s: &str) -> Option<String> {
     None
 }
 
+/// A year before 1500 at the one place the two standards fix for
+/// the year, after the publisher's comma (`Foligno : Numeister,
+/// 1472`): four digits that close their element, the end, a full
+/// stop, a comma, a semicolon or a closing bracket after them.
+/// Answers where the year stands, and the year.
+///
+/// [`year_in`] and [`first_year`] take 1500 to 2099 alone, the guard
+/// that keeps a count of pages or a number of a series from reading
+/// as a year wherever four digits stand. Here the year's place is
+/// not in doubt, and the Readings ask for "a year" with no bound: an
+/// entry of a book printed before 1500 was no entry, null with no
+/// word of why (the review of 2026-12-17, values B9).
+fn early_year_after_comma(s: &str) -> Option<(usize, String)> {
+    let b = s.as_bytes();
+    let mut from = 0;
+    while let Some(c) = s[from..].find(',') {
+        let comma = from + c;
+        from = comma + 1;
+        let rest = &s[comma + 1..];
+        let start = comma + 1 + (rest.len() - rest.trim_start().len());
+        let digits = b[start..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let end = start + digits;
+        let closes = match b.get(end) {
+            None => true,
+            Some(c) => matches!(c, b'.' | b',' | b';' | b')' | b']'),
+        };
+        if digits == 4
+            && closes
+            && s[start..end]
+                .parse::<u32>()
+                .is_ok_and(|y| (1000..1500).contains(&y))
+        {
+            return Some((start, s[start..end].to_string()));
+        }
+    }
+    None
+}
+
+/// The year of an imprint's `Publisher, Year`, and where it stands:
+/// the first of 1500 to 2099, or an earlier one after the comma.
+fn imprint_year(publisher_year: &str) -> Option<(usize, String)> {
+    match first_year(publisher_year) {
+        Some(year) => publisher_year.find(&year).map(|y| (y, year)),
+        None => early_year_after_comma(publisher_year),
+    }
+}
+
+/// The year an entry of DIN 1505-2 or ISO 690 is accepted by: the
+/// last of 1500 to 2099 anywhere in it, or an earlier one in an
+/// imprint's place, a colon standing before its comma.
+fn entry_year(s: &str) -> Option<String> {
+    year_in(s).or_else(|| {
+        let (at, year) = early_year_after_comma(s)?;
+        s[..at].contains(':').then_some(year)
+    })
+}
+
 fn find_url(s: &str) -> Option<String> {
     let start = s.find("http://").or_else(|| s.find("https://"))?;
     // To the next space; a parenthesis inside a URL (Wikisource's
@@ -1443,6 +1500,16 @@ fn after_initials(s: &str) -> &str {
     }
 }
 
+/// A word a place opens with that is written with a full stop, which
+/// ends no sentence and no element: `St` (`St. Gallen`). One list for
+/// the two standards that part an entry at full stops. (DIN 1505's
+/// reader held the word and ISO 690's did not, so `HOMER. Ilias. St.
+/// Gallen: Zollikofer, 1902.` answered the address `Gallen`, the `St`
+/// in no field. The review of 2026-12-17, values B10.)
+fn place_abbreviation(word: &str) -> bool {
+    word == "St"
+}
+
 /// The full stop that ends the sentence before the place, in the
 /// text before the imprint's colon: the last one that a space
 /// follows and that is no part of the place. Inside a place a full
@@ -1475,7 +1542,7 @@ fn place_start(s: &str) -> Option<usize> {
         let inside = one(before, true)
             || abbreviated.is_some_and(|w| one(w, true))
             || (one(before, false) && abbreviated.is_some_and(|w| one(w, false)))
-            || before == "St";
+            || place_abbreviation(before);
         if !inside {
             return Some(j);
         }
@@ -1493,10 +1560,9 @@ fn spaced_imprint(s: &str) -> Option<(&str, &str, &str, String, &str)> {
     while let Some(i) = s[..at].rfind(" : ") {
         at = i;
         let after = &s[i + 3..];
-        let Some(year) = first_year(after) else {
+        let Some((y, year)) = imprint_year(after) else {
             continue;
         };
-        let y = after.find(&year)?;
         let publisher = after[..y].trim().trim_end_matches(',').trim();
         if publisher.is_empty()
             || after_initials(publisher).contains(". ")
@@ -1667,7 +1733,7 @@ fn split_url_word(s: &str) -> (&str, Option<String>) {
 fn din1505(body: &str) -> Option<Reference> {
     // Acceptance: the colon after the responsible party, and a year.
     let (names, editor, rest) = din_heading(body)?;
-    year_in(rest)?;
+    entry_year(rest)?;
     let mut r = Reference::default();
     r.set("author", names);
     if let Some(d) = find_doi(rest) {
@@ -1738,7 +1804,7 @@ fn din1505(body: &str) -> Option<Reference> {
                 }
                 None => {
                     r.set("booktitle", host.split(". ").next().unwrap_or(host));
-                    if let Some(y) = year_in(host) {
+                    if let Some(y) = entry_year(host) {
                         r.set("year", y);
                     }
                     if let Some(p) = pages_after(host, &["S."]) {
@@ -1802,7 +1868,7 @@ fn din1505(body: &str) -> Option<Reference> {
             } else {
                 r.set("title", rest.split(". ").next().unwrap_or(rest));
             }
-            if let Some(y) = year_in(rest) {
+            if let Some(y) = entry_year(rest) {
                 r.set("year", y);
             }
         }
@@ -1867,7 +1933,8 @@ fn iso_elements(s: &str) -> Vec<String> {
                 || matches!(
                     word.to_lowercase().as_str(),
                     "vol" | "bd" | "no" | "nr" | "pp" | "eds" | "hrsg" | "dir" | "al"
-                );
+                )
+                || place_abbreviation(&word);
             if !abbr {
                 out.push(cur.trim().trim_end_matches('.').trim().to_string());
                 cur.clear();
@@ -1921,7 +1988,7 @@ const ISO_AVAILABLE: &[&str] = &[
 fn iso690(body: &str) -> Option<Reference> {
     // Acceptance: the full stop after the responsible party, and a
     // year.
-    year_in(body)?;
+    entry_year(body)?;
     let mut r = Reference::default();
     // The address after the availability words, and the date seen
     // in its brackets, wherever they stand. The date is no year.
@@ -2004,8 +2071,7 @@ fn iso690(body: &str) -> Option<Reference> {
             .or_else(|| element.split_once(": "));
         if !imprint
             && let Some((place, publisher_year)) = parted
-            && let Some(year) = first_year(publisher_year)
-            && let Some(y) = publisher_year.find(&year)
+            && let Some((y, year)) = imprint_year(publisher_year)
             && publisher_year[..y].contains(',')
         {
             imprint = true;
@@ -2085,7 +2151,7 @@ fn iso690(body: &str) -> Option<Reference> {
         }
     }
     if r.get("year").is_none() {
-        r.set("year", year_in(&text)?);
+        r.set("year", entry_year(&text)?);
     }
     Some(r)
 }

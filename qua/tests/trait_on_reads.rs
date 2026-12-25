@@ -34,13 +34,35 @@ fn fixture(tag: &str) -> PathBuf {
     dir
 }
 
+/// The command line of a run. A query that opens with an expression
+/// head reads no source, and the tool tells of one named beside it
+/// (SOURCE_UNREAD): such a query is run with none, the sources that
+/// follow it on the line left out.
+fn command_line<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let head = |a: &&str| {
+        let a = a.trim_start();
+        a.starts_with('=')
+            || ((a.starts_with("def ") || a.starts_with("macro ")) && quarb::opens_with_head(a))
+    };
+    // (an environment is no source: `sh=shell:`, `u=exec:DIR`)
+    let environment = |a: &str| a.contains("=shell:") || a.contains("=exec:");
+    match args.iter().rposition(head) {
+        Some(query) if args[query + 1..].iter().all(|a| !a.starts_with('-')) => {
+            let mut line = args[..=query].to_vec();
+            line.extend(args[query + 1..].iter().copied().filter(|a| environment(a)));
+            line
+        }
+        _ => args.to_vec(),
+    }
+}
+
 /// The answer on one line and what the run said beside it.
 fn qua(dir: &Path, args: &[&str]) -> (String, String) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
         .env("QUARB_LOCALE", "C")
         .env("HOME", dir)
         .current_dir(dir)
-        .args(args)
+        .args(command_line(args))
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -287,4 +309,89 @@ fn a_sum_of_two_texts_points_at_the_concatenation() {
         quiet(&d, r#"/row | ::name ++ "x""#, "typed.csv"),
         "Adax Box Cyx"
     );
+}
+
+/// An expression in a value's brackets is read once: what it raises
+/// is counted once. It was read to learn that it spells an ordinal
+/// and read again by the brackets, so one addition of two texts was
+/// told "2 times" (the review of 2026-12-17, evaluation W5).
+#[test]
+fn a_computed_index_is_read_once() {
+    let d = fixture("index-once");
+    for query in [
+        r#"= @(10;20;30;40) | .a("1") | $_[$.a + "2"]"#,
+        r#"= @(10;20;30;40) | .a("1") | .l($_) | $.l[$.a + "2"]"#,
+    ] {
+        let (out, err) = qua(&d, &[query, "r.json"]);
+        assert_eq!(out, "30", "{query}");
+        assert!(
+            err.contains(
+                r#"warning TEXTS_ADDED ($.a + "2"): '+' stood between two texts ("1" and "2"): "#
+            ),
+            "{query}: {err}"
+        );
+        assert!(!err.contains("times"), "{query}: {err}");
+    }
+    // the brackets still read what they did: an ordinal, a list of
+    // ordinals, a range by its bounds, and a value that spells none
+    // as a condition judged once
+    for (query, answer) in [
+        ("= @(10;20;30;40) | $_[@(2; 4)]", "@(20; 40)"),
+        ("= @(10;20;30;40) | .p(3) | $_[$.p]", "30"),
+        ("= @(10;20;30;40) | $_[1..(1 + 1)]", "@(10; 20)"),
+        (
+            r#"= @(10;20;30;40) | .k("x") | $_[$.k]"#,
+            "@(10; 20; 30; 40)",
+        ),
+        (
+            r#"= #(@(a; b); %(1; 2); %(3; 4)) | .r(2) | $_[$.r; "b"]"#,
+            "4",
+        ),
+    ] {
+        let (out, err) = qua(&d, &[query, "r.json"]);
+        assert_eq!(out, answer, "{query}");
+        assert_eq!(err, "", "{query}");
+    }
+}
+
+/// The subject of a match is read once: by the filter that judges
+/// it, which hands it to the read of the match's groups. It was read
+/// again for the groups, so what the read raised was counted twice
+/// on every thread the filter kept (the review of 2026-12-17,
+/// evaluation W5, its second half).
+#[test]
+fn a_matchs_subject_is_read_once() {
+    let d = fixture("match-once");
+    for query in [
+        r#"= "ab" | .a("1") | [($.a + "2") == (/(3)/)] | $1"#,
+        r#"= "ab" | .a("1") @| [($.a + "2") == (/(3)/)] | $1"#,
+    ] {
+        let (out, err) = qua(&d, &[query, "r.json"]);
+        assert_eq!(out, "3", "{query}");
+        assert!(
+            err.contains(
+                r#"warning TEXTS_ADDED ($.a + "2"): '+' stood between two texts ("1" and "2"): "#
+            ),
+            "{query}: {err}"
+        );
+        assert!(!err.contains("times"), "{query}: {err}");
+    }
+    // the groups are what they were, numbered and named, of the
+    // last comparison that matched
+    for (query, answer) in [
+        (
+            r#"= "ab-12" | [$_ == (/^(\w+)-(\d+)$/)] | @($1; $2)"#,
+            r#"@("ab"; "12")"#,
+        ),
+        (
+            r#"= "ab-12" | [$_ == (/(?<w>\w+)-(?<n>\d+)/)] | %+"#,
+            r#"%(w = "ab"; n = "12")"#,
+        ),
+        (
+            r#"= "ab-12" | [$_ == (/^(a\w)/) && $_ == (/(\d)$/)] | $1"#,
+            "2",
+        ),
+    ] {
+        assert_eq!(quiet(&d, query, "r.json"), answer, "{query}");
+    }
 }

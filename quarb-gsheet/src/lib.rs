@@ -19,7 +19,7 @@
 //! **Target**: `gsheet://SPREADSHEET_ID[?key=APIKEY]` — the id is
 //! the long segment of the sheet's URL.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_relational::{RelationalModel, RowSpec, TableSpec};
 use serde_json::Value as Json;
 
@@ -183,6 +183,7 @@ impl GsheetAdapter {
                     fks: Vec::new(),
                     json_columns: Vec::new(),
                     column_types: Vec::new(),
+                    stored: None,
                 },
                 rows,
             ));
@@ -211,10 +212,29 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-impl AstAdapter for GsheetAdapter {
+impl ArborAdapter for GsheetAdapter {
     // Every trait method, through the relational model: the search
-    // fast paths, the plan and its estimate included.
-    quarb::forward_ast_adapter!(model);
+    // fast paths, the plan and its estimate included. How the
+    // children stand is the spreadsheet's own, as a workbook's is.
+    quarb::forward_arbor_adapter!(model; except children_stand);
+
+    /// How a workbook's nodes hold their children (spec: Digests,
+    /// "The chain and the nesting"): the sheets are a set under their
+    /// names; a sheet's rows stand in the sheet's order, each under
+    /// its number, which is the sheet's own address for it and data;
+    /// a row's cells are a set under the header's names.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        use quarb::adapter::ChildrenStand;
+        let root = self.model.root();
+        if node == root {
+            return Some(ChildrenStand::Members);
+        }
+        let above = self.model.parent(node)?;
+        if above == root {
+            return Some(ChildrenStand::Elements);
+        }
+        (self.model.parent(above)? == root).then_some(ChildrenStand::Members)
+    }
 }
 
 #[cfg(test)]

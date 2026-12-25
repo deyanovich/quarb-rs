@@ -45,7 +45,7 @@
 //! consistent coordinate system.
 
 use metatheca::{Fact, Hash, State, Uuid, Vault, parse_entry_id};
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -236,35 +236,17 @@ impl MetathecaAdapter {
         })
     }
 
-    /// A human-readable locator: `/states/<short>/paths/docs/a.md`,
-    /// `/entries/<uuid>/<fact-short>`, ...
+    /// A human-readable locator: `/states/<hash>/paths/docs/a.md`,
+    /// `/entries/<uuid>/<fact-hash>`, ...
     pub fn locator(&self, node: NodeId) -> String {
-        let nodes = self.nodes.borrow();
-        let mut parts = Vec::new();
-        let mut cur = Some(node);
-        while let Some(n) = cur {
-            let nd = &nodes[n.0 as usize];
-            match &nd.kind {
-                Kind::Root => {}
-                Kind::StatesDir => parts.push("states".to_string()),
-                Kind::Head => parts.push("head".to_string()),
-                Kind::State { hash } => parts.push(short(hash)),
-                Kind::EntriesDir { .. } => parts.push("entries".to_string()),
-                Kind::PathsDir { .. } => parts.push("paths".to_string()),
-                Kind::Dir { path, .. } => {
-                    parts.push(path.rsplit('/').next().unwrap_or(path).to_string())
-                }
-                Kind::Entry { label, .. } => parts.push(label.clone()),
-                Kind::FactEvent { entry, seq } => parts.push(
-                    self.event(*entry, *seq)
-                        .map(|h| short(&h))
-                        .unwrap_or_else(|| seq.to_string()),
-                ),
-            }
-            cur = nd.parent;
-        }
-        parts.reverse();
-        format!("/{}", parts.join("/"))
+        // The node's path (spec: Data Provenance, "A node prints as
+        // this locator on every mount"), as `:path` answers it: a
+        // name a bare step does not spell in quotes, an ordinal
+        // wherever a name repeats.
+        // (The adapter wrote a state and a fact by the short form of its
+        // hash, where the node's name, and so its path, is the whole
+        // hash: the print named no node.)
+        quarb::locator_path(self, node)
     }
 
     fn push_node(&self, kind: Kind, parent: Option<NodeId>) -> NodeId {
@@ -352,12 +334,6 @@ impl MetathecaAdapter {
         });
         *self.sweep.borrow_mut() = Some(Rc::clone(&sweep));
         sweep
-    }
-
-    /// The blob hash of the fact event `(entry, seq)`.
-    fn event(&self, entry: Uuid, seq: usize) -> Option<Hash> {
-        let sweep = self.sweep();
-        sweep.timelines.get(&entry)?.get(seq).map(|ev| ev.hash)
     }
 
     /// The live path→entry projection at `at`. The head answers from
@@ -606,7 +582,7 @@ impl MetathecaAdapter {
     }
 }
 
-impl AstAdapter for MetathecaAdapter {
+impl ArborAdapter for MetathecaAdapter {
     fn root(&self) -> NodeId {
         ROOT
     }

@@ -66,7 +66,7 @@ fn a_notebook_cell_re_reads_a_source_under_options() {
     assert!(out.starts_with(want), "{out}\n{err}");
     // the refused re-read names what the source takes, and the
     // source is as it was; a name that mounts nothing is told
-    assert!(out.contains("unknown option \"nulls=NA\""), "{out}");
+    assert!(out.contains("unknown option 'nulls='"), "{out}");
     assert!(
         out.contains("&8  /grain/row[1] | ::tons\n    NA\n"),
         "{out}"
@@ -133,7 +133,7 @@ fn a_line_of_the_session_re_reads_a_source() {
     assert!(out.contains("NA\n1,5\n"), "{out}\n{err}");
     // after the re-read, the new reading and the earlier line again
     assert_eq!(out.matches("null\n1.5\n").count(), 2, "{out}\n{err}");
-    assert!(err.contains("unknown option \"nulls=NA\""), "{err}");
+    assert!(err.contains("unknown option 'nulls='"), "{err}");
     // the history: the mount line took &2 (it is no fragment, so
     // no def stands for it), the refused one nothing
     assert!(out.contains("def &3: /row | ::tons ;"), "{out}");
@@ -535,7 +535,8 @@ fn an_options_file_is_found_beside_the_notebook() {
 /// SOURCES_REMOUNTED, where the memory holds such a value of the
 /// reading that stood and nowhere else: the line after says its own
 /// alone, the values of an earlier reading having none left to lose.
-/// `remount` says nothing of it, as it says nothing of what it reads.
+/// (The `remount` that ends the session here finds no such value
+/// left and says nothing: its own line is the next test's.)
 ///
 /// A push asks for nothing (the user's ruling of 2026-12-08, AS178),
 /// so each line that files here asks for the origins itself, with the
@@ -575,4 +576,108 @@ fn the_info_says_what_becomes_of_the_origins() {
         ),
         "{out}\n{err}"
     );
+}
+
+/// `remount` says what becomes of the origins too (the user's ruling
+/// of 2026-12-19, AS170: "(a) as recommended"): the read is the
+/// line's own work and is told by no info, and where the memory
+/// holds a value filed with origins of the reading that goes, the
+/// line says that the values answer none after it, under
+/// SOURCES_REMOUNTED with the line as its site. Where the memory
+/// holds no such value it says nothing, as before: the second
+/// `remount` here, the value's origins being gone with the first.
+#[test]
+fn remount_says_what_becomes_of_the_origins() {
+    let d = dir("remount-origins");
+    let (out, err) = quai(
+        &d,
+        &["g=grain.csv"],
+        "= 1 | session(--diagnostics=info)\n\
+         /g/row[1]::port | ,p | :%origin:command\nremount\n\
+         = $,p | :%origin:command\nremount\n= 2\n",
+    );
+    assert!(
+        out.contains(
+            "0\n\
+             remounted: /g\n\
+             info SOURCES_REMOUNTED (remount): the values in the session's memory answer no \
+             origins after the sources are read again\n\
+             null\n\
+             remounted: /g\n\
+             2\n"
+        ),
+        "{out}\n{err}"
+    );
+    // at the session's own level, warnings, the info is not shown
+    let (out, err) = quai(
+        &d,
+        &["g=grain.csv"],
+        "/g/row[1]::port | ,p | :%origin:command\nremount\n= 2\n",
+    );
+    assert!(out.contains("0\nremounted: /g\n2\n"), "{out}\n{err}");
+    // a notebook's cell is told under the cell, and the second
+    // `remount` there says nothing
+    std::fs::write(
+        d.join("again.quai"),
+        "    mount g=grain.csv;\n\n    = 1 | session(--diagnostics=info)\n\n    \
+         /g/row[1]::port | ,p | :%origin:command\n\n    remount\n\n    \
+         = $,p | :%origin:command\n\n    remount\n",
+    )
+    .unwrap();
+    let (out, err) = quai(&d, &["--run", "again.quai"], "");
+    assert!(
+        out.contains(
+            "&3  /g/row[1]::port | ,p | :%origin:command\n    0\n\n\
+             &4  remount\n    \
+             info SOURCES_REMOUNTED (remount): the values in the session's memory answer no \
+             origins after the sources are read again\n\n\
+             &5  = $,p | :%origin:command\n    null\n\n\
+             &6  remount\n\n"
+        ),
+        "{out}\n{err}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A source that cannot be opened is told under its code, as `qua`
+/// tells it (the user's ruling of 2026-12-22, L110: "agreed, (a)"):
+/// `error SOURCE_NOT_OPENED (mount): …`, the mount named as it is
+/// written, with the reader's own words. At the start no session
+/// begins; on a mount line the session stands as it was. It printed
+/// "Error: opening workbook nosuch.xlsx" with the library's line
+/// under "Caused by:", and on a line "error: opening workbook …".
+#[test]
+fn a_source_that_cannot_be_opened_is_told_under_its_code() {
+    // the reader's words, and the door to the code's page, which is
+    // a line of the session here
+    const SAID: &str = "opening workbook nosuch.xlsx: xlsx: Xlsx error: I/O error: No such file \
+                        or directory (os error 2). Check the source: man SOURCE_NOT_OPENED";
+    let d = dir("absent");
+    let (out, err) = quai(&d, &["nosuch.xlsx"], "/* @| count\n");
+    assert_eq!(out, "", "{err}");
+    assert_eq!(
+        err.trim_end(),
+        format!("error SOURCE_NOT_OPENED (mount): mount 'nosuch.xlsx': {SAID}")
+    );
+    // under a name, beside a source that opens
+    let named = format!("error SOURCE_NOT_OPENED (mount): mount 'lib=nosuch.xlsx': {SAID}");
+    let (out, err) = quai(&d, &["grain.csv", "lib=nosuch.xlsx"], "/* @| count\n");
+    assert_eq!(out, "", "{err}");
+    assert_eq!(err.trim_end(), named);
+    // a mount line: refused, and the session is as it was
+    let (out, err) = quai(&d, &["grain.csv"], "mount lib=nosuch.xlsx\n/row @| count\n");
+    assert_eq!(err.trim_end(), named);
+    // (the session's first line stands above its answers)
+    assert!(out.trim_end().ends_with("\n2"), "{out}\n{err}");
+    // an option that a mount string does not have is the mount
+    // string's fault, at the start as on a line
+    let (out, err) = quai(&d, &["grain.csv?header=2"], "/* @| count\n");
+    assert_eq!(out, "", "{err}");
+    assert_eq!(
+        err.trim_end(),
+        "error SYNTAX (mount): parse error: unknown option 'header=' on grain.csv — a file or \
+         directory takes encoding=, format=, graft=, crosslinks=, schema=, delimiter=, \
+         decimal=, null=, headerrow=, and a directory graft and include="
+    );
+    let _ = std::fs::remove_dir_all(&d);
 }

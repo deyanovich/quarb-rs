@@ -4,7 +4,7 @@
 //! step needs the base's backlinks and is refused as over the base
 //! alone.
 
-use quarb::{AstAdapter, NodeId};
+use quarb::{ArborAdapter, NodeId};
 use quarb_json::JsonAdapter;
 use quarb_model::{ModelAdapter, parse_model};
 
@@ -12,8 +12,8 @@ use quarb_model::{ModelAdapter, parse_model};
 /// backlinks, and it says so.
 struct NoBack<A>(A);
 
-impl<A: AstAdapter> AstAdapter for NoBack<A> {
-    quarb::forward_ast_adapter!(0; except backlinks, backlink_rows, backlinks_unsupported);
+impl<A: ArborAdapter> ArborAdapter for NoBack<A> {
+    quarb::forward_arbor_adapter!(0; except backlinks, backlink_rows, backlinks_unsupported);
     fn backlinks(&self, _node: NodeId) -> Vec<(String, NodeId)> {
         Vec::new()
     }
@@ -40,7 +40,7 @@ fn library(statements: &str) -> ModelAdapter<NoBack<JsonAdapter>> {
     ModelAdapter::new(NoBack(base), parse_model(statements).unwrap())
 }
 
-fn values(a: &impl AstAdapter, q: &str) -> Vec<String> {
+fn values(a: &impl ArborAdapter, q: &str) -> Vec<String> {
     match quarb::run(q, a).unwrap() {
         quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
         quarb::QueryResult::Nodes(ns) => ns
@@ -50,7 +50,7 @@ fn values(a: &impl AstAdapter, q: &str) -> Vec<String> {
     }
 }
 
-fn refused(a: &impl AstAdapter, q: &str) -> String {
+fn refused(a: &impl ArborAdapter, q: &str) -> String {
     match quarb::run(q, a) {
         Err(e) => e.to_string(),
         Ok(_) => panic!("{q} was answered"),

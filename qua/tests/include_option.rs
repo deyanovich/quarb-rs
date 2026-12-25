@@ -76,6 +76,37 @@ fn refused(dir: &Path, args: &[&str]) -> String {
     err
 }
 
+/// A pattern that is no pattern is the mount string's own fault,
+/// SYNTAX at the mount, wherever a reader would find it (lang's
+/// reading of 2026-12-23): an empty one, and one that the dialect of
+/// the ignore files does not take. Each was told as a source that
+/// could not be opened, the directory's walk having refused it.
+#[test]
+fn a_pattern_that_is_no_pattern_is_the_mount_strings_fault() {
+    let d = shelf("nopattern");
+    assert_eq!(
+        refused(&d, &["/* | :name", ".?include="]),
+        "error SYNTAX (mount): parse error: include=: the option names the files a directory \
+         mount lists, as in ?include=*.txt"
+    );
+    assert_eq!(
+        refused(&d, &["/* | :name", ".?include={a,b"]),
+        "error SYNTAX (mount): parse error: include={a,b: no pattern (error parsing glob \
+         '/{a,b': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?))"
+    );
+    // (a pattern that the dialect takes and that names no file is
+    // what the opening shows, as before)
+    assert!(
+        refused(&d, &["/* | :name", ".?include=nosuch*"])
+            .starts_with("error SOURCE_NOT_OPENED (mount): mount '.?include=nosuch*': include=nosuch* names no file under . "),
+    );
+    assert_eq!(
+        refused(&d, &["/* | :name", "text:.?include="]),
+        "error SYNTAX (mount): parse error: include=: the option names the files a directory \
+         mount lists, as in ?include=*.txt"
+    );
+}
+
 #[test]
 fn a_plain_directory_lists_the_files_the_pattern_names() {
     let d = shelf("plain");
@@ -217,9 +248,10 @@ fn the_option_is_a_directory_s() {
         assert_eq!(
             e,
             format!(
-                "Error: {target}: include= names the files a directory mount lists, as in \
-                 text:DIR?include=*.txt; this target is a single file, or a directory read as one \
-                 document (treebank files), and lists none"
+                "error SYNTAX (mount): parse error: {target}: include= names the files a \
+                 directory mount lists, as in text:DIR?include=*.txt; this target is a single \
+                 file, an archive, or a directory read as one document (treebank files), and \
+                 the option chooses nothing there"
             ),
             "{target}"
         );
@@ -238,7 +270,8 @@ fn the_option_is_a_directory_s() {
         let e = refused(&d, &["//sentence @| count", target]);
         assert!(
             e.starts_with(&format!(
-                "Error: {target}: include= names the files a directory mount lists"
+                "error SYNTAX (mount): parse error: {target}: include= names the files a \
+                 directory mount lists"
             )),
             "{target}: {e}"
         );

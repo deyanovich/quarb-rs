@@ -44,6 +44,7 @@ fn adapter_from_nodes(src: &str, nodes: Vec<Node>) -> TreeSitterAdapter {
     TreeSitterAdapter {
         source: src.to_string(),
         nodes,
+        ordinals: Default::default(),
     }
 }
 

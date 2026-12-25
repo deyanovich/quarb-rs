@@ -54,7 +54,7 @@ use std::path::Path;
 use atrep::dendron::{Block, Inline, Strophe, Taxis};
 use atrep::dialektos::{Dialektos, SimForm};
 use atrep::{Checked, dialektos, kanonizo};
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 
 /// An error building an [`AtrepAdapter`].
 #[derive(Debug, thiserror::Error)]
@@ -195,6 +195,10 @@ pub struct AtrepAdapter {
     dialect_version: Option<String>,
     /// Onym (as present in the mounted document) → its node.
     onyms: HashMap<String, NodeId>,
+    /// The ordinals of the siblings whose names repeat, as a node's
+    /// path writes them, listed once a parent however many of its
+    /// children are printed ([`quarb::SiblingOrdinals`]).
+    ordinals: quarb::SiblingOrdinals,
     /// Reverse crosslink index: target → (label, source).
     backrefs: HashMap<NodeId, Vec<(String, NodeId)>>,
     /// Targets of at least one deixis edge — the `<noted>` set.
@@ -311,6 +315,7 @@ impl AtrepAdapter {
             dialect_id: doc.dialect_id,
             dialect_version: doc.dialect_version,
             onyms: b.onyms,
+            ordinals: Default::default(),
             backrefs,
             noted,
         }
@@ -320,44 +325,18 @@ impl AtrepAdapter {
         &self.nodes[id.0 as usize]
     }
 
-    /// A locator path to `node`, like `/section(intro)/paragraph[2]`:
-    /// sim names as segments, the onym in atrep's own annotation
-    /// form when the node carries one, a `[n]` index only to
-    /// disambiguate same-name siblings.
+    /// A node's printed form: its path, as `:path` answers it and as
+    /// every other source prints a node, `/section[1]/paragraph[2]`,
+    /// an ordinal wherever a name repeats. What is printed reads back
+    /// as a query.
+    ///
+    /// It was the adapter's own form, the onym in parentheses where a
+    /// node carries one, `/section(intro)`: a parse error read back,
+    /// and another path than the node answered. The onym is read by
+    /// `::onym`. (Lang's BG1, "(a)", accepted by the user on
+    /// 2026-12-21.)
     pub fn locator(&self, node: NodeId) -> String {
-        let mut segments = Vec::new();
-        let mut cur = Some(node);
-        while let Some(id) = cur {
-            let n = self.node(id);
-            if let Some(name) = &n.name {
-                segments.push(self.segment(id, name));
-            }
-            cur = n.parent;
-        }
-        segments.reverse();
-        format!("/{}", segments.join("/"))
-    }
-
-    fn segment(&self, node: NodeId, name: &str) -> String {
-        let n = self.node(node);
-        if let Some(onym) = &n.onym {
-            return format!("{name}({onym})");
-        }
-        let Some(parent) = n.parent else {
-            return name.to_string();
-        };
-        let siblings = &self.node(parent).children;
-        let same: Vec<NodeId> = siblings
-            .iter()
-            .copied()
-            .filter(|&s| self.node(s).name.as_deref() == Some(name))
-            .collect();
-        if same.len() > 1 {
-            let i = same.iter().position(|&s| s == node).unwrap() + 1;
-            format!("{name}[{i}]")
-        } else {
-            name.to_string()
-        }
+        quarb::locator_path_held(self, node, &self.ordinals)
     }
 }
 
@@ -1003,7 +982,7 @@ fn stichoi_text(lemma: &[Inline], strophes: &[Strophe], hypograph: &[Inline]) ->
     t
 }
 
-impl AstAdapter for AtrepAdapter {
+impl ArborAdapter for AtrepAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -1316,24 +1295,36 @@ The onym query language.
     /// `:props` lists what a node answers under its own names, and
     /// `| %` is the record of it (spec, Tables and Reshapes). An alias
     /// answers and is not listed, and neither is what repeats the
-    /// node's text or its name. The listing named the children.
+    /// node's name. The listing named the children. The node's text
+    /// is its default projection, the property with the empty name,
+    /// first in both (the user's ruling of 2026-12-22 on the digests,
+    /// AT3); until 0.80 neither held it.
     #[test]
     fn a_node_lists_the_properties_it_answers() {
         let a = mount();
         assert_eq!(
             values(&a, "//section[1]:props"),
-            ["onym, taxis, lemma, symbol"]
+            [", onym, taxis, lemma, symbol"]
         );
         assert_eq!(
             values(&a, "//section[1] | %"),
-            [r##"%(onym = "intro"; taxis = 1; lemma = "Introduction"; symbol = "#")"##]
+            [
+                "%(\"\" = \"Introduction\nQuarb began as OQL here. See .\"; onym = \"intro\"; \
+                 taxis = 1; lemma = \"Introduction\"; symbol = \"#\")"
+            ]
         );
         assert_eq!(
             values(&a, "//ref[1] | %"),
-            [r#"%(symbol = ">"; param = "methods"; target = "methods")"#]
+            [r#"%("" = "Methods"; symbol = ">"; param = "methods"; target = "methods")"#]
         );
-        assert_eq!(values(&a, "^ | %"), [r#"%(dialect = "koine")"#]);
-        assert_eq!(values(&a, "//paragraph[1] | :props | count"), ["0"]);
+        // (the document's record opens with the document's text)
+        let whole = values(&a, "^ | %").remove(0);
+        assert!(
+            whole.starts_with("%(\"\" = \"Introduction\nQuarb began as OQL here. See .\nMethods\n"),
+            "{whole}"
+        );
+        assert!(whole.ends_with(r#"; dialect = "koine")"#), "{whole}");
+        assert_eq!(values(&a, "//paragraph[1] | :props | count"), ["1"]);
         // the alias, the text and the sim's name answer all the same
         assert_eq!(values(&a, "//section[1]::title"), ["Introduction"]);
         assert_eq!(values(&a, "//section[1]::sim"), ["section"]);
@@ -1429,11 +1420,16 @@ The onym query language.
         );
     }
 
+    /// A node prints its path, and the print reads back as a query
+    /// that selects the node. (It printed `/section(intro)`, the
+    /// onym in parentheses, which no query spells.)
     #[test]
-    fn onym_locator_round_trip() {
+    fn a_node_prints_its_path_and_the_print_reads_back() {
         let a = mount();
         let hits = values(&a, "//section[::onym = \"intro\"]");
-        assert_eq!(hits, ["/section(intro)"]);
+        assert_eq!(hits, ["/section[1]"]);
+        assert_eq!(values(&a, "//section[::onym = \"intro\"] | :path"), hits);
+        assert_eq!(values(&a, "/section[1]::onym"), ["intro"]);
     }
 
     #[test]

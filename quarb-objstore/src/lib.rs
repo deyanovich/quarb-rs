@@ -35,7 +35,7 @@
 //! Metadata: `:::size`, `:::updated` on objects; traits
 //! `<object>` / `<prefix>`. Read-only, as always.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::cell::RefCell;
 
 /// An error connecting to a bucket.
@@ -261,7 +261,11 @@ impl ObjstoreAdapter {
             Backend::Azure { .. } => {}
             _ => {}
         }
-        let resp = req.call().map_err(|e| e.to_string())?;
+        // (the client's error opens with the URL it asked, and an
+        // Azure URL ends in its SAS token: the words go through the
+        // mask. Printed as they were, a failed request printed the
+        // token whole.)
+        let resp = req.call().map_err(|e| quarb::target::masked_error(&e))?;
         quarb::source::text_from_reader(resp.into_reader())
     }
 
@@ -440,7 +444,7 @@ impl ObjstoreAdapter {
                 urlencode(&key).replace("%2F", "/")
             )),
         };
-        let text = quarb::fetched_opt(self.get(&url), || format!("objstore: reading {key}"))?;
+        let text = quarb::fetched_opt(|| self.get(&url), || format!("objstore: reading {key}"))?;
         *self.nodes.borrow()[node.0 as usize].content.borrow_mut() = Some(text.clone());
         Some(text)
     }
@@ -505,7 +509,7 @@ fn parse_s3_listing(
     Ok((prefixes, objects, next))
 }
 
-impl AstAdapter for ObjstoreAdapter {
+impl ArborAdapter for ObjstoreAdapter {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false
@@ -578,9 +582,26 @@ impl AstAdapter for ObjstoreAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The keys under a prefix are a set under their names, the
+    /// prefixes below it among them (spec: Digests, "The chain and the
+    /// nesting"): the order a listing came in is no part of the data.
+    /// An object has no children.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        (!self.nodes.borrow()[node.0 as usize].is_object)
+            .then_some(quarb::adapter::ChildrenStand::Members)
+    }
+
     /// An object's key, below the prefix where the mount names one: the
     /// bucket and the prefix are the mount's. A prefix that objects
-    /// share is no datum of the store.
+    /// share is no datum of the store. The key is a step for each of
+    /// its segments between slashes, as the node's own path has them,
+    /// each written as a step writes a name, so a segment that a bare
+    /// name does not spell stands in quotes,
+    /// `epics/"iliad: book 1.txt"` (the user's ruling of 2026-12-23,
+    /// L123: "An identifier is steps, and every step is written as a
+    /// step writes a name, in quotes where a bare name does not spell
+    /// it, whatever the source and whoever made the identifier").
+    /// Until 0.80 the key stood as the store writes it.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         let nodes = self.nodes.borrow();
         let n = &nodes[node.0 as usize];
@@ -594,7 +615,13 @@ impl AstAdapter for ObjstoreAdapter {
         };
         let dpid = below
             .filter(|below| n.is_object && !below.is_empty())
-            .map(str::to_string);
+            .map(|below| {
+                below
+                    .split('/')
+                    .map(quarb::step_name)
+                    .collect::<Vec<_>>()
+                    .join("/")
+            });
         quarb::Provenance {
             dpid,
             ..quarb::Provenance::default()
@@ -848,5 +875,80 @@ mod tests {
         assert_eq!(azure_key(true, key), None);
         assert_eq!(azure_key(false, Some("  ".into())), None);
         assert_eq!(azure_key(false, None), None);
+    }
+
+    /// A bucket whose listings are read already, so that no step of a
+    /// query asks the store: `catalogue.txt` and, under `epics`,
+    /// `iliad: book 1.txt` and `odyssey.txt`, all below the prefix
+    /// the mount names, where it names one.
+    fn read(prefix: &str) -> ObjstoreAdapter {
+        let key = |below: &str| match prefix.is_empty() {
+            true => below.to_string(),
+            false => format!("{prefix}/{below}"),
+        };
+        let node = |key: String, parent: Option<u64>, children: Option<Vec<u64>>| Node {
+            name: parent.map(|_| key.rsplit('/').next().unwrap_or(&key).to_string()),
+            key,
+            parent: parent.map(NodeId),
+            is_object: children.is_none(),
+            size: None,
+            updated: None,
+            children: RefCell::new(children.map(|c| c.into_iter().map(NodeId).collect())),
+            content: RefCell::new(None),
+        };
+        ObjstoreAdapter {
+            backend: Backend::Gcs { token: None },
+            bucket: "library".to_string(),
+            nodes: RefCell::new(vec![
+                node(prefix.to_string(), None, Some(vec![1, 2])),
+                node(key("epics"), Some(0), Some(vec![3, 4])),
+                node(key("catalogue.txt"), Some(0), None),
+                node(key("epics/iliad: book 1.txt"), Some(1), None),
+                node(key("epics/odyssey.txt"), Some(1), None),
+            ]),
+        }
+    }
+
+    /// An object answers its key below the mount's prefix, a step for
+    /// each segment between slashes, written as a step writes a name:
+    /// a segment that a bare step does not spell stands in quotes, as
+    /// the second's here, which holds a colon and a space (the user's
+    /// ruling of 2026-12-23, L123: "An identifier is steps, and every
+    /// step is written as a step writes a name, in quotes where a
+    /// bare name does not spell it, whatever the source and whoever
+    /// made the identifier"). Until 0.80 the key stood as the store
+    /// writes it, `epics/iliad: book 1.txt`. The steps are the ones
+    /// the node's own path has, under a prefix and under none, and a
+    /// prefix that objects share answers no identifier.
+    #[test]
+    fn an_object_answers_its_key_a_step_each_segment() {
+        for prefix in ["", "shelf/east"] {
+            let a = read(prefix);
+            let run = |q: &str| match quarb::run(q, &a).unwrap() {
+                quarb::QueryResult::Values(vs) => {
+                    vs.iter().map(|v| v.to_string()).collect::<Vec<_>>()
+                }
+                quarb::QueryResult::Nodes(ns) => ns.iter().map(|n| a.locator(*n)).collect(),
+            };
+            assert_eq!(
+                run("//*<object> | :dpid"),
+                [
+                    r#"epics/"iliad: book 1.txt""#,
+                    "epics/odyssey.txt",
+                    "catalogue.txt"
+                ],
+                "{prefix:?}"
+            );
+            assert_eq!(
+                run("//*<object>"),
+                [
+                    r#"/epics/"iliad: book 1.txt""#,
+                    "/epics/odyssey.txt",
+                    "/catalogue.txt"
+                ],
+                "{prefix:?}"
+            );
+            assert_eq!(run("/epics | :dpid"), [""], "{prefix:?}");
+        }
     }
 }

@@ -1,9 +1,9 @@
 //! The conformance suite: what every adapter must keep true, tested
 //! over a sample of its nodes. An adapter's own tests call
 //! [`check`] on a fixture and assert the list is empty; the trait
-//! documentation ([`AstAdapter`]) states the pairs it tests.
+//! documentation ([`ArborAdapter`]) states the pairs it tests.
 
-use crate::graph::adapter::{AstAdapter, NodeId, PlanAxis, StepPlan};
+use crate::graph::adapter::{ArborAdapter, NodeId, PlanAxis, StepPlan};
 
 /// Walk `adapter` breadth-first from its root, at most `budget`
 /// nodes, and report every contract the sample breaks: a child's
@@ -15,7 +15,7 @@ use crate::graph::adapter::{AstAdapter, NodeId, PlanAxis, StepPlan};
 /// `select` for a child's name (where the adapter answers one)
 /// finds exactly what the walk finds, when the walk fits the
 /// budget. Empty means the sample conforms.
-pub fn check(adapter: &dyn AstAdapter, budget: usize) -> Vec<String> {
+pub fn check(adapter: &dyn ArborAdapter, budget: usize) -> Vec<String> {
     let mut findings = Vec::new();
     let root = adapter.root();
     let mut queue = std::collections::VecDeque::from([root]);
@@ -76,8 +76,9 @@ pub fn check(adapter: &dyn AstAdapter, budget: usize) -> Vec<String> {
             }
         }
         let names = adapter.property_names(n);
-        for (p, _) in adapter.properties(n) {
-            if !names.contains(&p) {
+        // (a property with no value is not listed: `property_names`)
+        for (p, v) in adapter.properties(n) {
+            if !matches!(v, crate::Value::Null) && !names.contains(&p) {
                 findings.push(format!(
                     "{n:?} has property {p:?} but property_names omits it"
                 ));
@@ -98,7 +99,7 @@ pub fn check(adapter: &dyn AstAdapter, budget: usize) -> Vec<String> {
 /// A descendant `select` for `name` from `root` against the walk,
 /// when the walk stays within `budget`.
 fn check_descendant_select(
-    adapter: &dyn AstAdapter,
+    adapter: &dyn ArborAdapter,
     root: NodeId,
     name: &str,
     budget: usize,

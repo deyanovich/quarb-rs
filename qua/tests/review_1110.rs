@@ -2239,10 +2239,23 @@ fn sh_is_a_name_and_a_comment_is_whitespace() {
         "ls"
     );
     // the retired command is still refused where a command stands
+    // (a lex error, as every retired spelling is)
     for q in ["= 1 | sh(echo hi)", "= sh(echo hi)"] {
         let e = refused(&d, &[q]);
-        assert!(e.contains("the sh(cmd) command is retired"), "{q}: {e}");
+        assert!(
+            e.starts_with("error SYNTAX (query): lex error: the sh(cmd) command is retired"),
+            "{q}: {e}"
+        );
     }
+    // a program named `sh` of a mounted directory is that
+    // environment's command (the backlog's WI73)
+    assert_eq!(
+        ok(
+            &d,
+            &[r#"= "hello" | u:sh("-c"; "wc -c")"#, "u=exec:/usr/bin"]
+        ),
+        "6"
+    );
 
     for q in [
         "= 1 | (!! c )@(1; 2)",

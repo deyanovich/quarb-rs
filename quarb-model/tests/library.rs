@@ -2,7 +2,7 @@
 //! is written through a role, the reverse value form from a
 //! role-named target, and two models over one base used by a third.
 
-use quarb::AstAdapter as _;
+use quarb::ArborAdapter as _;
 use quarb_json::JsonAdapter;
 use quarb_model::{ModelAdapter, parse_model, parse_model_file};
 

@@ -3,7 +3,7 @@
 //! one per element, every element backlinks, and an edge over a
 //! list field connects the whole product.
 
-use quarb::AstAdapter as _;
+use quarb::ArborAdapter as _;
 use quarb_json::JsonAdapter;
 use quarb_model::{ModelAdapter, parse_model};
 

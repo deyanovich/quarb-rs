@@ -39,7 +39,7 @@ A program that fails the greeting is refused at the mount. One
 that stops answering after it, its stream closed or a line that is
 no message, is told by a warning, `SERVE_UNANSWERED`: a question
 left unanswered takes what its kind answers by default (no
-children, no name, no property), so the answer may be short.
+children, no name, no property), so the result may be short.
 
 ## Where it is used
 

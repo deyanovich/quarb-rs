@@ -4,10 +4,10 @@
 //! crosslinks one step deep, and the operands (depth, traits, props,
 //! `%`, columns).
 
-use quarb::{AstAdapter, NodeId, QueryResult, Value};
+use quarb::{ArborAdapter, NodeId, QueryResult, Value};
 use std::path::PathBuf;
 
-fn text(q: &str, a: &impl AstAdapter) -> String {
+fn text(q: &str, a: &impl ArborAdapter) -> String {
     match quarb::run(q, a).unwrap() {
         QueryResult::Values(vs) => {
             assert_eq!(vs.len(), 1, "{q}: one text value, got {vs:?}");
@@ -20,7 +20,7 @@ fn text(q: &str, a: &impl AstAdapter) -> String {
     }
 }
 
-fn refused(q: &str, a: &impl AstAdapter) -> String {
+fn refused(q: &str, a: &impl ArborAdapter) -> String {
     match quarb::run(q, a) {
         Ok(v) => panic!("{q}: expected a refusal, got {v:?}"),
         Err(e) => e.to_string(),
@@ -151,10 +151,13 @@ fn a_document_hangs_its_starting_points_by_their_path() {
     ├── 1  Ahmed
     └── 2  Ernest"
     );
-    // props names the properties, % gives them as a record
+    // props names the properties, % gives them as a record (the
+    // root's child `archives` is a node, drawn beneath it, and no
+    // property: the user's ruling of 2026-12-22, L103. The root's
+    // line named it, `/ ::archives`.)
     assert_eq!(
         text("/archives/gro/entries/1 @| tree(-d=0 --props)", &d),
-        "/ ::archives\n└┄┄ archives/gro/entries\n    └── 1 ::surname ::given"
+        "/\n└┄┄ archives/gro/entries\n    └── 1 ::surname ::given"
     );
     assert_eq!(
         text("/archives/gro/entries/2 @| tree(-d=0 -r)", &d),
@@ -264,7 +267,7 @@ s
 /// to a company, `founded_by` back.
 struct Firm;
 
-impl AstAdapter for Firm {
+impl ArborAdapter for Firm {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -380,11 +383,10 @@ fn short_switches_bundle_as_in_the_shell() {
         other => panic!("{q}: {other:?}"),
     };
     assert_eq!(text("/a @| tree(-d=1 -tp)"), text("/a @| tree(-d=1 -t -p)"));
-    // --kind prints the first trait alone, where -t prints them all
-    assert_eq!(
-        text("/a @| tree(-d=1 -k)"),
-        "/ <object>\n└── a <object>\n    └── x <number>"
-    );
+    // --kind prints the first trait alone, where -t prints them all;
+    // an object carries no trait and has no word beside it (it
+    // carried `object` until 0.80)
+    assert_eq!(text("/a @| tree(-d=1 -k)"), "/\n└── a\n    └── x <number>");
     assert_eq!(
         text("/a @| tree(-d=1 -kt)"),
         text("/a @| tree(-d=1 --kind --traits)")
@@ -458,7 +460,7 @@ fn leaf_runs_collapse_sampling_and_the_record_part() {
     );
     assert_eq!(
         text("/flat/* @| tree(-d=0 -k)"),
-        "/ <object>\n└┄┄ flat\n    ├── 1 <string>\n    ├── 2 <string>\n    ├── 3 <string>\n    └── 4 <string>"
+        "/\n└┄┄ flat\n    ├── 1 <string>\n    ├── 2 <string>\n    ├── 3 <string>\n    └── 4 <string>"
     );
     // --sample=n: the first n, then the more line
     assert_eq!(
@@ -612,7 +614,7 @@ fn alike_subtrees_are_the_first_and_a_count() {
     // that differs from item to item keeps the lines apart
     assert_eq!(
         text("/books @| tree(-k -d=1)"),
-        "/ <object>\n└── books <list>\n    ├── 1 <object>\n    └── … ×3"
+        "/\n└── books <list>\n    ├── 1\n    └── … ×3"
     );
     assert_eq!(
         text("/books @| tree(-r -d=1)"),
@@ -644,5 +646,68 @@ fn alike_subtrees_are_the_first_and_a_count() {
     assert_eq!(
         text("/books @| tree(-d=1 --sample=3)"),
         "/\n└── books\n    ├── 1\n    ├── … ×2\n    └── … and 1 more"
+    );
+}
+
+/// Two runs of alike siblings under one parent are each the first
+/// and a count. (The second run's first node was taken to stand
+/// where it was drawn, before the line that closed the first run
+/// went in ahead of it: its own line counted among the lines below
+/// it, so no sibling after it read alike, and the second run was
+/// drawn whole. Found while mending the review's graph B15.)
+#[test]
+fn a_second_run_of_alike_siblings_collapses_too() {
+    let item = "<x/><y><z/></y>";
+    let d = quarb_xml::XmlAdapter::parse(&format!(
+        "<r><a>{item}</a><a>{item}</a><a>{item}</a>\
+         <b>{item}</b><b>{item}</b><b>{item}</b></r>"
+    ))
+    .unwrap();
+    assert_eq!(
+        text("^ | tree", &d),
+        "/\n└── r\n    ├── a\n    │   ├── x\n    │   └── y\n    │       └── z\n    \
+         ├── … ×2\n    ├── b\n    │   ├── x\n    │   └── y\n    │       └── z\n    \
+         └── … ×2"
+    );
+    // a run, a node unlike it, and a run again
+    let d = quarb_xml::XmlAdapter::parse(&format!(
+        "<r><a>{item}</a><a>{item}</a><a>{item}</a><c><x/></c>\
+         <a>{item}</a><a>{item}</a><a>{item}</a></r>"
+    ))
+    .unwrap();
+    assert_eq!(
+        text("^ | tree(-d=2)", &d),
+        "/\n└── r\n    ├── a\n    ├── … ×2\n    ├── c\n    ├── a\n    └── … ×2"
+    );
+}
+
+/// A source nested thousands of levels deep is drawn: a level of
+/// the drawing is a level of recursion, and each asks for its
+/// stack. (`^ | tree` over an XML nested 6,000 deep ended the
+/// process on a stack overflow, and one nested 3,000 deep gave no
+/// answer in ten seconds: the review of 2026-12-17, graph B15.
+/// A test's thread has a quarter of the main thread's stack.)
+#[test]
+fn a_deep_source_is_drawn() {
+    let depth = 3000;
+    let xml = format!("{}{}", "<n>".repeat(depth), "</n>".repeat(depth));
+    let d = quarb_xml::XmlAdapter::parse(&xml).unwrap();
+    let started = std::time::Instant::now();
+    let drawn = text("^ | tree", &d);
+    assert_eq!(drawn.lines().count(), depth + 1);
+    assert!(
+        drawn
+            .lines()
+            .last()
+            .unwrap()
+            .trim_start()
+            .ends_with("└── n")
+    );
+    // (the drawing is as long as the square of the depth, and is
+    // made in that time: seconds would be the copies come back)
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
     );
 }

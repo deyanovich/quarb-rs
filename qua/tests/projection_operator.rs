@@ -122,11 +122,11 @@ fn a_register_or_an_expression_supplies_the_structure() {
         "@(:index; ::name; :::k)"
     );
     assert_eq!(
-        one("= q(@(:index; ::name)) | .cols | /rows/*:$.cols @| #"),
+        one("^ | q(@(:index; ::name)) | .cols | /rows/*:$.cols @| #"),
         "#(@(1; \"Iliad\");\n  @(2; \"Anna Karenina\"))"
     );
     assert_eq!(
-        one("= q(%(::name; ::pages)) | .cols | /rows/*:$.cols @| #"),
+        one("^ | q(%(::name; ::pages)) | .cols | /rows/*:$.cols @| #"),
         "#(@(name; pages);\n  %(\"Iliad\"; 683);\n  %(\"Anna Karenina\"; 474))"
     );
     // a null read later in a pipeline stays null (the survival is
@@ -285,7 +285,7 @@ fn a_node_as_a_record_item_is_its_property_projections() {
     let iliad = "%(name = \"Iliad\"; pages = 683)";
     // a mark, an absolute path, a witness by number
     assert_eq!(one("/rows/*[1] .R | %($$.R)"), iliad);
-    assert_eq!(one("= %(^/rows/*[1])"), iliad);
+    assert_eq!(one("^ | %(^/rows/*[1])"), iliad);
     assert_eq!(one("/rows/*[2] | %(^/rows/*[1])"), iliad);
     assert_eq!(one("/rows/*[2] <=> /rows/*[::pages = 683] | %($$1)"), iliad);
     // the alternate form of `$$.R | %`
@@ -305,14 +305,14 @@ fn a_node_as_a_record_item_is_its_property_projections() {
     );
     // several nodes: one record of lists, aligned by node
     assert_eq!(
-        one("= %(^/rows/*)"),
+        one("^ | %(^/rows/*)"),
         "%(name = @(\"Iliad\"; \"Anna Karenina\"); pages = @(683; 474))"
     );
     // no node: no field
-    assert_eq!(one("= %(^/none/*)"), "%()");
+    assert_eq!(one("^ | %(^/none/*)"), "%()");
     // with a key the item is what it was: the node, or a path's test
     assert!(one("/rows/*[1] .R | %(t = $$.R) | :t").starts_with('/'));
-    assert_eq!(one("= %(t = ^/rows/*[1])"), "%(t = true)");
+    assert_eq!(one("^ | %(t = ^/rows/*[1])"), "%(t = true)");
 
     // a name met twice is refused when the record is built
     for q in [
@@ -335,7 +335,7 @@ fn a_node_as_a_record_item_is_its_property_projections() {
     assert!(e.contains("which is no node"), "{e}");
     // and it unparses as written
     fixpoint("/rows/*[1] .R | %($$.R; n = 1)");
-    fixpoint("= %(^/rows/*[1])");
+    fixpoint("^ | %(^/rows/*[1])");
 }
 
 /// `| %` on a list of nodes is the column view of the nodes'
@@ -345,7 +345,7 @@ fn a_node_as_a_record_item_is_its_property_projections() {
 fn the_record_of_a_list_of_nodes_is_their_column_view() {
     let columns = "%(name = @(\"Iliad\"; \"Anna Karenina\"); pages = @(683; 474))";
     assert_eq!(one("/rows/* @| (@@_) | %"), columns);
-    assert_eq!(one("/rows/* @| (@@_) | %"), one("= %(^/rows/*)"));
+    assert_eq!(one("/rows/* @| (@@_) | %"), one("^ | %(^/rows/*)"));
     assert_eq!(one("/rows/* @| (@@_) | %"), one("/rows/* | % @| %"));
     // a node among records is read as its record
     assert_eq!(
@@ -383,15 +383,15 @@ fn a_table_shape_in_a_quarq_is_a_projector() {
     assert_eq!(one("= q(@(#(::name))) | type"), "list");
     // pushed and projected, as the direct form projects
     assert_eq!(
-        one("= q(#(::name; p = ::pages)) | .s | /rows/*[1]:$.s"),
+        one("^ | q(#(::name; p = ::pages)) | .s | /rows/*[1]:$.s"),
         "#(@(name; p);\n  %(\"Iliad\"; 683))"
     );
     assert_eq!(
-        one("= q(%(t = #(::name; p = ::pages))) | .p | /rows/*[1]:$.p | :t | :p"),
+        one("^ | q(%(t = #(::name; p = ::pages))) | .p | /rows/*[1]:$.p | :t | :p"),
         one("/rows/*[1]:%(t = #(::name; p = ::pages)) | :t | :p")
     );
     assert_eq!(
-        one("= q(%(t = #(::name; p = ::pages))) | .p | /rows/*[1]:$.p | :t | :p"),
+        one("^ | q(%(t = #(::name; p = ::pages))) | .p | /rows/*[1]:$.p | :t | :p"),
         "@(683)"
     );
     // what holds more than projectors, or a command's option, is a

@@ -141,8 +141,9 @@ fn a_word_that_names_no_built_in_unit_stays_a_text() {
     assert_eq!(answer("= 1E3 | type"), "float");
     assert_eq!(answer("= 12 | type"), "int");
     // the calendar's units make a literal too, a calendar offset,
-    // which is no span; a fraction glued to one does not
+    // which is no span; a fraction glued to one is the quantity as
+    // well since 0.80 (the user's ruling of 2026-12-22, L96)
     assert_eq!(answer("= 1y | type"), "quantity");
     assert_eq!(answer("= 18mo | type"), "quantity");
-    assert_eq!(answer("= 1.5y | type"), "text");
+    assert_eq!(answer("= 1.5y | type"), "quantity");
 }

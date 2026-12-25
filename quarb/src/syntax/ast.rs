@@ -644,6 +644,9 @@ pub const CORE_KEYS: &[&str] = &[
     "@provenance",
     "%origin",
     "@origin",
+    "node-digest",
+    "ancestry-digest",
+    "subtree-digest",
 ];
 
 /// A reference into a thread's register (spec: The Capsa). The
@@ -842,13 +845,19 @@ pub fn fresh_name(name: &str, expansion: usize) -> String {
 /// called where a recall names it: `%($.&t)` is `%(t = …)`.
 pub fn written_name(name: &str) -> &str {
     let mut rest = template_bare(name).unwrap_or(name);
-    if let Some(after) = rest.strip_prefix('\u{3}')
-        && let Some((number, tail)) = after.split_once('\u{3}')
-        && number.chars().all(|c| c.is_ascii_digit())
-    {
+    // (a name made fresh inside a macro that another macro's quarq
+    // invokes bears a number for each expansion, the outer one
+    // first: `%($.v)` there was `%("\u{3}1\u{3}v" = …)`)
+    while let Some((_, tail)) = fresh_parts(rest) {
         rest = tail;
     }
     rest.strip_prefix(PRIVATE).unwrap_or(rest)
+}
+
+/// A fresh name's outermost number and what stands after it.
+fn fresh_parts(name: &str) -> Option<(&str, &str)> {
+    let (number, tail) = name.strip_prefix('\u{3}')?.split_once('\u{3}')?;
+    (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit())).then_some((number, tail))
 }
 
 /// Whether a name is a fresh one.
@@ -858,16 +867,25 @@ pub fn is_fresh_name(name: &str) -> bool {
 
 /// A binder's name as shown: a fresh name as the written name and
 /// its expansion's number joined by a middle dot (`t·1`), a
-/// template-marked one bare, any other as it is.
+/// template-marked one bare, any other as it is. A name made fresh
+/// in a macro that another macro's quarq invokes was made fresh
+/// twice, and shows both numbers in the order of the expansions,
+/// `v·1·3`: the two keep apart what two invocations of either macro
+/// push. (It showed the inner mark raw and in quotes,
+/// `."\u{3}1\u{3}v·3"`.)
 pub fn display_name(name: &str) -> String {
-    if let Some(rest) = name.strip_prefix('\u{3}')
-        && let Some((n, written)) = rest.split_once('\u{3}')
-    {
-        let written = written.strip_prefix(PRIVATE).unwrap_or(written);
-        return format!("{written}·{n}");
+    let mut numbers: Vec<&str> = Vec::new();
+    let mut rest = template_bare(name).unwrap_or(name);
+    while let Some((number, tail)) = fresh_parts(rest) {
+        numbers.push(number);
+        rest = tail;
     }
-    let bare = template_bare(name).unwrap_or(name);
-    bare.strip_prefix(PRIVATE).unwrap_or(bare).to_string()
+    let mut shown = rest.strip_prefix(PRIVATE).unwrap_or(rest).to_string();
+    for number in numbers.iter().rev() {
+        shown.push('·');
+        shown.push_str(number);
+    }
+    shown
 }
 
 /// Where a trait written on a value belongs: the pointer of the
@@ -1445,18 +1463,72 @@ pub enum Bound {
     Param(String),
 }
 
+/// The place of a comparison among the comparisons of a run: a
+/// number it is given when it is parsed, which every copy of it
+/// keeps. What a run tells once for a comparison as written, and
+/// what it counts for one, is kept under it.
+///
+/// (The place was the address of the comparison's left side. An
+/// address names a place only while nothing is copied, and `map`
+/// evaluates a copy of its body: the second `map` of a query got
+/// its copy where the first one's had stood, two comparisons were
+/// told as one, and a warning was lost to the looks the first had
+/// spent. The review of 2026-12-17, values B3.)
+///
+/// The default is no place: a comparison built to be printed, which
+/// no run reads.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Site(u32);
+
+/// A place prints without its number: two parses of one text are
+/// one tree as they print, and the parser's tests hold them so.
+impl std::fmt::Debug for Site {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Site")
+    }
+}
+
+impl Site {
+    /// A place no other comparison has, with `links` places in all
+    /// reserved from it: one for a comparison, one for each operator
+    /// of a chain.
+    pub fn fresh(links: usize) -> Site {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let links = u32::try_from(links.max(1)).unwrap_or(u32::MAX);
+        Site(NEXT.fetch_add(links, Ordering::Relaxed))
+    }
+
+    /// The place of the comparison `i` of a chain, from zero.
+    pub fn link(self, i: usize) -> Site {
+        match self.0 {
+            0 => self,
+            n => Site(n.wrapping_add(i as u32)),
+        }
+    }
+
+    /// The key the run's tallies keep this place under: zero where
+    /// there is none.
+    pub(crate) fn key(self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// A boolean predicate expression.
 #[derive(Debug, Clone)]
 pub enum PredExpr {
     Or(Box<PredExpr>, Box<PredExpr>),
     And(Box<PredExpr>, Box<PredExpr>),
     Not(Box<PredExpr>),
-    /// A comparison between two operands.
-    Compare(Operand, CmpOp, Operand),
+    /// A comparison between two operands, with its place among the
+    /// run's comparisons ([`Site`]).
+    Compare(Operand, CmpOp, Operand, Site),
     /// A comparison chain `a R b S c …` (spec: Chains in
     /// Predicates): the conjunction of the adjacent comparisons,
-    /// every operand evaluated once. Two or more operators.
-    Chain(Vec<Operand>, Vec<CmpOp>),
+    /// every operand evaluated once. Two or more operators. Its
+    /// [`Site`] is its first comparison's, and the others follow it
+    /// ([`Site::link`]).
+    Chain(Vec<Operand>, Vec<CmpOp>, Site),
     /// A bare operand, taken for its truthiness (a structural path is
     /// truthy when it selects any node; a projection when its value is
     /// truthy).

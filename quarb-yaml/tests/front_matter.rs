@@ -89,3 +89,24 @@ fn what_is_no_header_is_left_to_the_reader() {
     assert_eq!(entries[0].1.to_string(), s("one\n---\ntwo\n").to_string());
     assert_eq!(body, "Text.\n");
 }
+
+/// The block is read by the one reader of YAML, as a file is: a key
+/// is named by the text it is written as, a merge key is applied,
+/// and a float that is no finite number stays the number it is (the
+/// review of 2026-12-17, adapters W1).
+#[test]
+fn a_header_is_read_by_the_reader_of_a_file() {
+    let (entries, _) = front_matter(
+        "---\n0x1F: hex\nTrue: yes\n~: nothing\nbase: &b {x: 1}\nmerged:\n  <<: *b\n  y: 2\n\
+         far: .inf\n---\n",
+    )
+    .unwrap();
+    let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, ["0x1F", "True", "~", "base", "merged", "far"]);
+    let get = |k: &str| entries.iter().find(|(n, _)| n == k).unwrap().1.clone();
+    assert_eq!(get("merged").to_string(), "%(y = 2; x = 1)");
+    assert!(matches!(get("far"), Value::Float(f) if f == f64::INFINITY));
+    // the text `"31"` beside the number `31`: two keys to YAML, one
+    // name here, and no header
+    assert!(front_matter("---\n\"31\": a\n31: b\n---\nText.\n").is_none());
+}

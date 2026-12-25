@@ -16,6 +16,14 @@
 //! with that gate. The generator is
 //! logs/wip-0790/new-tests/gen_twins.py.
 //!
+//! One answer is each format's own and is no twin's: `:::type` of a
+//! container, `object` and `array` in JSON, `mapping` and `sequence`
+//! in YAML, `table` and `array` in TOML (the user's ruling of
+//! 2026-12-22). The two transcripts that read it, `/teams/1:::type`
+//! and `/teams/*/members/*[:::type = "object"] @| count` of
+//! reference/adapter-metadata.tex, were held for YAML and TOML and
+//! have left the table; the words are held in container_types.rs.
+//!
 //! Before 0.79 the CBOR reader answered null for a list-valued
 //! property and resolved no `$ref`, and 87 of these differed.
 
@@ -148,4 +156,70 @@ fn a_twin_answers_what_its_json_file_answers() {
         differing.len(),
         differing.join("\n")
     );
+}
+
+/// A list's items are its children and no properties of the list,
+/// under CBOR as under JSON: a list of scalars answered its items
+/// under their ordinals, `tags::1`, and listed them in `:props` and
+/// in its record, `%("1" = "tragedy"; "2" = "verse")`, where the JSON
+/// reader answers null and `%()`. So the list's node digest parted,
+/// and every subtree digest above it, the root's among them, between
+/// a JSON file and its CBOR twin (lang's finding of 2026-12-23 from
+/// its twin gate; as old as 0.79.0). The CBOR bytes are written here
+/// by hand: a map of one key, a list of one map, texts.
+#[test]
+fn a_cbor_lists_items_are_no_properties_of_the_list() {
+    let dir = std::env::temp_dir().join(format!("quarb-twins-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("nn.json"),
+        r#"{"books": [{"title": "Hamlet", "tags": ["tragedy", "verse"]}]}"#,
+    )
+    .unwrap();
+    let text = |s: &str| {
+        let mut b = vec![0x60 + s.len() as u8];
+        b.extend(s.as_bytes());
+        b
+    };
+    let mut cbor = vec![0xA1];
+    cbor.extend(text("books"));
+    cbor.extend([0x81, 0xA2]);
+    cbor.extend(text("title"));
+    cbor.extend(text("Hamlet"));
+    cbor.extend(text("tags"));
+    cbor.push(0x82);
+    cbor.extend(text("tragedy"));
+    cbor.extend(text("verse"));
+    std::fs::write(dir.join("nn.cbor"), cbor).unwrap();
+    let answer = |query: &str, file: &str| {
+        let (code, out, _) = qua(&dir, &[query.to_string(), file.to_string()]);
+        assert_eq!(code, Some(0), "{query} {file}");
+        String::from_utf8(out).unwrap().trim_end().to_string()
+    };
+    for (query, said) in [
+        ("/books/1/tags | %", "%()"),
+        ("/books/1/tags | :props", "@()"),
+        ("/books/1/tags::1", "null"),
+        ("/books/1/tags/1::", "tragedy"),
+        ("/books/1::tags", "@(\"tragedy\"; \"verse\")"),
+        (
+            "/books/1 | %",
+            "%(title = \"Hamlet\"; tags = @(\"tragedy\"; \"verse\"))",
+        ),
+    ] {
+        assert_eq!(answer(query, "nn.json"), said, "{query}, JSON");
+        assert_eq!(answer(query, "nn.cbor"), said, "{query}, CBOR");
+    }
+    // the digests of the two agree, node by node and at the root
+    for query in ["//* | :node-digest", "^:subtree-digest"] {
+        let json = answer(query, "nn.json");
+        assert!(
+            json.lines()
+                .all(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())),
+            "{json}"
+        );
+        assert_eq!(answer(query, "nn.cbor"), json, "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

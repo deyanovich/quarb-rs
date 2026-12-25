@@ -368,9 +368,8 @@ def convert(source, dest=None) -> Path:
     notebook's cell a mount statement stands on a line of its own.
 
     The kernel's session takes a model cell as ``quai --run`` takes
-    a file's (the user's ruling of 2026-12-02): its mounts applied
-    together, its declarations over the sources, its definitions in
-    the table. So every file converts. Nothing is run and no output
+    a file's: its mounts applied together, its declarations over the
+    sources, its definitions in the table. So every file converts. Nothing is run and no output
     is written: the cells answer when the notebook is run.
 
     A target written relative to the file resolves against the

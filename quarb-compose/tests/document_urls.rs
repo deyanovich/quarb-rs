@@ -3,13 +3,13 @@
 //! through `with_document_urls`, fragment included, and trait
 //! tests reach the graft.
 
-use quarb::{AstAdapter, NodeId, QueryResult};
+use quarb::{ArborAdapter, NodeId, QueryResult};
 use quarb_compose::{ComposeAdapter, DocumentGraft};
 
 /// A two-page site as an in-memory tree: root → two html leaves.
 struct Pages(Vec<(&'static str, &'static str)>);
 
-impl AstAdapter for Pages {
+impl ArborAdapter for Pages {
     fn root(&self) -> NodeId {
         NodeId(0)
     }

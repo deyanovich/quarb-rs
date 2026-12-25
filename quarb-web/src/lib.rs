@@ -34,7 +34,7 @@ pub use contract::*;
 pub use memory::{MemoryStore, PageFile, SiteInput};
 
 use quarb::adapter::Provenance;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_text::TextModel;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -509,7 +509,7 @@ fn list(v: &[String]) -> Value {
     Value::list(v.iter().cloned().map(Value::Str).collect())
 }
 
-impl<S: WebStore> AstAdapter for WebAdapter<S> {
+impl<S: WebStore> ArborAdapter for WebAdapter<S> {
     fn root(&self) -> NodeId {
         self.encode(Node::Root)
     }
@@ -856,7 +856,6 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
             }
             Node::Row(k, 0) => {
                 let r = self.row(k)?;
-                let a = &r.analytics;
                 let v = match name {
                     "title" => r.title.clone().map(Value::Str),
                     "href" | "url" => r.url.clone().map(Value::Str),
@@ -870,12 +869,11 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
                     "description" => r.description.clone().map(Value::Str),
                     "published" => r.published.clone(),
                     "modified" => r.modified.clone(),
-                    "depth" => Some(Value::Int(r.depth as i64)),
-                    "in_degree" | "in-degree" => Some(Value::Int(a.in_degree as i64)),
-                    "out_degree" | "out-degree" => Some(Value::Int(a.out_degree as i64)),
-                    "mutual_degree" | "mutual-degree" => Some(Value::Int(a.mutual_degree as i64)),
-                    "pagerank" => Some(Value::Float(a.pagerank)),
-                    "redlinks" => Some(Value::Int(a.redlinks as i64)),
+                    // (the three degrees, the rank and the count of
+                    // dead links are annotations, read at `:::`: the
+                    // user's ruling of 2026-12-23 on L116. So is a
+                    // page's depth in its site, `:::site-depth`, by
+                    // his ruling of the same day on L120.)
                     "link" if r.kind == PageKind::Page => Some(Value::record(vec![
                         (
                             "title".to_string(),
@@ -967,14 +965,6 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
                 if r.modified.is_some() {
                     names.push("modified");
                 }
-                names.extend([
-                    "depth",
-                    "in-degree",
-                    "out-degree",
-                    "mutual-degree",
-                    "pagerank",
-                    "redlinks",
-                ]);
                 names.into_iter().map(str::to_string).collect()
             }
             Node::Row(..) => match self.graft_node(id) {
@@ -1024,14 +1014,18 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
             "n-links",
             "base",
             "hierarchy",
-            "path",
-            "depth",
+            "site-depth",
             "rank",
             "kind",
             "key",
             "redirect",
             "category",
             "size",
+            "in-degree",
+            "out-degree",
+            "mutual-degree",
+            "pagerank",
+            "redlinks",
         ]
     }
 
@@ -1061,8 +1055,59 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
             Node::Row(k, 0) => {
                 let r = self.row(k)?;
                 match key {
-                    "path" => Some(Value::Str(r.path.clone())),
-                    "depth" => Some(Value::Int(r.depth as i64)),
+                    // What the level computes of a page is an
+                    // annotation (the user's ruling of 2026-12-23 on
+                    // L116: "the annotation belongs in :::, so my
+                    // understanding of this solution is that we
+                    // simply remove the :: alias for those"): the
+                    // three degrees and the count of dead links,
+                    // which the other pages of the crawl give it, and
+                    // its rank, which an iteration computes. They
+                    // were properties, in a page's record and so in
+                    // its digests, which then moved with the extent
+                    // of the crawl.
+                    "in-degree" => Some(Value::Int(r.analytics.in_degree as i64)),
+                    "out-degree" => Some(Value::Int(r.analytics.out_degree as i64)),
+                    "mutual-degree" => Some(Value::Int(r.analytics.mutual_degree as i64)),
+                    "pagerank" => Some(Value::Float(r.analytics.pagerank)),
+                    "redlinks" => Some(Value::Int(r.analytics.redlinks as i64)),
+                    // (a read of one at `::`, as 0.79 had them, is
+                    // told where it went)
+                    quarb::adapter::PROPERTIES_MOVED => Some(Value::record(
+                        [
+                            ("in-degree", "in-degree"),
+                            ("in_degree", "in-degree"),
+                            ("out-degree", "out-degree"),
+                            ("out_degree", "out-degree"),
+                            ("mutual-degree", "mutual-degree"),
+                            ("mutual_degree", "mutual-degree"),
+                            ("pagerank", "pagerank"),
+                            ("redlinks", "redlinks"),
+                            ("depth", "site-depth"),
+                        ]
+                        .into_iter()
+                        .map(|(was, now)| {
+                            (
+                                was.to_string(),
+                                Value::Str(format!(
+                                    "the web level's '{was}' is an annotation since 0.80: \
+                                     ':::{now}'"
+                                )),
+                            )
+                        })
+                        .collect(),
+                    )),
+                    // A page's depth in its site's tree of pages
+                    // (the user's ruling of 2026-12-23 on L120,
+                    // "agreed, (a)": an annotation under a name of
+                    // its own, where the core's `:depth` counts from
+                    // the arbor's root). Until 0.80 it was the
+                    // property `depth`, and the annotation of that
+                    // name was read by no spelling. The annotation
+                    // `path` is gone with it: the property `path`
+                    // is the page's own, and the annotation repeated
+                    // it.
+                    "site-depth" => Some(Value::Int(r.depth as i64)),
                     "rank" => Some(Value::Int(r.tree_rank as i64)),
                     "kind" => Some(Value::Str(r.kind.name().to_string())),
                     "key" => Some(Value::Int(r.key.0 as i64)),
@@ -1599,9 +1644,27 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
                         // 0.78 it was the path alone, and two pages
                         // of one path in two sites of one store
                         // answered one identifier.
+                        //
+                        // Each level is a step, written as a step
+                        // writes a name (the user's ruling of
+                        // 2026-12-23 on L123, "(a)": "An identifier
+                        // is steps"): the site's host, then each
+                        // segment of the page's path. Until 0.80 the
+                        // two were joined as they stood, so a segment
+                        // that holds a mark of the provenance string
+                        // was written bare.
+                        let steps = |path: &str| {
+                            path.split('/')
+                                .filter(|segment| !segment.is_empty())
+                                .map(quarb::step_name)
+                                .collect::<Vec<_>>()
+                                .join("/")
+                        };
                         let dpid = match self.site_row(r.site) {
-                            Some(site) => format!("{}/{}", site.host, r.path),
-                            None => r.path.clone(),
+                            Some(site) => {
+                                format!("{}/{}", quarb::step_name(&site.host), steps(&r.path))
+                            }
+                            None => steps(&r.path),
                         };
                         Provenance {
                             claim: r.url.clone(),

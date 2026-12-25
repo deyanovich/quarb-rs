@@ -14,25 +14,25 @@
 //! caption stays the node's lemma (the document-tables round, 2026-11-08).
 
 use crate::NodeId;
-use crate::graph::adapter::AstAdapter;
+use crate::graph::adapter::ArborAdapter;
 use crate::value::{Table, Value};
 
-fn has_trait(adapter: &impl AstAdapter, node: NodeId, t: &str) -> bool {
+fn has_trait(adapter: &(impl ArborAdapter + ?Sized), node: NodeId, t: &str) -> bool {
     adapter.traits(node).iter().any(|x| x == t)
 }
 
-fn local_name(adapter: &impl AstAdapter, node: NodeId) -> String {
+pub(crate) fn local_name(adapter: &(impl ArborAdapter + ?Sized), node: NodeId) -> String {
     adapter
         .name(node)
         .map(|n| n.rsplit(':').next().unwrap_or("").to_ascii_lowercase())
         .unwrap_or_default()
 }
 
-fn is_row(adapter: &impl AstAdapter, node: NodeId) -> bool {
+fn is_row(adapter: &(impl ArborAdapter + ?Sized), node: NodeId) -> bool {
     has_trait(adapter, node, "row") || matches!(local_name(adapter, node).as_str(), "tr" | "row")
 }
 
-fn is_cell(adapter: &impl AstAdapter, node: NodeId) -> bool {
+fn is_cell(adapter: &(impl ArborAdapter + ?Sized), node: NodeId) -> bool {
     has_trait(adapter, node, "cell")
         || matches!(local_name(adapter, node).as_str(), "th" | "td" | "cell")
 }
@@ -44,7 +44,12 @@ fn is_cell(adapter: &impl AstAdapter, node: NodeId) -> bool {
 const MAX_COLSPAN: usize = 1000;
 const MAX_ROWSPAN: usize = 65534;
 
-fn span_of(adapter: &impl AstAdapter, node: NodeId, names: &[&str], max: usize) -> usize {
+fn span_of(
+    adapter: &(impl ArborAdapter + ?Sized),
+    node: NodeId,
+    names: &[&str],
+    max: usize,
+) -> usize {
     names
         .iter()
         .find_map(|n| adapter.property(node, n))
@@ -213,12 +218,12 @@ impl Default for ReadOptions {
 /// `:::sci` true on every node, so each table the mount builds is
 /// read as `#(--sci)` reads it and `clean` over its nodes as
 /// `clean(--sci)` does.
-pub struct Scientific<A: AstAdapter> {
+pub struct Scientific<A: ArborAdapter> {
     pub inner: A,
 }
 
-impl<A: AstAdapter> AstAdapter for Scientific<A> {
-    crate::forward_ast_adapter!(inner; except metadata);
+impl<A: ArborAdapter> ArborAdapter for Scientific<A> {
+    crate::forward_arbor_adapter!(inner; except metadata);
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         if key == "sci" {
             return Some(Value::Bool(true));
@@ -229,7 +234,7 @@ impl<A: AstAdapter> AstAdapter for Scientific<A> {
 
 /// Whether `node` stands in a mount opened under the scientific
 /// reading.
-pub(crate) fn scientific_at(adapter: &impl AstAdapter, node: NodeId) -> bool {
+pub(crate) fn scientific_at(adapter: &(impl ArborAdapter + ?Sized), node: NodeId) -> bool {
     matches!(adapter.metadata(node, "sci"), Some(Value::Bool(true)))
 }
 
@@ -377,7 +382,7 @@ enum Place {
 }
 
 fn rows_under(
-    adapter: &impl AstAdapter,
+    adapter: &(impl ArborAdapter + ?Sized),
     node: NodeId,
     root: NodeId,
     rows: &mut Vec<(NodeId, Place)>,
@@ -435,7 +440,7 @@ fn strip_trailing_mark(text: &str) -> &str {
 /// text. (Every superscript that was a number was dropped as a mark:
 /// `5 m<sup>2</sup>` read five metres.)
 fn cell_text(
-    adapter: &impl AstAdapter,
+    adapter: &(impl ArborAdapter + ?Sized),
     cell: NodeId,
     label: Option<&str>,
     sci: bool,
@@ -500,7 +505,7 @@ fn cell_text(
 
 /// Whether a table stands anywhere below `node` (a nested table in
 /// a cell).
-fn holds_table(adapter: &impl AstAdapter, node: NodeId) -> bool {
+fn holds_table(adapter: &(impl ArborAdapter + ?Sized), node: NodeId) -> bool {
     let mut stack = adapter.children(node);
     while let Some(n) = stack.pop() {
         if has_trait(adapter, n, "tabula") {
@@ -512,7 +517,7 @@ fn holds_table(adapter: &impl AstAdapter, node: NodeId) -> bool {
 }
 
 fn cells_under(
-    adapter: &impl AstAdapter,
+    adapter: &(impl ArborAdapter + ?Sized),
     node: NodeId,
     out: &mut Vec<Cell>,
     nested: &mut Option<usize>,
@@ -567,7 +572,7 @@ fn normalize(text: &str, opts: &ReadOptions) -> String {
 
 /// The node named for a message: the names from the root, an
 /// ordinal where siblings share the name.
-fn locate(adapter: &impl AstAdapter, node: NodeId) -> String {
+fn locate(adapter: &(impl ArborAdapter + ?Sized), node: NodeId) -> String {
     let root = adapter.root();
     let mut parts = Vec::new();
     let mut cur = Some(node);
@@ -592,7 +597,7 @@ fn locate(adapter: &impl AstAdapter, node: NodeId) -> String {
 
 /// Whether `| #` reads `node` as a document's table: a tabula node,
 /// or a `thead`/`tbody`/`tfoot` whose parent is one.
-pub(crate) fn is_table_or_section(adapter: &impl AstAdapter, node: NodeId) -> bool {
+pub(crate) fn is_table_or_section(adapter: &(impl ArborAdapter + ?Sized), node: NodeId) -> bool {
     has_trait(adapter, node, "tabula")
         || (matches!(
             local_name(adapter, node).as_str(),
@@ -611,10 +616,49 @@ pub(crate) fn is_table_or_section(adapter: &impl AstAdapter, node: NodeId) -> bo
 /// keeps each cell as written. A column that falls to text while
 /// some cells nearly read as numbers is told as a warning.
 pub(crate) fn node_table_with(
-    adapter: &impl AstAdapter,
+    adapter: &(impl ArborAdapter + ?Sized),
     node: NodeId,
     opts: &ReadOptions,
 ) -> Result<Table, String> {
+    let t = node_table_texts(adapter, node, opts)?;
+    // the scientific reading the texts were read under
+    let scientific;
+    let opts = if t.sci && !opts.sci {
+        scientific = ReadOptions {
+            sci: true,
+            ..opts.clone()
+        };
+        &scientific
+    } else {
+        opts
+    };
+    build(t.header, t.rows, opts, &t.site, t.th_index)
+}
+
+/// A table node's grid as texts: the header where the table has one
+/// and its rows, a spanning cell repeated across its span, the foot
+/// rows kept out, every cell as written after the options' null
+/// words and locale. It is what the typed build reads
+/// ([`node_table_with`]), and what a node writer writes of a table
+/// whose rows the text level's vocabulary does not name (`|
+/// markdown` over a web page's `table` element).
+pub(crate) struct TextTable {
+    pub(crate) header: Option<Vec<String>>,
+    pub(crate) rows: Vec<Vec<String>>,
+    /// The node named for a message.
+    site: String,
+    /// Whether the first column is the row headers' (the index).
+    th_index: bool,
+    /// Whether the cells were read under the scientific reading.
+    sci: bool,
+}
+
+/// The texts of [`node_table_with`]'s table, before the typed build.
+pub(crate) fn node_table_texts(
+    adapter: &(impl ArborAdapter + ?Sized),
+    node: NodeId,
+    opts: &ReadOptions,
+) -> Result<TextTable, String> {
     let (table, part) = if has_trait(adapter, node, "tabula") {
         (node, Part::Whole)
     } else {
@@ -630,9 +674,23 @@ pub(crate) fn node_table_with(
         match (part, holder) {
             (Some(part), Some(t)) => (t, part),
             _ => {
+                let name = adapter.name(node).unwrap_or_else(|| "the node".into());
+                // A table as an office file stores it: the plain
+                // mount holds the stored parts under the format's
+                // own names and no table, and the text reading reads
+                // one (Readings, Tables Denormalize into Lists; the
+                // user's ruling of 2026-12-21, lang's L53 point 1).
+                // The refusal pointed at `//*<tabula>`, which finds
+                // none in that mount.
+                if matches!(name.as_str(), "w:tbl" | "table:table") {
+                    return Err(format!(
+                        "'{name}' is a table as an office file stores it, and the plain mount \
+                         reads no table of one: mount the file under the text reading, \
+                         'text:FILE', where '//*<tabula>' finds its tables"
+                    ));
+                }
                 return Err(format!(
-                    "'{}' is not a table: '//*<tabula>' finds the tables of a document, '@| #' reads a stream of rows as one",
-                    adapter.name(node).unwrap_or_else(|| "the node".into())
+                    "'{name}' is not a table: '//*<tabula>' finds the tables of a document, '@| #' reads a stream of rows as one"
                 ));
             }
         }
@@ -717,7 +775,13 @@ pub(crate) fn node_table_with(
             && width > 1
             && !rows.is_empty()
             && matches!(grid.get("index"), Some(Value::Bool(true)));
-        return build(header, rows, opts, &site, th_index);
+        return Ok(TextTable {
+            header,
+            rows,
+            site,
+            th_index,
+            sci,
+        });
     }
     // The lowered table of another adapter: every cell carries its
     // column as its lemma, so the frame is keyed by the lemmas in
@@ -751,7 +815,13 @@ pub(crate) fn node_table_with(
                 row
             })
             .collect();
-        return build(Some(header), body, opts, &site, false);
+        return Ok(TextTable {
+            header: Some(header),
+            rows: body,
+            site,
+            th_index: false,
+            sci,
+        });
     }
     // A table of labeled rows (the user's ruling of 2026-12-03, on
     // lang's AS53): no header row, and every row of two or more
@@ -797,7 +867,13 @@ pub(crate) fn node_table_with(
                         .collect()
                 })
                 .collect();
-            return build(Some(header), turned, opts, &site, false);
+            return Ok(TextTable {
+                header: Some(header),
+                rows: turned,
+                site,
+                th_index: false,
+                sci,
+            });
         }
     }
     // A grid: spans repeated, the header where the format declares
@@ -894,7 +970,13 @@ pub(crate) fn node_table_with(
         .map(|r| r.into_iter().map(|c| normalize(&c, opts)).collect())
         .collect();
     let header = if part == Part::Head { None } else { header };
-    build(header, rows, opts, &site, th_index)
+    Ok(TextTable {
+        header,
+        rows,
+        site,
+        th_index,
+        sci,
+    })
 }
 
 /// The typed build over text cells, the row-header index when the
@@ -1194,7 +1276,7 @@ fn warn_text_columns(t: &Table, rows: &[Vec<String>], opts: &ReadOptions, site: 
 /// reads each node's properties), else as its locator from
 /// `render`.
 pub fn table_rows_of(
-    adapter: &dyn AstAdapter,
+    adapter: &dyn ArborAdapter,
     result: crate::QueryResult,
     columns: &[String],
     render: &dyn Fn(NodeId) -> String,
@@ -1255,7 +1337,7 @@ pub fn table_value_records(t: &crate::Table) -> Vec<Value> {
 /// knows its column (`::lemma`, the header's text) and its value
 /// (`::body`). The header row itself yields no record. None when the
 /// node is not a table.
-pub fn table_node_records(adapter: &dyn AstAdapter, node: NodeId) -> Option<Vec<Value>> {
+pub fn table_node_records(adapter: &dyn ArborAdapter, node: NodeId) -> Option<Vec<Value>> {
     if !adapter.has_trait(node, "tabula") {
         return None;
     }
@@ -1288,7 +1370,7 @@ pub fn table_node_records(adapter: &dyn AstAdapter, node: NodeId) -> Option<Vec<
 /// A row's cells in order: the descendants carrying the `cell`
 /// trait, found below whatever list node the lowering put between
 /// (a Markdown row is a list of cells).
-pub(crate) fn cells_of(adapter: &dyn AstAdapter, row: NodeId) -> Vec<NodeId> {
+pub(crate) fn cells_of(adapter: &dyn ArborAdapter, row: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
     let mut stack: Vec<NodeId> = adapter.children(row);
     stack.reverse();

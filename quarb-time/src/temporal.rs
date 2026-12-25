@@ -236,6 +236,28 @@ pub fn parse_iso_compact(s: &str) -> Option<(i64, u32, Option<i16>)> {
     Some((secs, 0, Some(0)))
 }
 
+/// A year as ISO 8601 writes it: four digits at the least, and a
+/// year before the year 0 its sign and then the four (`-0044`), as
+/// the period prints its year. (The width counted the sign: the year
+/// -1 printed `-001`, three digits, which nothing reads. The review of
+/// 2026-12-17, values B7.)
+pub fn iso_year(y: i64) -> String {
+    if y < 0 {
+        format!("-{:04}", y.unsigned_abs())
+    } else {
+        format!("{y:04}")
+    }
+}
+
+/// Whether an instant prints at the day: a midnight instant with no
+/// offset, which the canonical form writes as a bare date
+/// ([`format_instant`]). An instant holds no memory of how it was
+/// written, and reads at the grain it prints at (spec: The calendar
+/// coercion).
+pub fn prints_at_day(secs: i64, nanos: u32, offset: Option<i16>) -> bool {
+    offset.is_none() && nanos == 0 && secs.rem_euclid(86_400) == 0
+}
+
 /// Format an instant as ISO-8601. The preserved offset shifts the
 /// displayed wall clock and prints as `±HH:MM` (`Z` for zero); with
 /// no offset the instant prints in UTC without a designator, and a
@@ -246,7 +268,7 @@ pub fn format_instant(secs: i64, nanos: u32, offset: Option<i16>) -> String {
     // the i64 rim (adapters can hand us any epoch).
     let local = secs.saturating_add(shift);
     let (y, mo, d, h, mi, s) = components(local);
-    let date = format!("{y:04}-{mo:02}-{d:02}");
+    let date = format!("{}-{mo:02}-{d:02}", iso_year(y));
     let subday = h != 0 || mi != 0 || s != 0 || nanos != 0 || offset.is_some();
     if !subday {
         return date;
@@ -613,11 +635,19 @@ pub fn span_from_units(
     let split = s.find(|c: char| c.is_ascii_alphabetic())?;
     let (num, unit) = s.split_at(split);
     let num = num.trim();
-    let mag: f64 = if num.is_empty() {
-        1.0
-    } else {
-        num.parse().ok()?
-    };
+    // A span's text opens with its magnitude (spec: The durational
+    // coercion, "decimal components glued to unit names"): a unit's
+    // name alone writes none, here as in the built-in span text. (A
+    // missing magnitude was taken for one, so every text that named
+    // a unit of time was a span: `= "a" * 2` was two years, `= "h" |
+    // duration` an hour, and a column of one-letter codes or of the
+    // words day and week answered spans under an operator. The
+    // review of 2026-12-17, commands-stdlib B4; lang's reading of
+    // 2026-12-18 for every site.)
+    if num.is_empty() {
+        return None;
+    }
+    let mag: f64 = num.parse().ok()?;
     let (factor, base) = scale(unit.trim())?;
     if base != "s" {
         return None;
@@ -816,6 +846,108 @@ fn strftime_cal_form(
     calendar: crate::calendar::Calendar,
     calnames: Option<&crate::calnames::CalNames>,
 ) -> String {
+    strftime_cal_fields(
+        fmt, secs, nanos, offset_min, names, has_day, calendar, calnames,
+    )
+    .into_iter()
+    .map(|(_, text)| text)
+    .collect()
+}
+
+/// What a piece of a formatted instant is, for a reader that sets a
+/// column of instants field under field: a number, a name (a month,
+/// a weekday, an era, a day period, a zone), or the pattern's own
+/// characters between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    Number,
+    Name,
+    Literal,
+}
+
+/// The pieces of a formatted instant as they are written, one for
+/// each field of the pattern and one for each run of its own
+/// characters.
+#[derive(Default)]
+struct Pieces(Vec<(FieldKind, String)>);
+
+impl Pieces {
+    fn add(&mut self, kind: FieldKind, text: &str) {
+        match self.0.last_mut() {
+            Some((FieldKind::Literal, held)) if kind == FieldKind::Literal => held.push_str(text),
+            _ if kind == FieldKind::Literal && text.is_empty() => {}
+            _ => self.0.push((kind, text.to_string())),
+        }
+    }
+    /// The pattern's own character.
+    fn push(&mut self, c: char) {
+        self.add(FieldKind::Literal, c.encode_utf8(&mut [0; 4]));
+    }
+    /// The pattern's own characters.
+    fn push_str(&mut self, text: &str) {
+        self.add(FieldKind::Literal, text);
+    }
+    fn number(&mut self, text: &str) {
+        self.add(FieldKind::Number, text);
+    }
+    fn name(&mut self, text: &str) {
+        self.add(FieldKind::Name, text);
+    }
+}
+
+/// [`strftime_form`] by its pieces: the same text, a field a piece.
+/// A grid that draws a column of instants under a locale pads each
+/// field to the column's widest (the user's ruling of 2026-12-24:
+/// "date alignment"), which wants the fields and not the one text.
+pub fn strftime_fields_form(
+    fmt: &str,
+    secs: i64,
+    nanos: u32,
+    offset_min: Option<i16>,
+    names: &crate::datenames::Names,
+    has_day: bool,
+) -> Vec<(FieldKind, String)> {
+    strftime_cal_fields(
+        fmt,
+        secs,
+        nanos,
+        offset_min,
+        names,
+        has_day,
+        Default::default(),
+        None,
+    )
+}
+
+/// [`strftime_cal`] by its pieces.
+pub fn strftime_fields_cal(
+    fmt: &str,
+    secs: i64,
+    nanos: u32,
+    offset_min: Option<i16>,
+    names: &crate::datenames::Names,
+    calendar: crate::calendar::Calendar,
+    calnames: Option<&crate::calnames::CalNames>,
+) -> Vec<(FieldKind, String)> {
+    let has_day = ["%d", "%e", "%-d", "%-e", "%F", "%D"]
+        .iter()
+        .any(|d| fmt.contains(d));
+    strftime_cal_fields(
+        fmt, secs, nanos, offset_min, names, has_day, calendar, calnames,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn strftime_cal_fields(
+    fmt: &str,
+    secs: i64,
+    nanos: u32,
+    offset_min: Option<i16>,
+    names: &crate::datenames::Names,
+    has_day: bool,
+    calendar: crate::calendar::Calendar,
+    calnames: Option<&crate::calnames::CalNames>,
+) -> Vec<(FieldKind, String)> {
     let _ = nanos;
     let month_form = |forms: &'static [&'static str]| {
         if has_day {
@@ -864,7 +996,7 @@ fn strftime_cal_form(
             None => mo.to_string(),
         }
     };
-    let mut out = String::new();
+    let mut out = Pieces::default();
     let mut chars = fmt.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '%' {
@@ -886,10 +1018,10 @@ fn strftime_cal_form(
                         .as_ref()
                         .and_then(|cd| cd.era.clone())
                         .unwrap_or_else(|| if gy0 > 0 { "ce".into() } else { "bce".into() });
-                    out.push_str(&era_name(calnames, names, &code));
+                    out.name(&era_name(calnames, names, &code));
                 }
-                Some('y') => out.push_str(&y.to_string()),
-                Some('r') => out.push_str(
+                Some('y') => out.number(&y.to_string()),
+                Some('r') => out.number(
                     &cal_date
                         .as_ref()
                         .map_or(gy0, |cd| cd.related_iso)
@@ -901,10 +1033,10 @@ fn strftime_cal_form(
                         (Some(n), Some(cn))
                             if (1..=60).contains(&n) && cn.cyclic_years.len() == 60 =>
                         {
-                            out.push_str(cn.cyclic_years[usize::from(n) - 1])
+                            out.name(cn.cyclic_years[usize::from(n) - 1])
                         }
-                        (Some(n), _) => out.push_str(&n.to_string()),
-                        (None, _) => out.push_str(&y.to_string()),
+                        (Some(n), _) => out.number(&n.to_string()),
+                        (None, _) => out.number(&y.to_string()),
                     }
                 }
                 Some(other) => {
@@ -926,44 +1058,44 @@ fn strftime_cal_form(
             // the Gregorian year zero-padded to four digits as C has
             // it; a calendar's year in its era as the calendar counts
             // it (Reiwa 6, not 0006)
-            Some('Y') if cal_date.is_some() => out.push_str(&y.to_string()),
-            Some('Y') => out.push_str(&format!("{y:04}")),
-            Some('y') => out.push_str(&format!("{:02}", y.rem_euclid(100))),
-            Some('C') => out.push_str(&format!("{:02}", y.div_euclid(100))),
-            Some('m') => out.push_str(&field(mo as i64, 2)),
-            Some('d') => out.push_str(&field(d as i64, 2)),
-            Some('e') if bare => out.push_str(&d.to_string()),
-            Some('e') => out.push_str(&format!("{d:2}")),
-            Some('H') => out.push_str(&field(h as i64, 2)),
+            Some('Y') if cal_date.is_some() => out.number(&y.to_string()),
+            Some('Y') => out.number(&format!("{y:04}")),
+            Some('y') => out.number(&format!("{:02}", y.rem_euclid(100))),
+            Some('C') => out.number(&format!("{:02}", y.div_euclid(100))),
+            Some('m') => out.number(&field(mo as i64, 2)),
+            Some('d') => out.number(&field(d as i64, 2)),
+            Some('e') if bare => out.number(&d.to_string()),
+            Some('e') => out.number(&format!("{d:2}")),
+            Some('H') => out.number(&field(h as i64, 2)),
             Some('I') => {
                 let h12 = if h % 12 == 0 { 12 } else { h % 12 };
-                out.push_str(&field(h12 as i64, 2));
+                out.number(&field(h12 as i64, 2));
             }
-            Some('p') => out.push_str(names.periods[usize::from(h >= 12)][0]),
-            Some('M') => out.push_str(&field(mi as i64, 2)),
-            Some('S') => out.push_str(&field(se as i64, 2)),
-            Some('j') => out.push_str(&field(doy, 3)),
-            Some('a') => out.push_str(names.days_abbr[(wd - 1) as usize][0]),
-            Some('A') => out.push_str(names.days[(wd - 1) as usize][0]),
-            Some('b') => out.push_str(&month_name(false)),
-            Some('B') => out.push_str(&month_name(true)),
-            Some('u') => out.push_str(&wd.to_string()),
-            Some('w') => out.push_str(&(wd % 7).to_string()),
-            Some('V') => out.push_str(&format!("{gw:02}")),
-            Some('G') => out.push_str(&format!("{gy:04}")),
-            Some('g') => out.push_str(&format!("{:02}", gy.rem_euclid(100))),
-            Some('F') => out.push_str(&format!("{y:04}-{mo:02}-{d:02}")),
-            Some('T') => out.push_str(&format!("{h:02}:{mi:02}:{se:02}")),
-            Some('R') => out.push_str(&format!("{h:02}:{mi:02}")),
-            Some('D') => out.push_str(&format!("{mo:02}/{d:02}/{:02}", y.rem_euclid(100))),
-            Some('s') => out.push_str(&secs.to_string()),
+            Some('p') => out.name(names.periods[usize::from(h >= 12)][0]),
+            Some('M') => out.number(&field(mi as i64, 2)),
+            Some('S') => out.number(&field(se as i64, 2)),
+            Some('j') => out.number(&field(doy, 3)),
+            Some('a') => out.name(names.days_abbr[(wd - 1) as usize][0]),
+            Some('A') => out.name(names.days[(wd - 1) as usize][0]),
+            Some('b') => out.name(&month_name(false)),
+            Some('B') => out.name(&month_name(true)),
+            Some('u') => out.number(&wd.to_string()),
+            Some('w') => out.number(&(wd % 7).to_string()),
+            Some('V') => out.number(&format!("{gw:02}")),
+            Some('G') => out.number(&format!("{gy:04}")),
+            Some('g') => out.number(&format!("{:02}", gy.rem_euclid(100))),
+            Some('F') => out.number(&format!("{y:04}-{mo:02}-{d:02}")),
+            Some('T') => out.number(&format!("{h:02}:{mi:02}:{se:02}")),
+            Some('R') => out.number(&format!("{h:02}:{mi:02}")),
+            Some('D') => out.number(&format!("{mo:02}/{d:02}/{:02}", y.rem_euclid(100))),
+            Some('s') => out.number(&secs.to_string()),
             Some('z') => {
                 let m = offset_min.unwrap_or(0);
                 let sign = if m < 0 { '-' } else { '+' };
                 let m = m.unsigned_abs();
-                out.push_str(&format!("{sign}{:02}{:02}", m / 60, m % 60));
+                out.number(&format!("{sign}{:02}{:02}", m / 60, m % 60));
             }
-            Some('Z') => out.push_str(match offset_min {
+            Some('Z') => out.name(match offset_min {
                 None | Some(0) => "UTC",
                 _ => "",
             }),
@@ -980,7 +1112,7 @@ fn strftime_cal_form(
             None => out.push_str(if bare { "%-" } else { "%" }),
         }
     }
-    out
+    out.0
 }
 
 /// `strptime`-style parsing — [`strftime`]'s inverse, sharing its
@@ -1574,7 +1706,9 @@ mod tests {
         };
         assert_eq!(span_from_units("5rep", &scale), Some((22500, 0)));
         assert_eq!(span_from_units("0.5jaj", &scale), Some((54000, 0)));
-        assert_eq!(span_from_units("jaj", &scale), Some((108000, 0)));
+        // a unit's name alone writes no span
+        assert_eq!(span_from_units("jaj", &scale), None);
+        assert_eq!(span_from_units("1jaj", &scale), Some((108000, 0)));
         // Wrong dimension refuses; unknown unit refuses.
         assert_eq!(span_from_units("3kellicam", &scale), None);
         assert_eq!(span_from_units("3glorp", &scale), None);

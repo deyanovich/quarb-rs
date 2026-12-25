@@ -794,7 +794,73 @@ pub fn blocks_with(doc: &atrep::Document, dial: &Dialektos, lit: bool) -> Vec<Bl
 /// reading) and lower it — `koine:report.docx`, the second route
 /// beside `text:report.docx`.
 pub fn parse_docx(bytes: &[u8]) -> Result<TextModel, KoineError> {
-    import(atrep::docx::docx_to_document(bytes)?)
+    let mut doc = atrep::docx::docx_to_document(bytes)?;
+    let dial = dialektos::resolve(Path::new("."), &doc.dialect_id)?;
+    word_captions(&mut doc.blocks, &dial);
+    import(doc)
+}
+
+/// A Word table's two captions, set where the ruling on captions
+/// puts them (2026-12-21, lang's L87, "(c)", for both routes): a
+/// caption paragraph is the lemma of the table directly before it
+/// where that table has none yet, and of the table directly after it
+/// otherwise, and one that no table takes stays a paragraph.
+///
+/// atrep's importer hangs a caption that follows a table on that
+/// table as its foot, the hypograph, also where the table has a head
+/// already, and the lowering reads a table's head, else its foot. So
+/// the foot of a table with both was in no node: of two tables each
+/// captioned above, the second caption was lost and the second table
+/// had none. Here such a foot goes where the ruling has it: to the
+/// table that follows directly where that one has no head, and
+/// otherwise it is a paragraph after its table. A table with a foot
+/// alone keeps it, and the lowering reads it as the lemma.
+///
+/// Kept to the Word import: a table of a native document that is
+/// written with a head and a foot has both by its author's hand.
+fn word_captions(blocks: &mut Vec<ABlock>, dial: &Dialektos) {
+    let is_table =
+        |b: &ABlock| matches!(b, ABlock::Para { symbol, .. } if sim_name(dial, symbol) == "table");
+    let mut i = 0;
+    while i < blocks.len() {
+        // (what a section, a list or a quotation holds, first)
+        match &mut blocks[i] {
+            ABlock::Para {
+                symbol, children, ..
+            } if sim_name(dial, symbol) != "table" => word_captions(children, dial),
+            ABlock::ParaDiaphane { children, .. } | ABlock::MonadEnglossis { children, .. } => {
+                word_captions(children, dial)
+            }
+            _ => {}
+        }
+        let foot = match &mut blocks[i] {
+            ABlock::Para {
+                symbol,
+                lemma,
+                hypograph,
+                ..
+            } if sim_name(dial, symbol) == "table"
+                && !lemma.is_empty()
+                && !hypograph.is_empty() =>
+            {
+                Some(std::mem::take(hypograph))
+            }
+            _ => None,
+        };
+        if let Some(foot) = foot {
+            let below_has_none = blocks.get(i + 1).is_some_and(|b| {
+                is_table(b) && matches!(b, ABlock::Para { lemma, .. } if lemma.is_empty())
+            });
+            match blocks.get_mut(i + 1) {
+                Some(ABlock::Para { lemma, .. }) if below_has_none => *lemma = foot,
+                _ => {
+                    blocks.insert(i + 1, ABlock::Paragraph(foot));
+                    i += 1;
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 /// Import a Lingvo DSL dictionary (`.dsl`; the encoding by its
@@ -1431,7 +1497,21 @@ impl Lower {
                             },
                             lemma: None,
                         });
+                        // A note's body is an aside in the stream:
+                        // the marks that wait for the text's next
+                        // paragraph (`?milestones=inline`) wait
+                        // through it, and what closes the body's own
+                        // last paragraph is written nowhere. (The
+                        // body took them: the mark of a milestone
+                        // that closed a paragraph was written into
+                        // that paragraph's footnote. The model was
+                        // mended for the same shape, `asides` of
+                        // `TextModel::build`, and the writer of the
+                        // marks was not. The review of 2026-12-17,
+                        // text B11.)
+                        let carried = std::mem::take(&mut self.carry);
                         self.seq(children, dial);
+                        self.carry = carried;
                         self.out.push(Block::Close { hypograph: None });
                     }
                     "unordered-list" | "ordered-list" | "definition-list" => {
@@ -1649,9 +1729,29 @@ impl Lower {
                     // at that line, whose offsets it carries. The
                     // lines are numbered as the block's lowering
                     // numbers them: the empty ones are dropped.
-                    let of_the_block = std::mem::take(&mut self.pending);
-                    let mut of_the_lines: Vec<(usize, Vec<Pending>)> = Vec::new();
+                    let mut of_the_block = std::mem::take(&mut self.pending);
+                    // (each kept line's marks, by its number, and
+                    // whether they stand in the line or close it)
+                    let mut of_the_lines: Vec<(usize, bool, Vec<Pending>)> = Vec::new();
                     let mut line_no = 0usize;
+                    // A line of nothing is no line, and what stands
+                    // alone in it is read as the Readings read a
+                    // mark that is a block by itself. A milestone
+                    // stands at the start of the line that follows
+                    // ("a milestone that closes its block leads to
+                    // the first token of the next block"), at the
+                    // end of the last line where none does. A
+                    // callout closes the line before it ("it closes
+                    // the line before it, through a stanza's end as
+                    // well, and where no line precedes it the edge
+                    // leaves the block itself and carries no `at`"),
+                    // and the other marks go where it goes. (They
+                    // were let go with the line: a note written
+                    // alone in a line was cited by nothing and left
+                    // the reading, and a page's milestone there was
+                    // no milestone. The review of 2026-12-17, text
+                    // B8.)
+                    let mut waiting: Vec<Pending> = Vec::new();
                     let strophes: Vec<Vec<String>> = strophes
                         .iter()
                         .map(|s| {
@@ -1661,8 +1761,39 @@ impl Lower {
                                     let marks = std::mem::take(&mut self.pending);
                                     if !text.trim().is_empty() {
                                         line_no += 1;
-                                        if !marks.is_empty() {
-                                            of_the_lines.push((line_no, marks));
+                                        let mut here = std::mem::take(&mut waiting);
+                                        here.extend(marks);
+                                        if !here.is_empty() {
+                                            of_the_lines.push((line_no, false, here));
+                                        }
+                                    } else {
+                                        let mut alone = Vec::new();
+                                        for mark in marks {
+                                            match mark {
+                                                Pending::Milestone {
+                                                    scheme,
+                                                    value,
+                                                    genoses,
+                                                    ..
+                                                } => waiting.push(Pending::Milestone {
+                                                    scheme,
+                                                    value,
+                                                    at: 0,
+                                                    genoses,
+                                                }),
+                                                // (the callouts first: one
+                                                // that is a block by itself
+                                                // is said so to the lowering
+                                                // right before it)
+                                                Pending::Note(onym, family, _) => alone
+                                                    .insert(0, Pending::Note(onym, family, None)),
+                                                other => alone.push(other),
+                                            }
+                                        }
+                                        if line_no == 0 {
+                                            of_the_block.append(&mut alone);
+                                        } else if !alone.is_empty() {
+                                            of_the_lines.push((line_no, true, alone));
                                         }
                                     }
                                     text
@@ -1670,6 +1801,31 @@ impl Lower {
                                 .collect()
                         })
                         .collect();
+                    // (a milestone after the last line closes the poem)
+                    if !waiting.is_empty() {
+                        let closing: Vec<Pending> = waiting
+                            .into_iter()
+                            .map(|mark| match mark {
+                                Pending::Milestone {
+                                    scheme,
+                                    value,
+                                    genoses,
+                                    ..
+                                } => Pending::Milestone {
+                                    scheme,
+                                    value,
+                                    at: u32::MAX,
+                                    genoses,
+                                },
+                                other => other,
+                            })
+                            .collect();
+                        if line_no == 0 {
+                            of_the_block.extend(closing);
+                        } else {
+                            of_the_lines.push((line_no, false, closing));
+                        }
+                    }
                     self.out.push(Block::Verse {
                         lemma: (!lemma.is_empty()).then_some(lemma),
                         strophes,
@@ -1691,8 +1847,17 @@ impl Lower {
                     self.pending = of_the_hypograph;
                     self.drain_part(Part::Hypograph);
                     self.drain_pending_only();
-                    for (line, marks) in of_the_lines {
+                    for (line, closes, marks) in of_the_lines {
                         self.out.push(Block::AtLine { line });
+                        // (a run handed over empty says that what
+                        // follows is a block by itself, and the
+                        // lowering reads a callout there as closing
+                        // the block the stream stands in)
+                        if closes {
+                            self.out.push(Block::Text {
+                                text: String::new(),
+                            });
+                        }
                         self.pending = marks;
                         self.drain_pending_only();
                     }
@@ -1820,8 +1985,19 @@ impl Lower {
                     break;
                 };
                 let (text, hspan, vspan) = self.cell_text(blocks, dial);
+                let mut marks = std::mem::take(&mut self.pending);
+                // (The marks met in the cell's label: its callouts
+                // are the cell's, with no place, as they were. What
+                // else is met there has its place in the label's
+                // text, which is no node's own prose: the table's,
+                // as a header cell's.)
                 let label = self.flatten(lemma, dial);
-                let marks = std::mem::take(&mut self.pending);
+                for mark in std::mem::take(&mut self.pending) {
+                    match mark {
+                        Pending::Note(..) => marks.push(mark),
+                        other => of_the_table.push(other),
+                    }
+                }
                 if !marks.is_empty() {
                     row_marks.push((row.len() + 1, marks));
                 }
@@ -1864,14 +2040,41 @@ impl Lower {
         } else {
             None
         };
+        // the body cells that hold a text, in reading order: a cell
+        // that holds none is no node
+        let texted: Vec<(usize, usize)> = rows
+            .iter()
+            .enumerate()
+            .flat_map(|(r, row)| {
+                row.iter()
+                    .enumerate()
+                    .filter(|(_, c)| !c.text.trim().is_empty())
+                    .map(move |(k, _)| (r + 1, k + 1))
+            })
+            .collect();
         self.out.push(Block::Table {
             lemma: caption,
             headers,
             rows,
         });
-        // The table's own marks, then each cell's on its cell. (Where
-        // no callout is among them they are filed as they were, on
-        // the flow block before the table.)
+        // The table's own marks, then each cell's on its cell.
+        //
+        // A cell's marks are the cell's, whatever they are (Readings,
+        // The Apparatus: "the edge leaves the node the callout stands
+        // in, or a token of it, and never a neighbouring block"; The
+        // Literary Reading: a span's ends are "the span's place in
+        // its block's text"). The cell was told only where a callout
+        // was among its marks: a span, a milestone, a parsed token
+        // or a declared sentence met in a cell with no callout was
+        // filed on the flow block before the table, with the place
+        // it has in the cell's text. The span read a stretch of
+        // another paragraph, the milestone led to a word of it, and
+        // a declared sentence whose end fell inside a character
+        // there ended the process. (The review of 2026-12-17, text
+        // B2.)
+        //
+        // The table's own, where no callout is among them, are filed
+        // as they were, on the flow block before the table.
         let noted = |marks: &[Pending]| marks.iter().any(|p| matches!(p, Pending::Note(..)));
         if noted(&of_the_table) {
             self.out.push(Block::AtCell { row: 0, cell: 0 });
@@ -1879,10 +2082,37 @@ impl Lower {
         self.pending = of_the_table;
         self.drain_pending_only();
         for (row, cell, marks) in of_the_cells {
-            if noted(&marks) {
+            if texted.binary_search(&(row, cell)).is_ok() {
+                self.out.push(Block::AtCell { row, cell });
+                self.pending = marks;
+                self.drain_pending_only();
+                continue;
+            }
+            // A cell that holds no text is no node. Its milestones
+            // stand where the next text begins, the next cell's that
+            // holds one, and where none follows, at the end of the
+            // last. Whatever else it holds is filed as it was.
+            let (mut milestones, rest): (Vec<Pending>, Vec<Pending>) = marks
+                .into_iter()
+                .partition(|p| matches!(p, Pending::Milestone { .. }));
+            if noted(&rest) {
                 self.out.push(Block::AtCell { row, cell });
             }
-            self.pending = marks;
+            self.pending = rest;
+            self.drain_pending_only();
+            if milestones.is_empty() {
+                continue;
+            }
+            let next = texted.iter().find(|&&at| at > (row, cell)).copied();
+            if let Some((row, cell)) = next.or(texted.last().copied()) {
+                for p in &mut milestones {
+                    if let Pending::Milestone { at, .. } = p {
+                        *at = if next.is_some() { 0 } else { u32::MAX };
+                    }
+                }
+                self.out.push(Block::AtCell { row, cell });
+            }
+            self.pending = milestones;
             self.drain_pending_only();
         }
         self.drain_pending();
@@ -1915,9 +2145,22 @@ impl Lower {
                     let from = self.pending.len();
                     let base = parts.iter().map(String::len).sum::<usize>() + parts.len();
                     let text = self.flatten_placed(rest, dial);
+                    // (and so is every other mark's: a span, a
+                    // milestone, a parsed token and a declared
+                    // sentence of a cell's second paragraph had the
+                    // place they have in that paragraph alone)
+                    let base = base as u32;
                     for p in self.pending.iter_mut().skip(from) {
-                        if let Pending::Note(_, _, Some(at)) = p {
-                            *at += base as u32;
+                        match p {
+                            Pending::Note(_, _, Some(at)) => *at += base,
+                            Pending::Milestone { at, .. } if *at != u32::MAX => *at += base,
+                            Pending::Span { lo, hi, .. }
+                            | Pending::Parsed { lo, hi, .. }
+                            | Pending::Periodos { lo, hi, .. } => {
+                                *lo += base;
+                                *hi += base;
+                            }
+                            _ => {}
                         }
                     }
                     if !text.is_empty() {

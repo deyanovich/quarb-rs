@@ -32,8 +32,8 @@ const CORPUS: &[&str] = &[
     "//page<tag:JSON>::title",
     "//page<category:Guides> @| count",
     "//page<orphan>::path",
-    "//page[::in_degree = 0]::title",
-    "//page[::in_degree > 1 && ::out_degree >= 1]::path",
+    "//page[:::in-degree = 0]::title",
+    "//page[:::in-degree > 1 && :::out-degree >= 1]::path",
     "//page[::title *= \"SQL\"]::path",
     "//page[::title == \"Quarb\"*]::path",
     "//page[::title == (/for (jq|SQL)/)]::path",
@@ -45,18 +45,18 @@ const CORPUS: &[&str] = &[
     "//page[//paragraph[:: == (/jq|SQL/)]] @| count",
     "//page[::title *= \"users\"]->link::title",
     "//page[::title *= \"users\"]<-link | link",
-    "//page[::in_degree > 0] @| top(2; ::pagerank) | %(::title; ::in_degree)",
-    "//page @| top(3; ::depth) | %(::path)",
-    "//page @| top(2; ::in_degree) | %(::path; ::in_degree)",
-    "//page @| bottom(3; ::depth) | %(::path)",
-    "//page<category:Guides> @| top(2; ::out_degree) | %(::path)",
-    "//page @| top(0; ::depth) | %(::path)",
-    "//page @| top(99; ::depth) @| count",
+    "//page[:::in-degree > 0] @| top(2; :::pagerank) | %(::title; :::in-degree)",
+    "//page @| top(3; :::site-depth) | %(::path)",
+    "//page @| top(2; :::in-degree) | %(::path; :::in-degree)",
+    "//page @| bottom(3; :::site-depth) | %(::path)",
+    "//page<category:Guides> @| top(2; :::out-degree) | %(::path)",
+    "//page @| top(0; :::site-depth) | %(::path)",
+    "//page @| top(99; :::site-depth) @| count",
     "/sites/example.org/pages//page[::title *= \"SQL\"]::path",
-    "/sites/*/pages//page[::depth = 2] @| count",
+    "/sites/*/pages//page[:::site-depth = 2] @| count",
     "/sites/example.org/pages/guides//page::path",
     "/sites/example.org/pages/guides//page @| count",
-    "/sites/example.org/pages/guides//page[::in_degree > 0] @| count",
+    "/sites/example.org/pages/guides//page[:::in-degree > 0] @| count",
     "/sites/example.org/pages/guides//page[//paragraph[:: *= \"jq\"]]::path",
     "//page[::title *= \"SQL\"]//section::lemma",
     "//page[::title *= \"SQL\"]//ref-->::title",
@@ -66,7 +66,7 @@ const CORPUS: &[&str] = &[
     "//page[::title *= \"jq\"]->tag<-page::path",
     "//page[::description *= \"front\"] | link",
     "//page[::title != \"Home\"] @| count",
-    "//page[::pagerank > 0.2]::title",
+    "//page[:::pagerank > 0.2]::title",
     "//page[::title *= \"%\"] @| count",
     "//page[::title *= \"_\"] @| count",
     "//page[//paragraph[:: *= \"100% sure\"]]::path",
@@ -171,7 +171,7 @@ fn the_planner_names_its_rungs() {
     let cases: &[(&str, Rung, &str)] = &[
         ("//page @| count", Rung::Full, "count"),
         ("//page<tag:JSON> @| count", Rung::Full, "count"),
-        ("//page[::in_degree = 0] @| count", Rung::Full, "count"),
+        ("//page[:::in-degree = 0] @| count", Rung::Full, "count"),
         ("//page[!<-link] @| count", Rung::Full, "count"),
         ("//page[::title *= \"x\"] @| count", Rung::Full, "count"),
         (
@@ -195,7 +195,7 @@ fn the_planner_names_its_rungs() {
             "subtree prefix",
         ),
         (
-            "/sites/example.org/pages/guides//page[::in_degree > 0] @| count",
+            "/sites/example.org/pages/guides//page[:::in-degree > 0] @| count",
             Rung::Scan,
             "subtree prefix",
         ),
@@ -210,12 +210,12 @@ fn the_planner_names_its_rungs() {
             "count",
         ),
         (
-            "//page @| top(3; ::depth) | %(::path)",
+            "//page @| top(3; :::site-depth) | %(::path)",
             Rung::Prefilter,
             "top",
         ),
         (
-            "//page[::title == \"Q\"*] @| top(3; ::depth) | %(::path)",
+            "//page[::title == \"Q\"*] @| top(3; :::site-depth) | %(::path)",
             Rung::Prefilter,
             "verifies",
         ),
@@ -266,7 +266,7 @@ fn the_planner_names_its_rungs() {
     );
     // Postgres renders numbered parameters and LIKE.
     let p = plan(
-        "//page[::title *= \"x\" && ::in_degree > 2]::path",
+        "//page[::title *= \"x\" && :::in-degree > 2]::path",
         Dialect::Postgres,
         false,
     );
@@ -363,8 +363,8 @@ fn the_index_backed_store_carries_roles_and_resources() {
         "/sites/example.org/pages/about.html<-footer::path",
         "/sites/example.org/pages/index.html<-navbar::path",
         "//page[->pdf]::title",
-        "/sites/example.org/pages/spec.html::out_degree",
-        "/sites/example.org/pages/guides/sql.html::in_degree",
+        "/sites/example.org/pages/spec.html:::out-degree",
+        "/sites/example.org/pages/guides/sql.html:::in-degree",
     ] {
         assert_eq!(lines(&db, q), lines(&mem, q), "{q}");
     }
@@ -488,7 +488,7 @@ fn a_link_to_the_pages_own_fragment_that_no_node_bears_is_no_edge() {
 fn the_degree_columns_are_the_page_graphs() {
     let (mem, db) = linked("degrees");
     let at = |p: &str| format!("/sites/example.org/pages/{p}");
-    let columns = "%(i = ::in_degree; o = ::out_degree; m = ::mutual_degree; r = ::redlinks)";
+    let columns = "%(i = :::in-degree; o = :::out-degree; m = :::mutual-degree; r = :::redlinks)";
     // the page a link lands in: the node itself where it is a page,
     // else the page above it
     let reached = r#"->link<!resource> | (:kind = "page" ? :id : (\\page:id)) @| unique"#;
@@ -515,17 +515,17 @@ fn the_degree_columns_are_the_page_graphs() {
         // page differs
         (
             format!(
-                "//page | .me(:id) | [::out_degree != ({reached} @| [$_ != $.me] @| count)] @| count"
+                "//page | .me(:id) | [:::out-degree != ({reached} @| [$_ != $.me] @| count)] @| count"
             ),
             vec!["0"],
         ),
         (
-            "//page[::in_degree != (<-link @| count)] @| count".to_string(),
+            "//page[:::in-degree != (<-link @| count)] @| count".to_string(),
             vec!["0"],
         ),
         (
             format!(
-                "//page | .o({reached} @| @) | [::mutual_degree != (<-link[:id <<= $.o] @| count)] @| count"
+                "//page | .o({reached} @| @) | [:::mutual-degree != (<-link[:id <<= $.o] @| count)] @| count"
             ),
             vec!["0"],
         ),

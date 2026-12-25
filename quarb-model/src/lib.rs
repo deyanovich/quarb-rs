@@ -26,9 +26,10 @@ use quarb::diagnostic::{
     DECLARED_LATER, DECLARED_TWICE, LABEL_NOT_TEXT, MODEL_SYNTAX, NAME_TAKEN, NOT_A_POTENTIAL,
     UNKNOWN_PROPERTY, UNKNOWN_TARGET, UNKNOWN_UNIT, WEIGHT_DIMENSION,
 };
-use quarb::{AstAdapter, NodeId, QueryResult, Value};
+use quarb::{ArborAdapter, NodeId, QueryResult, Value};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// A model's refusal: the sentence, the code its reason bears and
 /// the statement it is raised for (the user's rulings of 2026-12-01:
@@ -56,12 +57,24 @@ pub struct Refusal {
 }
 
 impl Refusal {
+    /// The sentence of a refusal, as it is kept: through the mask
+    /// ([`quarb::target::masked`]). A refusal of a `mount` statement
+    /// quotes the statement, and the statement holds a target: its
+    /// password is in no refusal, whichever line wrote the sentence.
+    fn said(message: impl Into<String>) -> String {
+        let message = message.into();
+        match quarb::target::masked(&message) {
+            std::borrow::Cow::Owned(masked) => masked,
+            std::borrow::Cow::Borrowed(_) => message,
+        }
+    }
+
     /// A refusal under `code`, raised for the statement `site`.
     pub fn coded(code: &str, site: &str, message: impl Into<String>) -> Refusal {
         Refusal {
             code: Some(code.to_string()),
             site: site.to_string(),
-            message: message.into(),
+            message: Refusal::said(message),
         }
     }
 
@@ -70,7 +83,7 @@ impl Refusal {
         Refusal {
             code: None,
             site: site.to_string(),
-            message: message.into(),
+            message: Refusal::said(message),
         }
     }
 
@@ -87,7 +100,7 @@ impl Refusal {
         Refusal {
             code: inner.code.clone(),
             site: site.to_string(),
-            message: message.into(),
+            message: Refusal::said(message),
         }
     }
 
@@ -119,7 +132,7 @@ impl Refusal {
 
     /// The same refusal with its sentence rewritten.
     pub fn map_message(mut self, f: impl FnOnce(String) -> String) -> Refusal {
-        self.message = f(self.message);
+        self.message = Refusal::said(f(self.message));
         self
     }
 
@@ -222,6 +235,31 @@ struct Container {
 }
 
 impl Container {
+    /// The container as it stood when it held its first `n` members:
+    /// what a later statement's query saw of it. The members are
+    /// appended in the statements' order and none is moved, so the
+    /// first `n` are those it held then.
+    fn upto(&self, n: usize) -> Container {
+        let n = n.min(self.members.len());
+        let held = |keys: &HashMap<String, usize>| -> HashMap<String, usize> {
+            keys.iter()
+                .filter(|(_, i)| **i < n)
+                .map(|(key, i)| (key.clone(), *i))
+                .collect()
+        };
+        Container {
+            name: self.name.clone(),
+            members: self.members[..n].to_vec(),
+            roles: self.roles[..n].to_vec(),
+            by_str: held(&self.by_str),
+            by_role: self
+                .by_role
+                .iter()
+                .map(|(role, keys)| (role.clone(), held(keys)))
+                .collect(),
+        }
+    }
+
     /// The member in node slot `v` (slot 0 is the container itself).
     fn member(&self, v: usize) -> Option<Member> {
         if v == 0 {
@@ -285,6 +323,12 @@ struct Fabric {
     /// is one thing, and both ends can walk it.
     rel_fwd: HashMap<NodeId, Vec<(String, NodeId)>>,
     rel_back: HashMap<NodeId, Vec<(String, NodeId)>>,
+    /// The source's containers that a link of the model touches: the
+    /// parent of every node a `ref`, an `edge` or a `rel` selects as
+    /// its scope or may resolve into. The list of a container's
+    /// labels is open there and the source's own everywhere else
+    /// ([`surface`](ArborAdapter::surface)).
+    touched: HashSet<NodeId>,
     /// node → the pair edges declared from it, in the declaration's
     /// stored direction (the first reference's end to the second's):
     /// the forward reading, `->label`, each with the scope row that
@@ -329,12 +373,57 @@ struct Fabric {
     potentials: Vec<(HashSet<NodeId>, String, Option<String>, String)>,
 }
 
+impl Fabric {
+    fn empty() -> Fabric {
+        Fabric {
+            alias: HashMap::new(),
+            resolve: HashMap::new(),
+            sources: HashMap::new(),
+            ref_back: HashMap::new(),
+            ref_fwd: HashMap::new(),
+            rel_fwd: HashMap::new(),
+            rel_back: HashMap::new(),
+            touched: HashSet::new(),
+            edges: HashMap::new(),
+            edge_back: HashMap::new(),
+            back_labels: HashSet::new(),
+            edge_rows: HashMap::new(),
+            acyclic: HashMap::new(),
+            renamed: HashSet::new(),
+            consumed: HashSet::new(),
+            row_weights: HashMap::new(),
+            ref_weights: HashMap::new(),
+            potentials: Vec::new(),
+        }
+    }
+}
+
 /// A base arbor enriched with a model's derived structure.
-pub struct ModelAdapter<A: AstAdapter> {
+pub struct ModelAdapter<A: ArborAdapter> {
     base: A,
     model: Model,
     containers: OnceCell<Vec<Container>>,
+    /// For each `node` statement, in the model's order, the number
+    /// of members that each container held when the statement's
+    /// query ran: what the query saw of the containers declared
+    /// before it, and, with the next statement's numbers, which
+    /// members it made. Set with the containers.
+    stood: OnceCell<Vec<Vec<usize>>>,
+    /// The origins of the values a container elevated, member by
+    /// member (none for a member that is an aliased node), by the
+    /// container's index: found when the provenance of one of its
+    /// elevated nodes is first read, and kept
+    /// ([`member_origins`](Self::member_origins)).
+    origins: RefCell<HashMap<usize, Arc<Vec<quarb::Origins>>>>,
     fabric: OnceCell<Fabric>,
+    /// The reference whose property is being read while the fabric
+    /// is built, as a message names it; `None` outside the build. A
+    /// declared property that a reference reads is evaluated then,
+    /// and one whose expression walks a link asks for the fabric it
+    /// is a part of ([`fabric`](Self::fabric)).
+    weaving: RefCell<Option<String>>,
+    /// The fabric with nothing in it, answered to such a read.
+    unwoven: OnceCell<Fabric>,
     /// The declared traits' step bodies, parsed once; one per
     /// declaration, in order.
     bodies: OnceCell<Vec<quarb::StepBody>>,
@@ -407,7 +496,7 @@ fn index_key(v: &Value) -> Option<String> {
     v.equality_key()
 }
 
-impl<A: AstAdapter> ModelAdapter<A> {
+impl<A: ArborAdapter> ModelAdapter<A> {
     /// The links into `node` with each edge's identity, as
     /// `rows_through` reads the links from it: `base_rows` reads the
     /// base's own, whole or under one label.
@@ -654,7 +743,11 @@ impl<A: AstAdapter> ModelAdapter<A> {
                     typing: d.typing.clone(),
                     expr: quarb::ValueExpr::parse(&d.expr)
                         .expect("validated when the model was parsed"),
-                    head: format!("property {}::{}{trait_text}", d.scope, d.name),
+                    head: format!(
+                        "property {}::{}{trait_text}",
+                        d.scope,
+                        quarb::step_name(&d.name)
+                    ),
                 }
             })
             .collect();
@@ -662,7 +755,11 @@ impl<A: AstAdapter> ModelAdapter<A> {
             base,
             model,
             containers: OnceCell::new(),
+            stood: OnceCell::new(),
+            origins: RefCell::new(HashMap::new()),
             fabric: OnceCell::new(),
+            weaving: RefCell::new(None),
+            unwoven: OnceCell::new(),
             bodies: OnceCell::new(),
             decided: RefCell::new(HashMap::new()),
             visible: Cell::new(n),
@@ -949,8 +1046,25 @@ impl<A: AstAdapter> ModelAdapter<A> {
     /// not unit text.
     fn load_units(decls: &[UnitDecl]) -> Result<BTreeMap<String, (f64, String)>, Refusal> {
         let mut table: BTreeMap<String, (f64, String)> = BTreeMap::new();
+        // The names an earlier expression took for opaque units, each
+        // with the unit that named it. A declaration of such a name
+        // comes too late: the earlier unit already stands on the
+        // opaque one, and the table would hold one name with two
+        // meanings. (`unit parasang = 30 stade; unit stade = 185 m;`
+        // loaded with no word, and `1_parasang | convert(stade)` was
+        // refused for "unlike dimensions (stade and m)"; two units
+        // declared by each other converted against the model. The
+        // review of 2026-12-17, bridges-sql B-MD3.)
+        let mut opaque: Vec<(String, String)> = Vec::new();
         for decl in decls {
-            let custom = |name: &str| table.get(name).cloned();
+            let asked = std::cell::RefCell::new(Vec::<String>::new());
+            let custom = |name: &str| {
+                let held = table.get(name).cloned();
+                if held.is_none() {
+                    asked.borrow_mut().push(name.to_string());
+                }
+                held
+            };
             let Some((f, base)) = quarb::quantity::scale_expr_with(&decl.expr, &custom) else {
                 return Err(refuse!(
                     MODEL_SYNTAX,
@@ -976,7 +1090,30 @@ impl<A: AstAdapter> ModelAdapter<A> {
                         "unit {name}: declared already"
                     ));
                 }
+                if let Some((_, by)) = opaque.iter().find(|(taken, _)| taken == name) {
+                    return Err(refuse!(
+                        DECLARED_LATER,
+                        "unit",
+                        "unit {name}: the unit {by} is declared before it and names it, so \
+                         {name} was an opaque unit there: declare {name} first"
+                    ));
+                }
                 table.insert(name.clone(), def.clone());
+            }
+            // what this expression named that is neither built in nor
+            // declared, and stands in the unit it came to
+            let terms: Vec<&str> = def
+                .1
+                .split(['*', '/', '^', ' '])
+                .filter(|t| !t.is_empty())
+                .collect();
+            for name in asked.into_inner() {
+                if terms.contains(&name.as_str())
+                    && quarb::quantity::unit_scale(&name).is_none()
+                    && !opaque.iter().any(|(taken, _)| *taken == name)
+                {
+                    opaque.push((name, decl.names[0].clone()));
+                }
             }
         }
         Ok(table)
@@ -1068,7 +1205,7 @@ impl<A: AstAdapter> ModelAdapter<A> {
             parses(format!("node /{}/{}", d.name, d.role), &d.query)?;
         }
         for d in &self.model.refs {
-            parses(format!("ref {}::{}", d.scope, d.field), &d.scope)?;
+            parses(d.head(), &d.scope)?;
         }
         for d in &self.model.rels {
             let statement = || format!("rel {} -> {}", d.source, d.target);
@@ -1190,10 +1327,7 @@ impl<A: AstAdapter> ModelAdapter<A> {
                 check(
                     p,
                     scoped,
-                    format!(
-                        "ref {}::{} --> {} as ::{p}",
-                        decl.scope, decl.field, decl.path
-                    ),
+                    format!("{} --> {} as ::{p}", decl.head(), decl.path),
                 )?;
             }
         }
@@ -1253,12 +1387,11 @@ impl<A: AstAdapter> ModelAdapter<A> {
                     "ref",
                     "ref target '{}' names nothing: no 'node /{}/…' statement \
                      declares that container and the source has no \
-                     root-level '{}' (ref {}::{} --> {})",
+                     root-level '{}' ({} --> {})",
                     decl.container,
                     decl.container,
                     decl.container,
-                    decl.scope,
-                    decl.field,
+                    decl.head(),
                     decl.path
                 ));
             }
@@ -1275,8 +1408,10 @@ impl<A: AstAdapter> ModelAdapter<A> {
                             &e,
                             "ref",
                             format!(
-                                "ref {}::{} --> {}: the target '{}' is refused: {e}",
-                                decl.scope, decl.field, decl.path, decl.path
+                                "{} --> {}: the target '{}' is refused: {e}",
+                                decl.head(),
+                                decl.path,
+                                decl.path
                             ),
                         )
                     })?;
@@ -1426,7 +1561,9 @@ impl<A: AstAdapter> ModelAdapter<A> {
         self.containers.get_or_init(|| {
             let defs = self.seeded_defs();
             let mut built: Vec<Container> = Vec::new();
+            let mut stood: Vec<Vec<usize>> = Vec::with_capacity(self.model.nodes.len());
             for decl in &self.model.nodes {
+                stood.push(built.iter().map(|c| c.members.len()).collect());
                 let members = self.members(decl, &defs, &built, decl.traits_before);
                 // A second statement naming an existing container
                 // fills it further under its own role.
@@ -1491,8 +1628,138 @@ impl<A: AstAdapter> ModelAdapter<A> {
                     }
                 }
             }
+            let _ = self.stood.set(stood);
             built
         })
+    }
+
+    /// The origins of the values that container `c` elevated, in the
+    /// order of its members: of each elevated member the origins of
+    /// the value it was made from, in the sources that the model
+    /// mounts, and none for a member that is an aliased node (it is
+    /// its base node, which answers for itself).
+    ///
+    /// They are found here, when the provenance of one of the
+    /// container's elevated nodes is first read, and kept: the
+    /// containers are built by a run that keeps no origin, since a
+    /// run that asks for no provenance pays nothing for it (the
+    /// owner's rule), and the statements that elevated into the
+    /// container are run again through the engine's traced door,
+    /// each over what it saw the first time, the base and the
+    /// containers declared before it as they stood then.
+    ///
+    /// A value that several rows of one statement's answer hold is
+    /// one node, made from them all, and its origins are theirs
+    /// together (`node /genres/genre: /books/*::genre;` over two
+    /// books of one genre). A member that an earlier statement of
+    /// the same role made keeps the origins of that statement's
+    /// value: a later one that meets the value again adds nothing
+    /// (spec: Node Constructors, "A role declared twice adds only
+    /// members it does not yet hold").
+    fn member_origins(&self, c: usize) -> Arc<Vec<quarb::Origins>> {
+        if let Some(found) = self.origins.borrow().get(&c) {
+            return Arc::clone(found);
+        }
+        let containers = self.containers();
+        let cont = &containers[c];
+        let stood = self.stood.get().map(Vec::as_slice).unwrap_or_default();
+        let defs = self.seeded_defs();
+        let mut read: Vec<Vec<quarb::Origins>> = vec![Vec::new(); cont.members.len()];
+        for (j, decl) in self.model.nodes.iter().enumerate() {
+            let Some(before) = stood.get(j) else {
+                continue;
+            };
+            if decl.name != cont.name {
+                continue;
+            }
+            // the members this statement made: those the container
+            // took between its query and the next statement's
+            let from = before.get(c).copied().unwrap_or(0);
+            let to = stood
+                .get(j + 1)
+                .and_then(|next| next.get(c))
+                .copied()
+                .unwrap_or(cont.members.len());
+            let elevated = cont.members[from..to]
+                .iter()
+                .any(|m| matches!(m, Member::Value(_)));
+            if !elevated {
+                continue;
+            }
+            let prior: Vec<Container> = before
+                .iter()
+                .zip(containers)
+                .map(|(held, k)| k.upto(*held))
+                .collect();
+            let keys = cont.by_role.get(&decl.role);
+            for row in self.traced(decl, &defs, &prior, decl.traits_before) {
+                // (a value is the member that its rendering keys, as
+                // when the container was built)
+                let member = row
+                    .topic
+                    .as_ref()
+                    .and_then(|value| keys?.get(&value.to_string()).copied());
+                if let Some(i) = member
+                    && (from..to).contains(&i)
+                {
+                    read[i].push(row.prov.origins);
+                }
+            }
+        }
+        let found: Vec<quarb::Origins> = read
+            .into_iter()
+            .map(|mut sets| match sets.len() {
+                0 => quarb::Origins::default(),
+                1 => sets.remove(0),
+                _ => quarb::origins_combined(self, &sets),
+            })
+            .collect();
+        let found = Arc::new(found);
+        self.origins.borrow_mut().insert(c, Arc::clone(&found));
+        found
+    }
+
+    /// One constructor's query run again for the origins of its
+    /// values ([`member_origins`](Self::member_origins)): over the
+    /// base alone, or over the containers `prior` as
+    /// [`members`](Self::members) ran it. What the run tells was told
+    /// when the container was built, and a query that is refused
+    /// answers no row: its statement made no member.
+    fn traced(
+        &self,
+        decl: &parse::NodeDecl,
+        defs: &quarb::Defs,
+        prior: &[Container],
+        visible: usize,
+    ) -> Vec<quarb::Traced> {
+        let query = decl.query.as_str();
+        let visible = visible.min(self.model.traits.len());
+        let rows = if prior.is_empty() && visible == 0 {
+            quarb::run_traced_prov_beside(query, defs, &self.base)
+        } else {
+            let bodies = self.trait_bodies();
+            let scratch = PriorView {
+                base: &self.base,
+                prior,
+                traits: &self.model.traits[..visible],
+                bodies: &bodies[..visible],
+            };
+            quarb::run_traced_prov_beside(query, defs, &scratch)
+        };
+        rows.unwrap_or_default()
+    }
+
+    /// The container and the member's index of a node that the model
+    /// elevated: one made from a value, no aliased node and no
+    /// container. Read from what the containers hold.
+    fn elevated_member(&self, node: NodeId) -> Option<(usize, usize)> {
+        match self.decode(node) {
+            Some((c, v)) if v > 0 => match self.containers()[c].members.get(v - 1) {
+                Some(Member::Value(_)) => Some((c, v - 1)),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Run one constructor query and collect its members, in
@@ -1612,6 +1879,16 @@ impl<A: AstAdapter> ModelAdapter<A> {
         }
     }
 
+    /// The base's node `node` reads through to: itself where it is
+    /// the base's own, the one it stands for where it is a role's
+    /// member, none for a container or an elevated value.
+    fn base_node(&self, node: NodeId) -> Option<NodeId> {
+        match self.decode(node) {
+            None => Some(node),
+            Some(_) => self.aliased(node),
+        }
+    }
+
     /// The role of a derived member node, the label a step landing
     /// on it carries.
     fn role_at(&self, node: NodeId) -> Option<String> {
@@ -1622,7 +1899,7 @@ impl<A: AstAdapter> ModelAdapter<A> {
     }
 
     /// An elevated member's value, if the node is one.
-    fn elevated(&self, node: NodeId) -> Option<Value> {
+    fn elevated_value(&self, node: NodeId) -> Option<Value> {
         match self.decode(node) {
             Some((c, v)) if v > 0 => match self.containers()[c].member(v)? {
                 Member::Value(val) => Some(val),
@@ -1664,32 +1941,38 @@ impl<A: AstAdapter> ModelAdapter<A> {
 
     /// The reference and edge fabric, built on first use.
     fn fabric(&self) -> &Fabric {
-        self.fabric.get_or_init(|| {
+        if let Some(f) = self.fabric.get() {
+            return f;
+        }
+        // A declared property that a reference reads, whose
+        // expression walks a link of the model: the links are drawn
+        // from the references, so the read asks for the fabric it is
+        // a part of. It is refused in words and reads no link. (The
+        // cell would have panicked, "reentrant init".)
+        if let Some(statement) = self.weaving.borrow().as_ref() {
+            quarb::record_refusal(format!(
+                "{statement}: a property that a reference reads is declared by an expression \
+                 that walks a link of the model; the links are drawn from the references, so \
+                 such a property is declared from the source's data alone"
+            ));
+            return self.unwoven.get_or_init(Fabric::empty);
+        }
+        *self.weaving.borrow_mut() = Some(String::new());
+        let f = self.fabric.get_or_init(|| self.weave());
+        *self.weaving.borrow_mut() = None;
+        f
+    }
+
+    /// The fabric built: every reference resolved, every edge drawn.
+    fn weave(&self) -> Fabric {
+        {
             // The ref targets and edge scopes below list their
             // containers; a listing the planner narrowed to the
             // query's rows would lose every edge whose far end the
             // predicate excluded.
             self.base.whole_listings();
             let defs = self.seeded_defs();
-            let mut f = Fabric {
-                alias: HashMap::new(),
-                resolve: HashMap::new(),
-                sources: HashMap::new(),
-                ref_back: HashMap::new(),
-                ref_fwd: HashMap::new(),
-                rel_fwd: HashMap::new(),
-                rel_back: HashMap::new(),
-                edges: HashMap::new(),
-                edge_back: HashMap::new(),
-                back_labels: HashSet::new(),
-                edge_rows: HashMap::new(),
-                acyclic: HashMap::new(),
-                renamed: HashSet::new(),
-                consumed: HashSet::new(),
-                row_weights: HashMap::new(),
-                ref_weights: HashMap::new(),
-                potentials: Vec::new(),
-            };
+            let mut f = Fabric::empty();
             for decl in &self.model.potentials {
                 let scope: HashSet<NodeId> =
                     self.scope_nodes(&decl.scope, &defs).into_iter().collect();
@@ -1714,6 +1997,9 @@ impl<A: AstAdapter> ModelAdapter<A> {
             // (node, field) reaches is kept for the edges below.
             let mut reached: HashMap<(NodeId, String), Vec<(String, NodeId)>> = HashMap::new();
             for decl in &self.model.refs {
+                if !self.props.is_empty() {
+                    *self.weaving.borrow_mut() = Some(format!("{} --> {}", decl.head(), decl.path));
+                }
                 // the labels a ref walks back under are the model's to
                 // answer whether or not a row carries one yet: its name,
                 // or the role of the scope it leaves
@@ -1776,6 +2062,11 @@ impl<A: AstAdapter> ModelAdapter<A> {
                         };
                         for n in self.view_nodes(&path, &defs) {
                             let key = match decl.key_field.as_deref() {
+                                // (a declared property of a source's
+                                // node is a key as its own are)
+                                Some(f) if n.0 & MODEL_TAG == 0 => {
+                                    self.woven_property(n, f).map(|k| k.to_string())
+                                }
                                 Some(f) => view.property(n, f).map(|k| k.to_string()),
                                 None => view
                                     .default_value(n)
@@ -1787,6 +2078,9 @@ impl<A: AstAdapter> ModelAdapter<A> {
                             }
                         }
                     }
+                }
+                for &n in index.values() {
+                    self.touch(&mut f, n);
                 }
                 // A step to a base target is labelled by the last
                 // named segment of the target path (`--кузнецова`);
@@ -1811,6 +2105,9 @@ impl<A: AstAdapter> ModelAdapter<A> {
                     scope_container(&e.scope) == scope_container(&decl.scope)
                         && (e.field_a == decl.field || e.field_b == decl.field)
                 });
+                for &node in &scoped {
+                    self.touch(&mut f, node);
+                }
                 for node in scoped {
                     if consumed {
                         f.consumed.insert((node, decl.field.clone()));
@@ -1827,7 +2124,7 @@ impl<A: AstAdapter> ModelAdapter<A> {
                     let label: Option<String> = match &decl.label {
                         None => None,
                         Some(Label::Name(l)) => Some(l.clone()),
-                        Some(Label::Property(p)) => match self.base.property(node, p) {
+                        Some(Label::Property(p)) => match self.woven_property(node, p) {
                             Some(Value::Str(s)) => Some(s),
                             _ => continue,
                         },
@@ -1835,7 +2132,14 @@ impl<A: AstAdapter> ModelAdapter<A> {
                     if consumed && let Some(l) = &label {
                         f.consumed.insert((node, l.clone()));
                     }
-                    let Some(value) = self.base.property(node, &decl.field) else {
+                    // The reference's own property: the source's, or
+                    // one the model declares on the node (`property
+                    // /users/row::groups = @(::MemberOf | split(";"));`
+                    // with a reference on `::groups`). The source
+                    // alone was asked, so a reference on a declared
+                    // property was taken and resolved nowhere, in
+                    // silence (lang's use case of 2026-12-22).
+                    let Some(value) = self.woven_property(node, &decl.field) else {
                         continue;
                     };
                     if matches!(value, Value::Null) {
@@ -1881,10 +2185,7 @@ impl<A: AstAdapter> ModelAdapter<A> {
                             from.push(back_node);
                         }
                         if decl.acyclic {
-                            let text = format!(
-                                "ref {}::{} --> {} acyclic",
-                                decl.scope, decl.field, decl.path
-                            );
+                            let text = format!("{} --> {} acyclic", decl.head(), decl.path);
                             f.acyclic.entry(fwd.clone()).or_insert_with(|| text.clone());
                             f.acyclic
                                 .entry(back.clone())
@@ -1956,7 +2257,11 @@ impl<A: AstAdapter> ModelAdapter<A> {
                 let fwd = scope_role(&decl.target);
                 let back = scope_role(&decl.source);
                 f.back_labels.insert(back.clone());
+                for target in self.view_nodes(&decl.target, &defs) {
+                    self.touch(&mut f, target);
+                }
                 for source in self.view_nodes(&decl.source, &defs) {
+                    self.touch(&mut f, source);
                     let cond = self.bind_driver(&decl.cond, source);
                     let query = format!("{}{}", decl.target, cond);
                     for target in self.view_nodes(&query, &defs) {
@@ -1988,6 +2293,7 @@ impl<A: AstAdapter> ModelAdapter<A> {
                     f.back_labels.insert(l.clone());
                 }
                 for node in self.scope_nodes(&decl.scope, &defs) {
+                    self.touch(&mut f, node);
                     let (Some(ends_a), Some(ends_b)) = (
                         reached.get(&(node, decl.field_a.clone())),
                         reached.get(&(node, decl.field_b.clone())),
@@ -2056,7 +2362,26 @@ impl<A: AstAdapter> ModelAdapter<A> {
                 }
             }
             f
-        })
+        }
+    }
+
+    /// Record the source's container of `node` as one a link of the
+    /// model touches ([`Fabric::touched`]): the parent of the base
+    /// node it is or stands for.
+    fn touch(&self, f: &mut Fabric, node: NodeId) {
+        if let Some(base) = self.base_node(node) {
+            f.touched.insert(self.base.parent(base).unwrap_or(base));
+        }
+    }
+
+    /// A base node's property as the fabric reads it while it is
+    /// built: the source's own where the model declares none, and
+    /// the declared value where it declares one on the node.
+    fn woven_property(&self, node: NodeId, name: &str) -> Option<Value> {
+        if self.props.is_empty() {
+            return self.base.property(node, name);
+        }
+        self.base_property(node, name)
     }
 
     /// The base nodes selected by a scope path.
@@ -2182,7 +2507,7 @@ fn literal(v: Value) -> String {
 /// A read-only enrichment exposing just the already-built prior
 /// containers over the base — the view a chaining `node` constructor
 /// navigates. It never triggers further construction.
-struct PriorView<'a, A: AstAdapter> {
+struct PriorView<'a, A: ArborAdapter> {
     base: &'a A,
     prior: &'a [Container],
     /// The traits declared before the constructor this view serves,
@@ -2192,7 +2517,7 @@ struct PriorView<'a, A: AstAdapter> {
     bodies: &'a [quarb::StepBody],
 }
 
-impl<A: AstAdapter> AstAdapter for PriorView<'_, A> {
+impl<A: ArborAdapter> ArborAdapter for PriorView<'_, A> {
     fn root(&self) -> NodeId {
         self.base.root()
     }
@@ -2434,7 +2759,7 @@ impl<A: AstAdapter> AstAdapter for PriorView<'_, A> {
     }
 }
 
-impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
+impl<A: ArborAdapter> ArborAdapter for ModelAdapter<A> {
     fn root(&self) -> NodeId {
         self.base.root()
     }
@@ -2883,7 +3208,31 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
                 }
             }
         }
-        surface.labels = None;
+        // A model's link labels edges the base does not know, by a
+        // name or by a row's value, so the list of labels is open
+        // for the containers the link touches, its scope's and its
+        // target's. Every other container keeps the list its source
+        // declares, and a model with no link keeps every one. (The
+        // list was opened for every container under any model: a
+        // model of mounts, units and definitions lost UNKNOWN_LABEL
+        // for every source it stood over, and so did a database
+        // beside a reference over another source. Lang's use case of
+        // 2026-12-22; the diagnostic is by container.) Where no step
+        // has walked a link yet the fabric is unbuilt and the list
+        // stays open: a label step builds it before it asks.
+        let links = !(self.model.refs.is_empty()
+            && self.model.edges.is_empty()
+            && self.model.rels.is_empty());
+        if links {
+            let container = self.base.parent(base).unwrap_or(base);
+            if self
+                .fabric
+                .get()
+                .is_none_or(|f| f.touched.contains(&container))
+            {
+                surface.labels = None;
+            }
+        }
         Some(surface)
     }
 
@@ -2908,6 +3257,29 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
     /// root beside them, and a step that names one finds it.
     fn mount_names(&self) -> Option<Vec<String>> {
         self.base.mount_names()
+    }
+
+    /// How a node's children stand is the base's to say, for its own
+    /// nodes and for a role's node that stands for one of them; a
+    /// node of the model's own says nothing.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        let base = match self.decode(node) {
+            Some((_, v)) if v > 0 => self.aliased(node)?,
+            Some(_) => return None,
+            None => node,
+        };
+        self.base.children_stand(base)
+    }
+
+    /// The children the base declares for its own node (a database's
+    /// tables, a workbook's sheets; UNKNOWN_TABLE): the model's
+    /// containers stand at the root beside them, and a step that
+    /// names one finds it. A node of the model's own declares none.
+    fn declared_children(&self, node: NodeId) -> Option<quarb::adapter::DeclaredChildren> {
+        match self.decode(node) {
+            Some(_) => None,
+            None => self.base.declared_children(node),
+        }
     }
 
     /// The rows' shape and a row's text come from the base for its
@@ -2980,7 +3352,7 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
         match self.decode(node) {
             Some((_, v)) if v > 0 => match self.aliased(node) {
                 Some(base) => self.base_default_value(base),
-                None => self.elevated(node),
+                None => self.elevated_value(node),
             },
             Some(_) => None,
             None => self.base_default_value(node),
@@ -3018,29 +3390,67 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
 
     /// Data provenance. An aliased node *is* its base node under a
     /// role, so it answers that node's provenance. An elevated node
-    /// is a new value the model made: it answers a derivation source
-    /// only (`model:/container`), never the components of any row it
-    /// was computed from — the same no-leak discipline `property`
-    /// applies to elevated values.
+    /// is a new value the model made and was read from no mount: it
+    /// answers the provenance of the value it was made from, an entry
+    /// for each origin of that value in the sources the model mounts,
+    /// as a value of several origins answers, so that a provenance
+    /// leads through the model to the data it was read from (spec:
+    /// Elevation and aliasing; the user's ruling of 2026-12-23,
+    /// "Agreed on elevated nodes: resolve to actual sources"). The
+    /// one entry is the first of them. A node made from a literal has
+    /// no origin and answers nothing, and so does a container, which
+    /// is the model's own and was made from no value.
+    ///
+    /// Until 0.80 an elevated node and its container answered a
+    /// derivation alone, the word `model` and the container's name as
+    /// their source, and no component of any row the value was
+    /// computed from.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         match self.decode(node) {
-            Some((c, _)) => match self.aliased(node) {
+            Some(_) => match self.aliased(node) {
                 Some(base) => self.base.provenance(base),
-                None => quarb::Provenance {
-                    source: Some(quarb::derivation_source(&self.containers()[c].name)),
-                    ..Default::default()
-                },
+                None => self.provenance_list(node).first(),
             },
             None => self.base.provenance(node),
         }
     }
     fn provenance_list(&self, node: NodeId) -> quarb::ProvenanceList {
         match self.decode(node) {
-            Some((_, _)) => match self.aliased(node) {
+            Some(_) => match self.aliased(node) {
                 Some(base) => self.base.provenance_list(base),
-                None => quarb::ProvenanceList::single(self.provenance(node)),
+                // (each origin as its own node answers it under the
+                // model, with the property read there)
+                None if self.elevated(node) => {
+                    quarb::origin_provenance(self, &self.elevated_from(node))
+                }
+                None => quarb::ProvenanceList::default(),
             },
             None => self.base.provenance_list(node),
+        }
+    }
+
+    /// A node the model elevated was made from a value, and a
+    /// container was made by the model outright: neither was read
+    /// from a source (spec: Elevation and aliasing, "So does the
+    /// container: the model made it, and it was read from no
+    /// source"). Every other node was read from one, an aliased node
+    /// as the base node it is.
+    fn elevated(&self, node: NodeId) -> bool {
+        matches!(self.decode(node), Some((_, 0))) || self.elevated_member(node).is_some()
+    }
+
+    /// The origins of the value an elevated node was made from, found
+    /// when the first of its container is asked
+    /// ([`member_origins`](ModelAdapter::member_origins)). A
+    /// container was made from no value and has none.
+    fn elevated_from(&self, node: NodeId) -> quarb::Origins {
+        match self.elevated_member(node) {
+            Some((c, member)) => self
+                .member_origins(c)
+                .get(member)
+                .cloned()
+                .unwrap_or_default(),
+            None => quarb::Origins::default(),
         }
     }
 
@@ -3468,13 +3878,58 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
             .link_property(base_of(source)?, label, base_of(target)?, name)
     }
 
-    /// A declared ref or edge's promise, else the base's.
-    fn acyclic_link(&self, label: &str) -> Option<String> {
+    /// A declared ref or edge's promise, else the base's, asked of
+    /// the base's own node or of the one a role's node stands for.
+    fn acyclic_link(&self, node: NodeId, label: &str) -> Option<String> {
         self.fabric()
             .acyclic
             .get(label)
             .cloned()
-            .or_else(|| self.base.acyclic_link(label))
+            .or_else(|| self.base.acyclic_link(self.base_node(node)?, label))
+    }
+
+    /// A read the base withheld is withheld under the model, for the
+    /// base's own node and for a role's node that stands for it.
+    fn property_withheld(&self, node: NodeId, name: &str) -> bool {
+        self.base_node(node)
+            .is_some_and(|base| self.base.property_withheld(base, name))
+    }
+
+    fn withheld_properties(&self) -> Vec<String> {
+        self.base.withheld_properties()
+    }
+
+    fn nodes_withheld(&self) -> bool {
+        self.base.nodes_withheld()
+    }
+
+    fn graph_bound(&self) -> usize {
+        self.base.graph_bound()
+    }
+
+    /// A leaf's declared notation is the base's to say, as its graft
+    /// is (`graft_node`): a node of the model's own is no leaf of the
+    /// source.
+    fn declared_notation(&self, node: NodeId) -> Option<String> {
+        if node.0 & MODEL_TAG != 0 {
+            return None;
+        }
+        self.base.declared_notation(node)
+    }
+
+    /// The hint handed down for what the base reads: its own nodes
+    /// and those a role's nodes stand for, and the names the model
+    /// does not declare (a declared property is computed here).
+    fn prefetch_properties(&self, nodes: &[NodeId], names: &[&str]) {
+        let base: Vec<NodeId> = nodes.iter().filter_map(|n| self.base_node(*n)).collect();
+        let names: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|name| !self.props.iter().any(|p| p.name == *name))
+            .collect();
+        if !base.is_empty() && !names.is_empty() {
+            self.base.prefetch_properties(&base, &names);
+        }
     }
 
     /// The edge's declared weights (spec: the edge model, Weights;
@@ -3624,7 +4079,7 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
     }
 }
 
-impl<A: AstAdapter> ModelAdapter<A> {
+impl<A: ArborAdapter> ModelAdapter<A> {
     /// A property's value as a quantity: a quantity as it is, a text
     /// read as quantity text under the model's units (`18 parasang`);
     /// `None` for anything else — a bare number is no quantity.
@@ -3815,7 +4270,7 @@ impl<A: AstAdapter> ModelAdapter<A> {
                 check(
                     &decl.scope,
                     &decl.weights,
-                    &format!("ref {}::{} --> {}", decl.scope, decl.field, decl.path),
+                    &format!("{} --> {}", decl.head(), decl.path),
                 )?;
             }
         }
@@ -4147,8 +4602,8 @@ fn scope_role(scope: &str) -> String {
 /// ownership — the shape both `qua`'s `run` funnel and `quai`'s
 /// per-query dispatch need, since the concrete adapter is already
 /// wrapped (now-binding, shell-gating) and only borrowed there.
-pub struct Borrowed<'a>(pub &'a dyn AstAdapter);
+pub struct Borrowed<'a>(pub &'a dyn ArborAdapter);
 
-impl AstAdapter for Borrowed<'_> {
-    quarb::forward_ast_adapter!(0);
+impl ArborAdapter for Borrowed<'_> {
+    quarb::forward_arbor_adapter!(0);
 }

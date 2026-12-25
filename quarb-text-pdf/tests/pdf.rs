@@ -226,11 +226,20 @@ fn a_sections_level_answers_at_the_double_colon() {
     );
     assert_eq!(
         values(&m, "//section | %"),
-        [r#"%(lemma = "The war")"#, r#"%(lemma = "First attempt")"#]
+        [
+            // (a section's text is its default projection, the
+            // property with the empty name, first in the record: the
+            // user's ruling of 2026-12-22 on the digests, AT3)
+            "%(\"\" = \"Emus advanced. On the wheat.\nThe gun jammed.\"; lemma = \"The war\")",
+            "%(\"\" = \"The gun jammed.\"; lemma = \"First attempt\")"
+        ]
     );
-    assert_eq!(values(&m, "//section[1] | :props"), ["lemma"]);
-    // a line has none of its own, and a file with no information
-    // dictionary declares nothing
-    assert_eq!(values(&m, "/line | %"), ["%()"]);
-    assert_eq!(values(&m, "^ | %"), ["%()"]);
+    assert_eq!(values(&m, "//section[1] | :props"), [", lemma"]);
+    // a line has its text alone, and a file with no information
+    // dictionary declares nothing beside the document's
+    assert_eq!(values(&m, "/line | %"), [r#"%("" = "Front matter")"#]);
+    assert_eq!(
+        values(&m, "^ | %"),
+        ["%(\"\" = \"Front matter\nEmus advanced. On the wheat.\nThe gun jammed.\")"]
+    );
 }

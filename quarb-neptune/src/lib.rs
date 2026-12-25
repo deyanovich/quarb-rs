@@ -26,7 +26,7 @@
 //! `endpoint=` overrides scheme+host (the bottle, a proxy);
 //! region from the standard chain when not given.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use quarb_cypher::literal as cypher_literal;
 use serde_json::Value as Json;
 use std::cell::RefCell;
@@ -331,25 +331,35 @@ impl NeptuneAdapter {
         if let Some(cached) = self.edge_cache.get(node, incoming) {
             return cached;
         }
-        let out = self.edges_uncached(node, incoming);
+        // (a read that failed, or one not made in a run that stands
+        // refused, is no answer to keep. It was put in the cache as
+        // a node with no relationships, and the next run of the
+        // session read that with no word said.)
+        let Some(out) = self.edges_uncached(node, incoming) else {
+            return Vec::new();
+        };
         self.edge_cache.put(node, incoming, out.clone());
         out
     }
 
-    fn edges_uncached(&self, node: NodeId, incoming: bool) -> Vec<(String, NodeId)> {
+    /// `None` where the read failed or was not made
+    /// ([`quarb::fetched_opt`]).
+    fn edges_uncached(&self, node: NodeId, incoming: bool) -> Option<Vec<(String, NodeId)>> {
         let nid = match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Entity { nid, .. } => nid.clone(),
-            _ => return Vec::new(),
+            _ => return Some(Vec::new()),
         };
         let arrow = if incoming { "<-[r]-" } else { "-[r]->" };
         let stmt = format!(
             "MATCH (n){arrow}(m) WHERE id(n) = {} RETURN r, m ORDER BY type(r), id(m)",
             cypher_literal(&Value::Str(nid))
         );
-        let rows = quarb::fetched(self.cypher(&stmt), || {
-            "neptune: reading the relationships of a node".to_string()
-        });
-        rows.iter()
+        let rows = quarb::fetched_opt(
+            || self.cypher(&stmt),
+            || "neptune: reading the relationships of a node".to_string(),
+        )?;
+        let out = rows
+            .iter()
             .filter_map(|row| {
                 let edge = row.pointer("/r")?;
                 let vert = row.pointer("/m")?;
@@ -371,7 +381,8 @@ impl NeptuneAdapter {
                     .or_insert(props);
                 Some((label, other))
             })
-            .collect()
+            .collect();
+        Some(out)
     }
 }
 
@@ -390,7 +401,7 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-impl AstAdapter for NeptuneAdapter {
+impl ArborAdapter for NeptuneAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -440,12 +451,38 @@ impl AstAdapter for NeptuneAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The labels are a set under their names. A label's nodes are a
+    /// set under the value of a `?key=` property where the mount names
+    /// one, a name that belongs to the datum. With no key a node is
+    /// named by the store's own id of it, which is the store's handle
+    /// and no datum, "which another load of the same data would give
+    /// otherwise": the nodes bear no name and stand by their digests
+    /// (spec: Digests, "The chain and the nesting"). Under a key, a
+    /// node that has none of the key's properties is named by the
+    /// store's id all the same, and says so
+    /// ([`quarb::adapter::NAME_IS_HANDLE`], in `metadata`): its line
+    /// bears no name among the lines of the nodes that the key names.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        use quarb::adapter::ChildrenStand;
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root => Some(ChildrenStand::Members),
+            Kind::Label { .. } if self.key.is_empty() => Some(ChildrenStand::Unordered),
+            Kind::Label { .. } => Some(ChildrenStand::Members),
+            _ => None,
+        }
+    }
+
     /// A vertex's `~id`, the store's own id (the
     /// user's ruling of 2026-12-16, IM33: a store may give a deleted
-    /// node's id to another, so it is read with the instant).
+    /// node's id to another, so it is read with the instant). It is
+    /// one step, written as a step writes a name, so in quotes where
+    /// a bare name does not spell it, `"poet:homer"` (the user's
+    /// ruling of 2026-12-23, L123: "one that a source keeps as a
+    /// single text is one step"). Until 0.80 the id stood as the
+    /// store writes it.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         let dpid = match &self.nodes.borrow()[node.0 as usize].kind {
-            Kind::Entity { nid, .. } => Some(nid.clone()),
+            Kind::Entity { nid, .. } => Some(quarb::step_name(nid)),
             _ => None,
         };
         quarb::Provenance {
@@ -478,15 +515,23 @@ impl AstAdapter for NeptuneAdapter {
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         let nodes = self.nodes.borrow();
         match (&nodes[node.0 as usize].kind, key) {
+            // A node that the mount's `?key=` could not name, having
+            // none of the key's properties, is named by the store's
+            // own id of it: a handle and no datum (spec: Digests),
+            // so its line among its label's nodes bears no name.
+            (Kind::Entity { props, .. }, quarb::adapter::NAME_IS_HANDLE) => (!self.key.is_empty()
+                && !self.key.iter().any(|k| props.iter().any(|(p, _)| p == k)))
+            .then_some(Value::Bool(true)),
             (Kind::Root, "labels") => Some(Value::list(
                 self.labels.iter().map(|l| Value::Str(l.clone())).collect(),
             )),
             (Kind::Label { index }, "n-rows") => {
                 let stmt = format!("MATCH (m:`{}`) RETURN count(m) AS c", self.labels[*index]);
                 drop(nodes);
-                let rows = quarb::fetched_opt(self.cypher(&stmt), || {
-                    "neptune: counting a label".to_string()
-                })?;
+                let rows = quarb::fetched_opt(
+                    || self.cypher(&stmt),
+                    || "neptune: counting a label".to_string(),
+                )?;
                 rows.first()?.pointer("/c").map(cell_value)
             }
             (Kind::Entity { nid, .. }, "id") => Some(Value::Str(nid.clone())),
@@ -528,9 +573,10 @@ impl AstAdapter for NeptuneAdapter {
             None => format!("id(m) = {}", cypher_literal(&value)),
         };
         let stmt = format!("MATCH (m:`{label}`) WHERE {cond} RETURN m LIMIT 1");
-        let rows = quarb::fetched_opt(self.cypher(&stmt), || {
-            format!("neptune: resolving into label {label}")
-        })?;
+        let rows = quarb::fetched_opt(
+            || self.cypher(&stmt),
+            || format!("neptune: resolving into label {label}"),
+        )?;
         self.intern(rows.first()?.pointer("/m")?)
     }
 

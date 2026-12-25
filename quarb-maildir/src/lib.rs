@@ -13,6 +13,13 @@
 //! - **mbox**: a single file of `From `-separated messages, named
 //!   by ordinal.
 //!
+//! A message's identifier (`:dpid`) is the name the store gives it:
+//! in a Maildir the name of the message's file without the flags
+//! written after it. An mbox file gives its messages no names, so a
+//! message of one has no identifier. The `Message-ID` header is the
+//! property `::message-id` in both: two copies of one message share
+//! it, so it names no datum.
+//!
 //! Messages expose their headers as properties, lowercased
 //! (`::subject`, `::from`, `::to`, `::date`, `::in-reply-to`,
 //! `::message-id`, ...), RFC 2047 encoded words decoded
@@ -30,7 +37,7 @@
 //! moves files between `new/` and `cur/`.
 
 use quarb::source::SourceDecoding;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -98,6 +105,10 @@ pub struct MaildirAdapter {
     /// Per message: the decoding record from the source boundary
     /// (`:::encoding`, `:::replaced`).
     records: Vec<(String, usize)>,
+    /// The ordinals of the siblings whose names repeat, as the
+    /// node's path writes them, listed once a parent however many
+    /// of its children are printed ([`quarb::SiblingOrdinals`]).
+    ordinals: quarb::SiblingOrdinals,
 }
 
 /// Parse one RFC 822 message: headers (unfolded) and body.
@@ -369,18 +380,24 @@ impl MaildirAdapter {
             })
             .collect();
         Ok(MaildirAdapter {
+            ordinals: Default::default(),
             messages,
             by_id,
             records,
         })
     }
 
-    /// A human-readable locator: `/name`.
+    /// A human-readable locator: `/name`, the name in quotes where a
+    /// bare step would not spell it.
     pub fn locator(&self, node: NodeId) -> String {
-        match node.0 {
-            0 => "/".to_string(),
-            n => format!("/{}", self.messages[n as usize - 1].name),
-        }
+        // The node's path (spec: Data Provenance, "A node prints as
+        // this locator on every mount"), as `:path` answers it: a
+        // name a bare step does not spell in quotes, an ordinal
+        // wherever a name repeats.
+        // (The adapter wrote the file's name as it is, and Dovecot names
+        // a file `…,S=1234,W=1250`: the print read as a query was a
+        // syntax error.)
+        quarb::locator_path_held(self, node, &self.ordinals)
     }
 
     /// A message's backing file — the stable handle for
@@ -416,9 +433,16 @@ impl MaildirAdapter {
     }
 }
 
-impl AstAdapter for MaildirAdapter {
+impl ArborAdapter for MaildirAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
+    }
+
+    /// The mailbox and its messages, and no id past them. (The
+    /// default guard asks `parent`, which answers the mailbox for
+    /// every id but its own, by arithmetic.)
+    fn has_node(&self, node: NodeId) -> bool {
+        node.0 <= self.messages.len() as u64
     }
 
     /// In memory: an unscoped reverse resolution or value match may
@@ -442,13 +466,45 @@ impl AstAdapter for MaildirAdapter {
         (node.0 != 0).then_some(NodeId(0))
     }
 
-    /// The `Message-ID` a message declares of itself, without its angle
-    /// brackets, as the reference to it is written.
+    /// The messages of a Maildir are a set under their names, each the
+    /// name of its file without the flags written after it, which a
+    /// faithful copy of the mailbox keeps (spec: Digests, "The chain
+    /// and the nesting"). An mbox file orders its messages and names
+    /// none: they stand in the file's order and bear no name, the
+    /// ordinal each is listed under being this reader's.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        use quarb::adapter::ChildrenStand;
+        if node.0 != 0 {
+            return None;
+        }
+        // (a message of a Maildir is the one that has a file of its
+        // own; a mount holds one mailbox)
+        Some(match self.messages.first() {
+            Some(first) if first.path.is_some() => ChildrenStand::Members,
+            _ => ChildrenStand::Items,
+        })
+    }
+
+    /// The name the store gives the message (spec: Data Provenance;
+    /// the user's ruling of 2026-12-21, L18): in a Maildir the name of
+    /// the message's file without the flags written after it, which
+    /// is the node's own name, written as a step writes it. A mount
+    /// holds one mailbox, so no mailbox stands before the name. A
+    /// message of an mbox file has no identifier, the file giving its
+    /// messages no names.
+    ///
+    /// The `Message-ID` header is the property `::message-id`
+    /// wherever the message is stored. Until 0.80 it was the
+    /// identifier here: the sender's program gives it, so two copies
+    /// of one message answered one identifier, and a message with no
+    /// such header answered none.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        // (a message of a Maildir is the one that has a file of its
+        // own)
         let dpid = self
-            .header(node, "message-id")
-            .map(|id| id.to_string().trim_matches(['<', '>']).to_string())
-            .filter(|id| !id.is_empty());
+            .msg(node)
+            .filter(|m| m.path.is_some() && !m.name.is_empty())
+            .map(|m| quarb::step_name(&m.name));
         quarb::Provenance {
             dpid,
             ..quarb::Provenance::default()

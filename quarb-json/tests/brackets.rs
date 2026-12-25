@@ -183,10 +183,10 @@ fn a_reduction_takes_the_bracket_after_the_aggregation_pipe() {
         refused("/books/* @| sort_by(::price)[..3]"),
         "parse error: after '@|' 'sort_by' answers threads, and a bracket reads inside one \
          value: select the threads with '@| sort_by(::price) @| [..3]', or read inside each \
-         answer with '@| sort_by(::price) | $_[..3]' (at character 29)"
+         result with '@| sort_by(::price) | $_[..3]' (at character 29)"
     );
     assert!(refused("/books/*::author @| unique[1]").contains(
-        "select the threads with '@| unique @| [1]', or read inside each answer with \
+        "select the threads with '@| unique @| [1]', or read inside each result with \
              '@| unique | $_[1]'"
     ));
     assert_eq!(
@@ -305,7 +305,7 @@ fn a_bracket_after_a_projection_reads_each_nodes_own_value() {
         ["%(n = 2)"]
     );
     assert_eq!(
-        said("= //*[::who]::cite[2]"),
+        said("^ | //*[::who]::cite[2]"),
         ["ACT I", "ACT I", "ACT I", "ACT III"]
     );
     // in a predicate the path is compared one value at a time, as a
@@ -420,7 +420,7 @@ fn the_piped_value_forms_are_refused_with_the_spelling_without_the_pipe() {
     // at the run, where the kind is first known: an ordinal held in a
     // variable, and a condition over a table topic
     assert_eq!(
-        refused("= 2 | .k | /books/* @| # | [$.k]"),
+        refused("^ | 2 | .k | /books/* @| # | [$.k]"),
         "refused: '| [$.k]' holds an ordinal here (2), and after a pipe a bracket is a \
          condition on the thread: inside the value it is written without the pipe, '$_[$.k]'; \
          the threads are selected with '@| [$.k]'; a test that it is there is \
@@ -436,7 +436,7 @@ fn the_piped_value_forms_are_refused_with_the_spelling_without_the_pipe() {
     // truth value included
     assert_eq!(rows("/books/*::price | [$_ > 10]"), ["12", "15", "20"]);
     assert_eq!(
-        rows("= 2 | .k | /books/*::title | [$.k > 1] @| count"),
+        rows("^ | 2 | .k | /books/*::title | [$.k > 1] @| count"),
         ["4"]
     );
     // and thread selection is untouched
@@ -593,7 +593,7 @@ fn the_thread_filter_is_canonical_after_the_aggregation_pipe() {
     // two brackets hold both; the short comparison; in an inline pipe
     assert_eq!(rows("/books/*::price @| [> 10][< 20]"), ["12", "15"]);
     assert_eq!(rows("/books/*::price @| [> 10 && < 20]"), ["12", "15"]);
-    assert_eq!(rows("= (/books/*::price @| [> 10] @| count)"), ["3"]);
+    assert_eq!(rows("^ | (/books/*::price @| [> 10] @| count)"), ["3"]);
     // the plain pipe's is accepted as the same filter, and told of the
     // canonical form once for the spelling
     let (values, told) = outcome("/books/* | [::price > 10] | ::title");

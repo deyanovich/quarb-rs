@@ -25,7 +25,7 @@
 //!   `#section` to the element with `id="section"`.
 
 use quarb::names::Names;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 mod sink;
 use std::collections::HashMap;
 
@@ -282,6 +282,10 @@ pub struct HtmlAdapter {
     /// documents. `None` for pasted or fileless html: only
     /// absolute hrefs reference out then.
     document_url: Option<url::Url>,
+    /// The ordinals of the siblings whose names repeat, as the
+    /// node's path writes them, listed once a parent however many
+    /// of its children are printed ([`quarb::SiblingOrdinals`]).
+    ordinals: quarb::SiblingOrdinals,
 }
 
 impl HtmlAdapter {
@@ -465,6 +469,7 @@ impl HtmlAdapter {
         }
 
         HtmlAdapter {
+            ordinals: Default::default(),
             nodes,
             names,
             ids,
@@ -477,36 +482,14 @@ impl HtmlAdapter {
     /// rendering. A `[n]` index is added only to disambiguate same-tag
     /// siblings.
     pub fn locator(&self, node: NodeId) -> String {
-        let mut segments = Vec::new();
-        let mut cur = Some(node);
-        while let Some(id) = cur {
-            let n = &self.nodes[id.0 as usize];
-            if let Some(tag) = n.tag {
-                segments.push(self.segment(id, tag));
-            }
-            cur = n.parent;
-        }
-        segments.reverse();
-        format!("/{}", segments.join("/"))
-    }
-
-    fn segment(&self, node: NodeId, tag: u32) -> String {
-        let name = self.names.get(tag);
-        let Some(parent) = self.nodes[node.0 as usize].parent else {
-            return name.to_string();
-        };
-        let siblings = &self.nodes[parent.0 as usize].children;
-        let same_tag: Vec<NodeId> = siblings
-            .iter()
-            .copied()
-            .filter(|&s| self.nodes[s.0 as usize].tag == Some(tag))
-            .collect();
-        if same_tag.len() > 1 {
-            let n = same_tag.iter().position(|&s| s == node).unwrap() + 1;
-            format!("{name}[{n}]")
-        } else {
-            name.to_string()
-        }
+        // The node's path (spec: Data Provenance, "A node prints as
+        // this locator on every mount"), as `:path` answers it: a
+        // name a bare step does not spell in quotes, an ordinal
+        // wherever a name repeats.
+        // (The adapter wrote its own, with a tag as the source has it:
+        // `svg:rect` printed bare, and read as a query that is the step
+        // `svg` and the field `:rect`.)
+        quarb::locator_path_held(self, node, &self.ordinals)
     }
 }
 
@@ -614,7 +597,7 @@ fn is_heading(tag: &str) -> bool {
     matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
 
-impl AstAdapter for HtmlAdapter {
+impl ArborAdapter for HtmlAdapter {
     /// The arena knows how many nodes a step reaches; nothing is read.
     fn estimate(&self, scope: &[&str], plan: &quarb::StepPlan<'_>) -> Option<quarb::Estimate> {
         quarb::adapter::arena_estimate(self, scope, plan, quarb::Latency::Memory, None)

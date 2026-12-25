@@ -460,7 +460,76 @@ fn a_commit_lists_its_header_as_its_properties() {
         ),
         [r#"%(author = "Ada"; subject = "merge: feature"; n = 0)"#]
     );
-    // a file and a structural directory have no properties
-    assert_eq!(values(&a, "/HEAD/* | :props | count"), ["0", "0", "0"]);
+    // a file has its text alone, under the empty name (the user's
+    // ruling of 2026-12-22 on the digests, AT3: the default
+    // projection is the property with the empty name), and a
+    // structural directory has no properties
+    assert_eq!(values(&a, "/HEAD/* | :props | count"), ["1", "1", "0"]);
     assert_eq!(values(&a, "/commits | :props | count"), ["0"]);
+}
+
+/// A count reaches a commit by a name that is no node's own, as the
+/// walk does: `HEAD`, a revision. The adapter owns the name test of
+/// a child step (`children_named`), and the streamed count listed
+/// the children and asked each node's name: `/commits/HEAD @| count`
+/// answered 0 where `/commits/HEAD | 1 @| count` answers 1, and a
+/// lead step with a trait the same (the review of 2026-12-17, graph
+/// R1: the streamed forms take the walk's own steps).
+#[test]
+fn a_streamed_count_reaches_a_revision_by_its_name() {
+    let dir = fixture("streamed-name");
+    let a = GitAdapter::open(&dir).unwrap();
+    assert_eq!(values(&a, "/commits/HEAD | 1 @| count"), ["1"]);
+    assert_eq!(values(&a, "/commits/HEAD @| count"), ["1"]);
+    assert_eq!(
+        values(&a, "/commits/HEAD<commit>/* @| count"),
+        values(&a, "/commits/HEAD<commit>/* | 1 @| count")
+    );
+    assert_eq!(values(&a, "/commits/HEAD<commit>/* @| count"), ["3"]);
+}
+
+/// How the nodes hold their children (spec: Digests, "The chain and
+/// the nesting"): the branches and the tags are sets under their
+/// names, the commits a set under their hashes, and the entries of a
+/// commit's tree and of a tree in it a set under their names. The
+/// repository's own node holds the reader's three listings and
+/// `HEAD`, and says nothing.
+#[test]
+fn the_children_stand_as_the_repository_holds_them() {
+    use quarb::ArborAdapter;
+    use quarb::adapter::ChildrenStand::Members;
+    let dir = fixture("stand");
+    let a = GitAdapter::open(&dir).unwrap();
+    let stand = |q: &str| match quarb::run(q, &a).unwrap() {
+        quarb::QueryResult::Nodes(ns) => {
+            ns.iter().map(|&n| a.children_stand(n)).collect::<Vec<_>>()
+        }
+        quarb::QueryResult::Values(_) => Vec::new(),
+    };
+    assert_eq!(a.children_stand(a.root()), None);
+    for listing in ["/branches", "/tags", "/commits"] {
+        assert_eq!(stand(listing), [Some(Members)], "{listing}");
+    }
+    // a ref and a commit hold their tree's entries; a tree its own
+    for tree in ["/HEAD", "/branches/master", "/tags/start", "/HEAD/src"] {
+        assert_eq!(stand(tree), [Some(Members)], "{tree}");
+    }
+    // A tree's subtree digest: its own line, then its entries under
+    // their names in the order of the names, `README.md` before
+    // `src` whatever order git lists them in.
+    let own = values(&a, "/tags/start | :node-digest");
+    let names = values(&a, "/tags/start/* | :name");
+    let digests = values(&a, "/tags/start/* | :subtree-digest");
+    let mut entries: Vec<(String, String)> = names.into_iter().zip(digests).collect();
+    assert_eq!(entries.len(), 2);
+    entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+    assert_eq!(entries[0].0, "README.md");
+    let mut text = format!("{}\n", own[0]);
+    for (name, digest) in &entries {
+        text.push_str(&format!("\"{name}\" {digest}\n"));
+    }
+    assert_eq!(
+        values(&a, "/tags/start | :subtree-digest"),
+        [quarb::sha256_hex(text.as_bytes())]
+    );
 }

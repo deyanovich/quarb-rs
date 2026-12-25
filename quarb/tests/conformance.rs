@@ -1,7 +1,7 @@
 //! The conformance suite on the engine's own small adapters: a
 //! conforming tree passes clean, and each broken contract is named.
 
-use quarb::{AstAdapter, NodeId, Selection, StepPlan, Value};
+use quarb::{ArborAdapter, NodeId, Selection, StepPlan, Value};
 
 /// A fixed tree: 0 → {1 "a", 2 "b"}, 1 → {3 "a"}, with a trait and
 /// a property on every node.
@@ -15,7 +15,7 @@ fn kids(n: NodeId) -> Vec<NodeId> {
     }
 }
 
-impl AstAdapter for Tree {
+impl ArborAdapter for Tree {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -55,7 +55,7 @@ fn a_conforming_tree_passes() {
 /// The same tree with `parent` broken for one child.
 struct Orphan;
 
-impl AstAdapter for Orphan {
+impl ArborAdapter for Orphan {
     fn root(&self) -> NodeId {
         Tree.root()
     }
@@ -83,7 +83,7 @@ fn a_broken_parent_is_named() {
 /// A tree whose descendant `select` answers one node short.
 struct ShortIndex;
 
-impl AstAdapter for ShortIndex {
+impl ArborAdapter for ShortIndex {
     fn root(&self) -> NodeId {
         Tree.root()
     }
@@ -134,7 +134,7 @@ fn the_engine_runs_the_short_index_as_the_walk_would_not() {
 /// `count` says, without the walk.
 struct Counting;
 
-impl AstAdapter for Counting {
+impl ArborAdapter for Counting {
     fn root(&self) -> NodeId {
         Tree.root()
     }

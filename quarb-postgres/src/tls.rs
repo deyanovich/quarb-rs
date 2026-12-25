@@ -220,10 +220,13 @@ pub fn split(config: &str) -> Result<(String, Options), String> {
 pub fn take_options(config: &str, keys: &[&str]) -> (String, Vec<Option<String>>) {
     let mut taken: Vec<Option<String>> = vec![None; keys.len()];
     let at = |key: &str| keys.iter().position(|k| *k == key);
-    let rest = if config.starts_with("postgres://") || config.starts_with("postgresql://") {
-        match config.split_once('?') {
-            None => config.to_string(),
-            Some((head, query)) => {
+    let rest = if is_url(config) {
+        // (the options open after the login, as every adapter reads
+        // an address: cut at the first `?` of the string, a password
+        // that held one was cut in two)
+        match quarb::target::address_and_options(config) {
+            (_, None) => config.to_string(),
+            (head, Some(query)) => {
                 let mut kept = Vec::new();
                 for pair in query.split('&') {
                     match pair.split_once('=').and_then(|(k, v)| Some((at(k)?, v))) {
@@ -300,6 +303,50 @@ fn keywords(config: &str) -> Vec<(String, String, std::ops::Range<usize>)> {
     }
 }
 
+/// Whether a connection string is in the URL form, as the client
+/// tells the two forms apart.
+fn is_url(config: &str) -> bool {
+    config.starts_with("postgres://") || config.starts_with("postgresql://")
+}
+
+/// The client's configuration of a connection string, the adapter's
+/// own options taken out of it already. The URL form is handed to
+/// the client's parser with its login percent-encoded and every
+/// other `@` written `%40` (`quarb::target::for_first_at_client`):
+/// that parser ends the credentials at the first `@` of the string
+/// wherever it stands, so an `@` in a password cut the password, and
+/// an `@` in the database's name or in an option named another host.
+pub fn parsed(config: &str) -> Result<Config, tokio_postgres::Error> {
+    if is_url(config) {
+        quarb::target::for_first_at_client(config).parse()
+    } else {
+        config.parse()
+    }
+}
+
+/// The hosts a connection string names, as the client that connects
+/// by it reads them: its own parse of what this adapter hands it
+/// ([`parsed`]), the URL's `host=` and `hostaddr=` options with the
+/// authority's host. A socket's directory is this machine, written
+/// `localhost`. `None` for a string the client does not read, which
+/// connects to nothing. The switch that keeps a run on this machine
+/// asks here, so the host it judges is the host connected to.
+pub fn hosts_named(config: &str) -> Option<Vec<String>> {
+    let (rest, _) = take_options(config, &["schema", "sslmode", "sslrootcert"]);
+    let config = parsed(&rest).ok()?;
+    let mut hosts: Vec<String> = config
+        .get_hosts()
+        .iter()
+        .map(|host| match host {
+            Host::Tcp(name) => name.clone(),
+            #[cfg(unix)]
+            Host::Unix(_) => "localhost".to_string(),
+        })
+        .collect();
+    hosts.extend(config.get_hostaddrs().iter().map(|addr| addr.to_string()));
+    Some(hosts)
+}
+
 /// `%2F` read as the byte it writes; anything else as it stands.
 pub fn percent_decoded(text: &str) -> String {
     let bytes = text.as_bytes();
@@ -330,7 +377,7 @@ pub fn percent_decoded(text: &str) -> String {
 /// progress.
 pub async fn connect_by(config: &str) -> Result<Client, ConnectError> {
     let (rest, options) = split(config).map_err(ConnectError::Options)?;
-    connect(&rest.parse::<Config>()?, &options).await
+    connect(&parsed(&rest)?, &options).await
 }
 
 /// Connect under `options`.
@@ -1006,6 +1053,65 @@ mod tests {
             // what is left is the client's to read
             said.0.parse::<Config>().unwrap();
         }
+    }
+
+    /// The hosts of a connection string are the ones the client
+    /// connects to: an `@` after the host is no login's, and the
+    /// URL's `host=` and `hostaddr=` options are hosts.
+    #[test]
+    fn the_hosts_a_connection_string_names() {
+        for (config, hosts) in [
+            ("postgres://db.example/library", vec!["db.example"]),
+            (
+                "postgres://ada:pw@db.example:5433/library",
+                vec!["db.example"],
+            ),
+            // an `@` in an option or in the database's name
+            (
+                "postgres://localhost/app?application_name=a@db.example/x",
+                vec!["localhost"],
+            ),
+            ("postgres://localhost/notes@db.example", vec!["localhost"]),
+            // a password that holds what would end it
+            ("postgres://ada:Zq@Zk@localhost/app", vec!["localhost"]),
+            ("postgres://ada:Zq/Zk@localhost/app", vec!["localhost"]),
+            ("postgres://ada:Zq?Zk@localhost/app", vec!["localhost"]),
+            // the options that name a host
+            (
+                "postgres://localhost/app?host=db.example",
+                vec!["localhost", "db.example"],
+            ),
+            (
+                "postgres://localhost/app?hostaddr=192.0.2.7",
+                vec!["localhost", "192.0.2.7"],
+            ),
+            (
+                "postgres://localhost/app?%68ost=db.example&schema=archive",
+                vec!["localhost", "db.example"],
+            ),
+            ("postgres:///app?host=/run/postgresql", vec!["localhost"]),
+            ("postgresql://[::1]:5432/app", vec!["::1"]),
+            // the keywords
+            ("host=db.example dbname=app", vec!["db.example"]),
+            ("host=/run/postgresql dbname=app", vec!["localhost"]),
+            (
+                "host=localhost hostaddr=192.0.2.7 dbname=app",
+                vec!["localhost", "192.0.2.7"],
+            ),
+        ] {
+            let hosts: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
+            assert_eq!(hosts_named(config), Some(hosts), "{config}");
+        }
+        // a password is the login's whole
+        let read = parsed("postgres://ada:Zq@Zk@localhost/app").unwrap();
+        assert_eq!(read.get_user(), Some("ada"));
+        assert_eq!(read.get_password(), Some(&b"Zq@Zk"[..]));
+        let (rest, taken) = take_options(
+            "postgres://ada:Zq?Zk@localhost/app?schema=archive",
+            &["schema"],
+        );
+        assert_eq!(rest, "postgres://ada:Zq?Zk@localhost/app");
+        assert_eq!(taken, [Some("archive".to_string())]);
     }
 
     #[test]

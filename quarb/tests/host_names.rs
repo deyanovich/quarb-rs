@@ -4,13 +4,13 @@
 //! the memory does not answer asks the host; a pushed name wins; the
 //! host's refusal is the run's; `%,` stays the session's own memory.
 
-use quarb::{AstAdapter, HostNames, NodeId, QueryResult, Value};
+use quarb::{ArborAdapter, HostNames, NodeId, QueryResult, Value};
 use std::cell::Cell;
 use std::rc::Rc;
 
 struct Bare;
 
-impl AstAdapter for Bare {
+impl ArborAdapter for Bare {
     fn root(&self) -> NodeId {
         NodeId(0)
     }

@@ -10,7 +10,7 @@
 //! pipeline commands, the extension's export buttons, and the
 //! notebook renderers.
 
-use crate::graph::adapter::AstAdapter;
+use crate::graph::adapter::ArborAdapter;
 use crate::{NodeId, Value};
 
 /// The output markup of a render call.
@@ -56,8 +56,8 @@ impl Render {
 /// `::deprel`, `::deps`, `::misc` — with a multiword range line
 /// (`:::mwt`, `::mwt`) before the first of its words.
 /// Adapter-generic: any arbor speaking the corpus vocabulary.
-fn render_conllu(a: &dyn AstAdapter, roots: &[NodeId]) -> String {
-    fn collect(a: &dyn AstAdapter, node: NodeId, out: &mut Vec<NodeId>, depth: usize) {
+fn render_conllu(a: &dyn ArborAdapter, roots: &[NodeId]) -> String {
+    fn collect(a: &dyn ArborAdapter, node: NodeId, out: &mut Vec<NodeId>, depth: usize) {
         if a.name(node).as_deref() == Some("token") {
             out.push(node);
             return;
@@ -203,7 +203,7 @@ pub fn render_values(values: &[Value], kind: Render) -> String {
 }
 
 /// Render each node's subtree in order, blank-line separated.
-pub fn render_nodes(a: &dyn AstAdapter, nodes: &[NodeId], kind: Render) -> String {
+pub fn render_nodes(a: &dyn ArborAdapter, nodes: &[NodeId], kind: Render) -> String {
     if kind == Render::Conllu {
         return render_conllu(a, nodes);
     }
@@ -224,7 +224,7 @@ pub fn render_nodes(a: &dyn AstAdapter, nodes: &[NodeId], kind: Render) -> Strin
 /// Render one subtree. For litogramma the document opens with
 /// its dialektos declaration, so every rendered subtree is a
 /// valid `.atd` from byte one.
-pub fn render_node(a: &dyn AstAdapter, node: NodeId, kind: Render) -> String {
+pub fn render_node(a: &dyn ArborAdapter, node: NodeId, kind: Render) -> String {
     if kind == Render::Conllu {
         return render_conllu(a, &[node]);
     }
@@ -244,28 +244,28 @@ pub fn render_node(a: &dyn AstAdapter, node: NodeId, kind: Render) -> String {
 }
 
 struct Ctx<'a> {
-    a: &'a dyn AstAdapter,
+    a: &'a dyn ArborAdapter,
     kind: Render,
     /// Section nesting within this render — litogramma's marker
     /// count (`@#`, `@##`, …), relative to the rendered root.
     atrep_depth: usize,
 }
 
-fn str_prop(a: &dyn AstAdapter, node: NodeId, name: &str) -> Option<String> {
+fn str_prop(a: &dyn ArborAdapter, node: NodeId, name: &str) -> Option<String> {
     match a.property(node, name) {
         Some(Value::Str(s)) if !s.is_empty() => Some(s),
         _ => None,
     }
 }
 
-fn int_meta(a: &dyn AstAdapter, node: NodeId, key: &str) -> Option<i64> {
+fn int_meta(a: &dyn ArborAdapter, node: NodeId, key: &str) -> Option<i64> {
     match a.metadata(node, key)? {
         Value::Int(i) => Some(i),
         _ => None,
     }
 }
 
-fn prose(a: &dyn AstAdapter, node: NodeId) -> String {
+fn prose(a: &dyn ArborAdapter, node: NodeId) -> String {
     match a.default_value(node) {
         Some(Value::Str(s)) => s,
         // bytes are no prose: an image of a directory writes nothing
@@ -281,7 +281,7 @@ fn prose(a: &dyn AstAdapter, node: NodeId) -> String {
 /// newlines. An *item's* lemma is inline (`lemma: text` — a table
 /// cell, a definition) and stays in the emitted text; only the
 /// block-shaped lemma of a section or list is stripped here.
-fn own_text(a: &dyn AstAdapter, node: NodeId) -> String {
+fn own_text(a: &dyn ArborAdapter, node: NodeId) -> String {
     let full = prose(a, node);
     let mut s = full.as_str();
     let inline_lemma = matches!(
@@ -299,7 +299,8 @@ fn own_text(a: &dyn AstAdapter, node: NodeId) -> String {
     let mut tail: Vec<String> = a
         .children(node)
         .into_iter()
-        .filter(|&c| a.name(c).as_deref() != Some("ref"))
+        // (nor is an anchor, a place inside it)
+        .filter(|&c| !matches!(a.name(c).as_deref(), Some("ref" | "anchor")))
         .map(|c| prose(a, c))
         .filter(|p| !p.is_empty())
         .collect();
@@ -448,7 +449,7 @@ fn html_table(
 /// empty cell). Where no cell carries one the table has no header
 /// and is written by position. A line break inside a cell is a
 /// space. `None` for a node that is no table, or one without rows.
-fn table_grid(a: &dyn AstAdapter, node: NodeId) -> Option<Grid> {
+fn table_grid(a: &dyn ArborAdapter, node: NodeId) -> Option<Grid> {
     if !a.has_trait(node, "tabula") {
         return None;
     }
@@ -470,22 +471,7 @@ fn table_grid(a: &dyn AstAdapter, node: NodeId) -> Option<Grid> {
             return None;
         }
         // each cell's node, where the reading says which it is
-        let nodes: Vec<Vec<Option<NodeId>>> = match grid.get("nodes") {
-            Some(Value::List(rows)) => rows
-                .iter()
-                .map(|r| match r {
-                    Value::List(cells) => cells
-                        .iter()
-                        .map(|c| match c {
-                            Value::Int(id) => Some(NodeId(*id as u64)),
-                            _ => None,
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        let nodes = grid_nodes(a, node);
         return Some(Grid {
             header: match grid.get("header") {
                 Some(h @ Value::List(_)) => Some(texts(h)),
@@ -570,6 +556,61 @@ fn table_grid(a: &dyn AstAdapter, node: NodeId) -> Option<Grid> {
     })
 }
 
+/// The node of each cell of a text reading's table, by row and
+/// column of its grid ([`TABLE_CELLS`](crate::adapter::TABLE_CELLS)):
+/// the reading answers each cell's way down from the table, and the
+/// way is walked here through the children `a` lists, so the nodes
+/// are `a`'s own whatever stands between it and the reading (a
+/// mount table, a directory of documents). A way that leads to no
+/// cell is no node, and the cell is written as its words.
+fn grid_nodes(a: &dyn ArborAdapter, table: NodeId) -> Vec<Vec<Option<NodeId>>> {
+    let Some(Value::Record(cells)) = a.metadata(table, crate::adapter::TABLE_CELLS) else {
+        return Vec::new();
+    };
+    // (a node's children are asked once)
+    let mut children: std::collections::HashMap<NodeId, Vec<NodeId>> = Default::default();
+    let reached: Vec<Option<NodeId>> = match cells.get("paths") {
+        Some(Value::List(paths)) => paths
+            .iter()
+            .map(|way| {
+                let Value::List(steps) = way else {
+                    return None;
+                };
+                let mut at = table;
+                for step in steps.iter() {
+                    let Value::Int(k) = step else {
+                        return None;
+                    };
+                    at = *children
+                        .entry(at)
+                        .or_insert_with(|| a.children(at))
+                        .get(usize::try_from(*k).ok()?)?;
+                }
+                a.has_trait(at, "cell").then_some(at)
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    match cells.get("of") {
+        Some(Value::List(rows)) => rows
+            .iter()
+            .map(|row| match row {
+                Value::List(row) => row
+                    .iter()
+                    .map(|cell| match cell {
+                        Value::Int(n) => usize::try_from(*n)
+                            .ok()
+                            .and_then(|n| reached.get(n).copied().flatten()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// A reference of a flow block that points somewhere: its words,
 /// its target as written, and its place, the number of characters
 /// of the block's prose that stand before its words (`:::at`),
@@ -581,7 +622,7 @@ struct Link {
     at: Option<usize>,
 }
 
-fn links(a: &dyn AstAdapter, node: NodeId) -> Vec<Link> {
+fn links(a: &dyn ArborAdapter, node: NodeId) -> Vec<Link> {
     a.children(node)
         .into_iter()
         .filter(|&c| a.name(c).as_deref() == Some("ref"))
@@ -607,7 +648,7 @@ fn links(a: &dyn AstAdapter, node: NodeId) -> Vec<Link> {
 /// what leads to it as a `start`: to the block itself, and under a
 /// reading that holds tokens to the token the span begins at (spec:
 /// the Readings, The Vocabulary, "Inline code is kept as a span").
-fn code_spans(a: &dyn AstAdapter, block: NodeId) -> Vec<(usize, usize)> {
+fn code_spans(a: &dyn ArborAdapter, block: NodeId) -> Vec<(usize, usize)> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut take = |at: NodeId| {
         for (label, span) in a.backlinks(at) {
@@ -897,13 +938,24 @@ impl Ctx<'_> {
         }
         let links = links(self.a, node);
         let codes = code_spans(self.a, node);
-        // the characters of the node's prose before its own text
+        // The characters of the node's prose before its own text.
+        // The own text is what the prose ENDS in, after the lemma an
+        // item leads with (`lemma: text`) or a block opens with on a
+        // line of its own, which is where the reading counts a span's
+        // and a reference's place from. (The prose was searched for
+        // the text, and the first place it occurs was taken: where
+        // the whole text also stands in the lemma, a cell `x` under
+        // the column `x`, prose `x: x`, the search found it at 0, the
+        // span at 3 fell outside the text and the cell's code was
+        // written as plain words. The review of 2026-12-17, text W8.)
         let lead = if links.is_empty() && codes.is_empty() {
             0
         } else {
-            prose(self.a, node)
-                .find(text)
-                .map_or(0, |b| prose(self.a, node)[..b].chars().count())
+            let prose = prose(self.a, node);
+            match prose.strip_suffix(text) {
+                Some(before) if !text.is_empty() => before.chars().count(),
+                _ => prose.find(text).map_or(0, |b| prose[..b].chars().count()),
+            }
         };
         self.linked(text, lead, &links, &codes, false)
     }
@@ -1197,6 +1249,41 @@ impl Ctx<'_> {
             // and then `the frame`, and an item that ended in the
             // link lost those words.)
             Some("ref") => vec![],
+            // An anchor is a place in its block's text that a
+            // reference lands on: "invisible, in flow position"
+            // (Readings), and nothing of it is written. (Since 0.80
+            // an inline `id` in a run of bare text is an `anchor`
+            // node, and it fell to the arm below, a paragraph of its
+            // prose: `| markdown` and `| html` printed the id's own
+            // text under a list item, `ae` after "Aeneid, by
+            // Virgil". Lang's finding on the pin dev-d4aebc5a,
+            // 2026-12-18.)
+            Some("anchor") => vec![],
+            // A table of a tree outside the vocabulary: a web page's
+            // `table` element on its plain mount, the Markdown
+            // adapter's table. The node carries `tabula` and `| #`
+            // reads it, and the writers write "the table that `| #`
+            // reads of the node, its header, its spans repeated and
+            // its rows" (spec, The node serializers). It fell to the
+            // arm below, a paragraph of its prose, the cells run
+            // together: `TitleYearGenre`. Lang's finding of
+            // 2026-12-21.
+            Some(_)
+                if matches!(self.kind, Render::Markdown | Render::Html)
+                    && self.a.has_trait(node, "tabula") =>
+            {
+                match self.table_as_read(node) {
+                    Some(written) => written,
+                    None => {
+                        let p = prose(self.a, node);
+                        if p.is_empty() {
+                            vec![]
+                        } else {
+                            vec![self.para(&p)]
+                        }
+                    }
+                }
+            }
             // Outside the vocabulary and holding blocks of it: the
             // node is a document's holder (a web page's row, a file
             // of a mounted directory), and its blocks are rendered as
@@ -1289,6 +1376,55 @@ impl Ctx<'_> {
             Some(c) => vec![self.para(&c), table],
             None => vec![table],
         }
+    }
+
+    /// A table node of a tree outside the text level's vocabulary,
+    /// written as the table `| #` reads of it: the header where it
+    /// has one, a spanning cell repeated, the rows, every cell its
+    /// text as written (no null word, no locale). Its caption, where
+    /// the tree has one as the table's `caption` child, is written
+    /// as a lowered table's is: the paragraph before a pipe table
+    /// and the `<caption>` of a `<table>`. `None` where the table is
+    /// refused (one nested in a cell) or holds nothing.
+    fn table_as_read(&self, node: NodeId) -> Option<Vec<String>> {
+        use crate::graph::tabula;
+        let opts = tabula::ReadOptions {
+            nulls: Vec::new(),
+            ..Default::default()
+        };
+        let read = tabula::node_table_texts(self.a, node, &opts).ok()?;
+        if read.header.is_none() && read.rows.is_empty() {
+            return None;
+        }
+        let grid = Grid {
+            header: read.header,
+            rows: read.rows,
+            nodes: Vec::new(),
+        };
+        let caption = self
+            .a
+            .children(node)
+            .into_iter()
+            .find(|&c| tabula::local_name(self.a, c) == "caption")
+            .map(|c| {
+                prose(self.a, c)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|c| !c.is_empty());
+        let cell = |_: GridRow, _: usize, c: &str| match self.kind {
+            Render::Html => escape_html(c),
+            _ => escape_markdown(c, false),
+        };
+        if self.kind == Render::Html {
+            return Some(vec![html_table(&grid, caption.as_deref(), &cell)]);
+        }
+        let table = pipe_table(&grid, &cell);
+        Some(match caption {
+            Some(c) => vec![self.para(&c), table],
+            None => vec![table],
+        })
     }
 
     fn captioned(&self, node: NodeId, list: String) -> Vec<String> {

@@ -151,3 +151,108 @@ fn zscore_says_which_threads_answer_null() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The specification, `par:not-a-value`: "a command that reads the
+/// topic reads null there ... a reducer of values, `@| sum`", told
+/// once for the command. `rank`, `timeline`, `describe`, the n-grams
+/// and `nulls` read each thread's topic as `sum` does and answered
+/// their nulls with no word (the review of 2026-12-17, fix F29;
+/// lang's finding of 2026-12-18).
+#[test]
+fn the_readers_of_values_say_so_over_nodes_with_nothing_projected() {
+    let d = fixture("bare");
+    for (command, answer) in [
+        ("rank", "null null null null null"),
+        (
+            "timeline",
+            "%(value = null; when = null; from = null) %(value = null; when = null; from = null) \
+             %(value = null; when = null; from = null) %(value = null; when = null; from = null) \
+             %(value = null; when = null; from = null)",
+        ),
+        (
+            "describe",
+            r#"%(count = 0; mean = null; std = null; min = null; "25%" = null; "50%" = null; "75%" = null; max = null)"#,
+        ),
+        (
+            "bigrams",
+            "@(null; null) @(null; null) @(null; null) @(null; null)",
+        ),
+        (
+            "trigrams",
+            "@(null; null; null) @(null; null; null) @(null; null; null)",
+        ),
+        (
+            "skipgrams(2; 1)",
+            "@(null; null) @(null; null) @(null; null) @(null; null) @(null; null) @(null; null) \
+             @(null; null)",
+        ),
+        ("nulls", "5"),
+    ] {
+        let (out, err) = qua(&d, &format!("/* @| {command}"), "readings.json");
+        assert_eq!(out, answer, "{command}");
+        assert!(
+            err.starts_with(&format!(
+                "warning NOT_A_VALUE (pipeline): '{command}' reads a value: 5 threads stand on a \
+                 node with nothing projected (the first: /1) and "
+            )),
+            "{command}: {err}"
+        );
+        assert!(
+            err.ends_with(&format!(
+                "project the value first: ':: @| {command}'. Spell it another way: qua man \
+                 NOT_A_VALUE"
+            )),
+            "{command}: {err}"
+        );
+    }
+    // the reshapes gather the topics, a null for each such thread,
+    // and are told the same way; the node's record is named first, a
+    // container's bare projection being null as well (lang's reading
+    // of 2026-12-18)
+    for (command, answer) in [
+        ("@", "@(null; null; null; null; null)"),
+        ("rows", "@(null; null; null; null; null)"),
+        ("flatten", "null null null null null"),
+        (
+            "row-to-header",
+            r#"#(@(""); %(null); %(null); %(null); %(null))"#,
+        ),
+        (
+            "header-to-row",
+            "#(@(null); @(null); @(null); @(null); @(null))",
+        ),
+    ] {
+        let (out, err) = qua(&d, &format!("/* @| {command}"), "readings.json");
+        assert_eq!(out, answer, "{command}");
+        assert_eq!(
+            err,
+            format!(
+                "warning NOT_A_VALUE (pipeline): '{command}' reads a value: 5 threads stand on a \
+                 node with nothing projected (the first: /1) and are read as null; read each \
+                 node as its record first: '| % @| {command}'; else project the value first: \
+                 ':: @| {command}'. Spell it another way: qua man NOT_A_VALUE"
+            ),
+            "{command}"
+        );
+    }
+    let (out, err) = qua(&d, "/* | % @| @ | count", "readings.json");
+    assert_eq!((out.as_str(), err.as_str()), ("5", ""));
+    // the value projected: no word of it
+    for command in ["rank", "describe", "bigrams", "nulls", "@", "flatten"] {
+        let (_, err) = qua(&d, &format!("/* | ::y @| {command}"), "readings.json");
+        assert!(!err.contains("NOT_A_VALUE"), "{command}: {err}");
+    }
+    // a timeline whose expression is written reads no topic
+    let (_, err) = qua(&d, "/* @| timeline(::y)", "readings.json");
+    assert!(!err.contains("NOT_A_VALUE"), "{err}");
+    // the reducers that take the threads as they are stay silent
+    for (command, answer) in [
+        ("count", "5"),
+        ("first", "/1"),
+        ("reverse", "/5 /4 /3 /2 /1"),
+    ] {
+        let (out, err) = qua(&d, &format!("/* @| {command}"), "readings.json");
+        assert_eq!((out.as_str(), err.as_str()), (answer, ""), "{command}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

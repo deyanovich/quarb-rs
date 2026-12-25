@@ -575,7 +575,7 @@ impl Form {
                         carries(prop, true)?;
                         *k = text(value)?;
                     }
-                    (Form::PredExpr(PredExpr::Compare(_, op, _)), "op") => {
+                    (Form::PredExpr(PredExpr::Compare(_, op, _, _)), "op") => {
                         carries(prop, true)?;
                         *op = cmp_from_spelling(&text(value)?)?;
                     }
@@ -591,7 +591,7 @@ impl Form {
                             return Err("a trait block names at least one trait".to_string());
                         }
                     }
-                    (Form::PredExpr(PredExpr::Chain(_, ops)), "ops") => {
+                    (Form::PredExpr(PredExpr::Chain(_, ops, _)), "ops") => {
                         carries(prop, !ops.is_empty())?;
                         let items = match value {
                             Value::List(items) => items.to_vec(),
@@ -635,7 +635,12 @@ impl Form {
                         carries(prop, true)?;
                         *n = match value {
                             Value::Int(i) => *i,
-                            other => return Err(format!("'{other}' is no index")),
+                            // ("is no ordinal", as its two
+                            // neighbours say since 2026-11-24: this
+                            // line said "index" and the sweep's
+                            // pattern passed it by. The review of
+                            // 2026-12-17, syntax T3.)
+                            other => return Err(format!("'{other}' is no ordinal")),
                         };
                     }
                     (Form::Predicate(Predicate::Range(from, _, _)), "from") => {

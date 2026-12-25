@@ -4,7 +4,7 @@
 //! declaration lists reads, a name the table holds already is
 //! refused at load, and a units file holds declarations only.
 
-use quarb::AstAdapter as _;
+use quarb::ArborAdapter as _;
 use quarb_json::JsonAdapter;
 use quarb_model::{ModelAdapter, parse_model_file};
 use std::path::PathBuf;
@@ -159,10 +159,14 @@ fn a_name_the_table_holds_is_refused_at_load() {
     let dir = fixture("dup", "units mery.model;\nunits mery.model;\n", MERY);
     let err = refused(&dir);
     assert!(err.contains("imported twice"), "{err}");
-    // a missing file
+    // a missing file: a file the run names and cannot open (L114)
     let dir = fixture("missing", "units nowhere.model;\n", MERY);
     let err = refused(&dir);
-    assert!(err.contains("units nowhere.model"), "{err}");
+    assert!(
+        err.starts_with("units file 'nowhere.model': reading ")
+            && err.ends_with("No such file or directory (os error 2)"),
+        "{err}"
+    );
     // a units file holds declarations only
     let dir = fixture(
         "mixed",
@@ -178,6 +182,44 @@ fn a_name_the_table_holds_is_refused_at_load() {
     let dir = fixture("expr", "unit x = 1 m^;\n", "");
     let err = refused(&dir);
     assert!(err.contains("not unit text"), "{err}");
+}
+
+/// A unit that an earlier declaration named, declared after it: the
+/// earlier one took the name for an opaque unit, so the later
+/// declaration would give one name two meanings. It loaded with no
+/// word, and a conversion between the two was refused for unlike
+/// dimensions, "stade and m" (the review of 2026-12-17, bridges-sql
+/// B-MD3).
+#[test]
+fn a_unit_declared_after_one_that_names_it_is_refused() {
+    let dir = fixture(
+        "later",
+        "unit parasang = 30 stade;\nunit stade = 185 m;\n",
+        "",
+    );
+    let err = refused(&dir);
+    assert!(
+        err.contains("unit stade: the unit parasang is declared before it and names it"),
+        "{err}"
+    );
+    // in their order they load, and convert
+    let dir = fixture(
+        "order",
+        "unit stade = 185 m;\nunit parasang = 30 stade;\n",
+        "",
+    );
+    let a = shop(&dir).unwrap();
+    assert_eq!(values(&a, "= 1_parasang | convert(stade)"), ["30_stade"]);
+    // two units declared by each other
+    let dir = fixture("each", "unit zq = 2 zr;\nunit zr = 3 zq;\n", "");
+    let err = refused(&dir);
+    assert!(
+        err.contains("unit zr: the unit zq is declared before it and names it"),
+        "{err}"
+    );
+    // an opaque unit that nothing declares stays one
+    let dir = fixture("opaque", "unit parasang = 30 stade;\n", "");
+    assert!(shop(&dir).is_ok());
 }
 
 #[test]

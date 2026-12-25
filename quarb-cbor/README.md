@@ -7,11 +7,14 @@ are all nodes, each named by its key or by its ordinal, counted
 from one. The target is a file whose name ends in `.cbor`:
 `qua QUERY FILE.cbor`.
 
-A node's trait is its CBOR type: `<map>`, `<array>`, `<string>`,
-`<number>`, `<boolean>`, `<bytes>`, `<null>` or `<instant>`, all but
-the first two with `<scalar>` beside it. An entry of a map that
-holds a scalar is also a property of the map. The metadata are
-`:::type`, `:::length`, `:::size` and `:::tag`.
+A scalar's trait is its CBOR type, `<string>`, `<number>`,
+`<boolean>`, `<bytes>`, `<null>` or `<instant>`, with `<scalar>`
+beside it. An array carries `<list>`. A map carries no trait: it is
+a node and nothing more, its `:kind` reads `node`, and `<!*>`
+selects it. An entry of a map that holds a scalar is also a
+property of the map. The metadata are `:::type`, `:::length`,
+`:::size` and `:::tag`, and `:::type` answers CBOR's own word,
+`map` and `array` for the two containers.
 
 A key that is no text, an integer or a boolean, names its node by
 the text it renders as. A float key is named as Quarb writes the
@@ -25,6 +28,12 @@ tag's number at `:::tag`.
 The prefix `cbor2:` takes the property reading of the JSON adapter:
 maps and arrays are the only nodes, and a scalar is a value of its
 map.
+
+A file may hold several data items one after another, a CBOR
+sequence (RFC 8742). It mounts as their list: the root is a list
+node, and each item is a member named by its ordinal, in the file's
+order, as the members of a CBOR array of the same items are. A file
+of one item is that item.
 
 ## Where it is used
 

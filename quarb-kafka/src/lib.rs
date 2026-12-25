@@ -49,7 +49,7 @@
 //! roots — managed clusters (MSK public access, Aiven, Redpanda
 //! Cloud) want both. Percent-escapes in USER/PASS decode.
 
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{ArborAdapter, NodeId, Value};
 use rskafka::client::partition::{OffsetAt, UnknownTopicHandling};
 use rskafka::client::{Client, ClientBuilder};
 use std::cell::RefCell;
@@ -163,14 +163,15 @@ impl KafkaAdapter {
             .strip_prefix("kafka://")
             .or_else(|| target.strip_prefix("kafka:"))
             .ok_or_else(|| KafkaError::Target(quarb::target::Quoted::of(target)))?;
-        let (brokers, query) = match rest.split_once('?') {
-            Some((b, q)) => (b, Some(q)),
-            None => (rest, None),
-        };
-        let mut brokers = brokers.trim_end_matches('/');
+        // (the options open after the userinfo: a `?` in a password
+        // is the password's)
+        let (brokers, query) = quarb::target::address_and_options(rest);
+        let brokers = brokers.trim_end_matches('/');
         // Userinfo turns on SASL; the mechanism comes from `sasl=`.
-        let creds = brokers.rsplit_once('@').and_then(|(userinfo, hosts)| {
-            brokers = hosts;
+        // (The login as every adapter parts one,
+        // `quarb::target::userinfo_of`.)
+        let (userinfo, brokers) = quarb::target::userinfo_of(brokers);
+        let creds = userinfo.and_then(|userinfo| {
             let (user, pass) = userinfo.split_once(':')?;
             Some((percent_decode(user), percent_decode(pass)))
         });
@@ -499,7 +500,7 @@ fn decode_json(v: &serde_json::Value) -> Field {
     }
 }
 
-impl AstAdapter for KafkaAdapter {
+impl ArborAdapter for KafkaAdapter {
     fn root(&self) -> NodeId {
         NodeId(0)
     }
@@ -514,6 +515,34 @@ impl AstAdapter for KafkaAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// The topics are a set under their names (spec: Digests, "The
+    /// chain and the nesting"). A topic's messages stand in the order
+    /// this reader lists them, by their stamps, then their partitions
+    /// and offsets, each under its key: the key is the message's name
+    /// and data, and the record holds the payload alone. A message
+    /// that has no key is listed under its place in the topic, which
+    /// is this reader's count and no datum: it says so
+    /// ([`quarb::adapter::NAME_IS_HANDLE`], in `metadata`), and its
+    /// line bears no name.
+    ///
+    /// A message stands as its payload does: the fields of a map are a
+    /// set under their names, and the items of a list stand in the
+    /// list's order with no name, the ordinal each is listed under
+    /// being this reader's.
+    fn children_stand(&self, node: NodeId) -> Option<quarb::adapter::ChildrenStand> {
+        use quarb::adapter::ChildrenStand;
+        match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Root => Some(ChildrenStand::Members),
+            Kind::Topic { .. } => Some(ChildrenStand::Elements),
+            Kind::Message { msg, .. } => match &msg.payload {
+                Field::Map(_) => Some(ChildrenStand::Members),
+                Field::List(_) => Some(ChildrenStand::Items),
+                Field::Scalar(_) => None,
+            },
+            Kind::Field { .. } => None,
+        }
     }
 
     /// A topic's messages are read whole before one of them is a
@@ -547,19 +576,25 @@ impl AstAdapter for KafkaAdapter {
         quarb::Provenance::default()
     }
 
+    /// `<topic>`, `<message>`, `<list>`, or the scalar's kind. An
+    /// object inside a message's payload carries no trait: the
+    /// container that holds its members under names is a node and
+    /// nothing more, so its kind reads `node` and `<!*>` selects it
+    /// (the user's ruling of 2026-12-22, AT9: "In quarb, arrays are
+    /// @-prefixed, scalars are properties, and objects are nodes",
+    /// which lang reads as of the container and of no format). It
+    /// carried `map` until 0.80. A message keeps `<message>`, whatever
+    /// its payload is.
     fn traits(&self, node: NodeId) -> Vec<String> {
         match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Root => vec!["cluster".into()],
             Kind::Topic { .. } => vec!["topic".into()],
             Kind::Message { .. } => vec!["message".into()],
-            Kind::Field { value } => vec![
-                match value {
-                    Field::Map(_) => "map",
-                    Field::List(_) => "list",
-                    Field::Scalar(v) => quarb::adapter::value_kind(v),
-                }
-                .into(),
-            ],
+            Kind::Field { value } => match value {
+                Field::Map(_) => Vec::new(),
+                Field::List(_) => vec!["list".into()],
+                Field::Scalar(v) => vec![quarb::adapter::value_kind(v).into()],
+            },
         }
     }
 
@@ -597,10 +632,25 @@ impl AstAdapter for KafkaAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a keyed container carried until 0.80, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(|| quarb::adapter::keyed_trait_renamed("map"));
+        }
         // (the trait a list node carried until 0.79, for the
         // engine's note: KIND_RENAMED)
         if key == quarb::adapter::KINDS_RENAMED {
             return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
+        // A message with no key is named by its place in the topic,
+        // this reader's count and no datum (spec: Digests): its line
+        // among its topic's messages bears no name.
+        if key == quarb::adapter::NAME_IS_HANDLE {
+            return matches!(
+                &self.nodes.borrow()[node.0 as usize].kind,
+                Kind::Message { msg, .. } if msg.key.is_none()
+            )
+            .then_some(Value::Bool(true));
         }
         match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Topic { partitions, .. } => match key {

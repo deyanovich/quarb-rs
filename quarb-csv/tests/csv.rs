@@ -616,7 +616,7 @@ fn captures() {
 /// has no cells, so the property is simply null.
 #[test]
 fn property_at_root_is_null() {
-    use quarb::{AstAdapter, NodeId};
+    use quarb::{ArborAdapter, NodeId};
     let adapter = CsvAdapter::parse(DOC).unwrap();
     // Used to panic with 'attempt to subtract with overflow'
     // (debug) / silently wrap (release) in CsvAdapter::cell.
@@ -631,11 +631,22 @@ fn tsv_and_errors() {
         quarb::QueryResult::Values(vs) => assert_eq!(vs.len(), 1),
         _ => panic!("expected values"),
     }
-    // a ragged record reads (ruling 2026-11-06): a long row drops the
-    // fields past the header, a short one fills its tail with null
+    // a ragged record reads: a short row fills its tail with null
+    // (ruling 2026-11-06), and a long one keeps the field past the
+    // header under the name of its place (the user's ruling of
+    // 2026-12-22, L107; it was dropped)
     let ragged = CsvAdapter::parse("a,b\n1,2,3\n4\n").unwrap();
+    let _ = quarb::take_at_mount();
+    match quarb::run("/row | ::c3", &ragged).unwrap() {
+        quarb::QueryResult::Values(vs) => {
+            assert_eq!(vs.len(), 2);
+            assert_eq!(vs[0].to_string(), "3");
+            assert!(matches!(vs[1], quarb::Value::Null));
+        }
+        _ => panic!("expected values"),
+    }
     match quarb::run("/row | ::b", &ragged).unwrap() {
-        // the short row's b is null, the long row's extra field gone
+        // the short row's b is null
         quarb::QueryResult::Values(vs) => {
             assert_eq!(vs.len(), 2);
             assert_eq!(vs[0].to_string(), "2");
@@ -769,4 +780,210 @@ fn a_header_that_names_a_column_twice() {
     // a header that repeats nothing says nothing
     let (_, raised) = records("title,author\nIliad,Homer\n");
     assert!(raised.is_empty(), "{raised:?}");
+}
+
+/// The rows of a file as records, and what its mount was told.
+fn records_of(adapter: CsvAdapter) -> (Vec<String>, Vec<String>) {
+    let raised: Vec<String> = quarb::take_at_mount()
+        .into_iter()
+        .map(|d| {
+            assert_eq!(d.code, quarb::diagnostic::COLUMN_RENAMED);
+            assert_eq!(d.site, "mount");
+            d.message
+        })
+        .collect();
+    let rows = match quarb::run("/row | %", &adapter).unwrap() {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect(),
+        quarb::QueryResult::Nodes(_) => panic!("expected values"),
+    };
+    (rows, raised)
+}
+
+/// A record longer than its header keeps its cells (the user's
+/// ruling of 2026-12-22, "L107: agreed: 1(a) (how about ?headerrow=2)
+/// and 2(a)"): the cells past the header's width read under
+/// positional names, `c3`, each such column told at the mount
+/// (COLUMN_RENAMED), as a workbook reads a cell past its header.
+/// They were dropped (ruling 2026-11-06), and `3,4,5` under `a,b`
+/// read `%(a = "3"; b = "4")`. A record that is no longer than the
+/// header reads as it did.
+#[test]
+fn a_record_longer_than_its_header_keeps_its_cells() {
+    let _ = quarb::take_at_mount();
+    let (rows, raised) = records_of(CsvAdapter::parse("a,b\n1,2\n3,4,5\n6\n").unwrap());
+    assert_eq!(
+        rows,
+        [
+            "%(a = \"1\"; b = \"2\")",
+            "%(a = \"3\"; b = \"4\"; c3 = \"5\")",
+            "%(a = \"6\")"
+        ]
+    );
+    assert_eq!(
+        raised,
+        ["column 3 has no name in the header and reads as 'c3'"]
+    );
+    // two cells past the header, in two records
+    let (rows, raised) = records_of(
+        CsvAdapter::parse(
+            "title,author\nIliad,Homer,24\nTheogony,Hesiod,1,hymns\nHistories,Herodotus\n",
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        rows,
+        [
+            "%(title = \"Iliad\"; author = \"Homer\"; c3 = \"24\")",
+            "%(title = \"Theogony\"; author = \"Hesiod\"; c3 = \"1\"; c4 = \"hymns\")",
+            "%(title = \"Histories\"; author = \"Herodotus\")"
+        ]
+    );
+    assert_eq!(
+        raised,
+        [
+            "column 3 has no name in the header and reads as 'c3'",
+            "column 4 has no name in the header and reads as 'c4'"
+        ]
+    );
+    // the file's own `c3` keeps its name
+    let (rows, raised) = records_of(CsvAdapter::parse("c3,b\n1,2,3\n").unwrap());
+    assert_eq!(rows, ["%(c3 = \"1\"; b = \"2\"; c3_ = \"3\")"]);
+    assert_eq!(
+        raised,
+        ["column 3 has no name in the header and reads as 'c3_'"]
+    );
+    // empty cells at a record's end hold nothing and widen nothing: a
+    // line that ends in its delimiter names no column
+    let (rows, raised) = records_of(CsvAdapter::parse("a,b\n1,2,\n3,4,,\n").unwrap());
+    assert_eq!(rows, ["%(a = \"1\"; b = \"2\")", "%(a = \"3\"; b = \"4\")"]);
+    assert!(raised.is_empty(), "{raised:?}");
+    // an empty cell before a filled one is a cell of the table
+    let (rows, raised) = records_of(CsvAdapter::parse("a,b\n1,2,,4\n").unwrap());
+    assert_eq!(rows, ["%(a = \"1\"; b = \"2\"; c4 = \"4\")"]);
+    assert_eq!(
+        raised,
+        [
+            "column 3 has no name in the header and reads as 'c3'",
+            "column 4 has no name in the header and reads as 'c4'"
+        ]
+    );
+    // the columns are the table's, and a record's own count stands
+    let a = CsvAdapter::parse("a,b\n1,2\n3,4,5\n6\n").unwrap();
+    let _ = quarb::take_at_mount();
+    let values = |q: &str| match quarb::run(q, &a).unwrap() {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect::<Vec<_>>(),
+        quarb::QueryResult::Nodes(_) => panic!("expected values"),
+    };
+    assert_eq!(values("^ | :::columns"), ["@(\"a\"; \"b\"; \"c3\")"]);
+    assert_eq!(values("/row | :::n-fields"), ["2", "3", "1"]);
+    assert_eq!(
+        values("/row @| #"),
+        ["#(@(a; b; c3); %(1; 2; null); %(3; 4; 5); %(6; null; null))"]
+    );
+}
+
+/// The header's row as the mount names it (the user's ruling of
+/// 2026-12-22, L107, 1(a): `?headerrow=3`): the file's line, counted
+/// from one, empty lines counted; the lines above it are no rows of
+/// the table. A file that opens with a title read the title as its
+/// header.
+#[test]
+fn the_header_stands_on_the_line_the_mount_names() {
+    let titled = "Catalogue of the library\n\nTitle,Author,Scrolls\nIliad,Homer,24\n\
+                  Theogony,Hesiod,1\nHistories,Herodotus,9\n";
+    let at = |text: &str, row: usize| {
+        let _ = quarb::take_at_mount();
+        CsvAdapter::parse_declared(
+            text,
+            b',',
+            quarb_csv::CsvOptions {
+                header_row: Some(row),
+                ..Default::default()
+            },
+        )
+    };
+    let refusal = |text: &str, row: usize| match at(text, row) {
+        Ok(_) => panic!("row {row} was read"),
+        Err(e) => e.to_string(),
+    };
+    // without the option the title is the header, and every record
+    // is longer than it
+    let _ = quarb::take_at_mount();
+    let (rows, raised) = records_of(CsvAdapter::parse(titled).unwrap());
+    assert_eq!(
+        rows,
+        [
+            "%(\"Catalogue of the library\" = \"Title\"; c2 = \"Author\"; c3 = \"Scrolls\")",
+            "%(\"Catalogue of the library\" = \"Iliad\"; c2 = \"Homer\"; c3 = \"24\")",
+            "%(\"Catalogue of the library\" = \"Theogony\"; c2 = \"Hesiod\"; c3 = \"1\")",
+            "%(\"Catalogue of the library\" = \"Histories\"; c2 = \"Herodotus\"; c3 = \"9\")"
+        ]
+    );
+    assert_eq!(
+        raised,
+        [
+            "column 2 has no name in the header and reads as 'c2'",
+            "column 3 has no name in the header and reads as 'c3'"
+        ]
+    );
+    // the header on the third line
+    let (rows, raised) = records_of(at(titled, 3).unwrap());
+    assert_eq!(
+        rows,
+        [
+            "%(Title = \"Iliad\"; Author = \"Homer\"; Scrolls = \"24\")",
+            "%(Title = \"Theogony\"; Author = \"Hesiod\"; Scrolls = \"1\")",
+            "%(Title = \"Histories\"; Author = \"Herodotus\"; Scrolls = \"9\")"
+        ]
+    );
+    assert!(raised.is_empty(), "{raised:?}");
+    // the first line is the default
+    assert_eq!(
+        records_of(at(titled, 1).unwrap()).0,
+        records_of(CsvAdapter::parse(titled).unwrap()).0
+    );
+    // the last line as the header: a table of no rows
+    let (rows, _) = records_of(at(titled, 6).unwrap());
+    assert!(rows.is_empty(), "{rows:?}");
+    // a line past the last is refused, and the option is named
+    assert_eq!(
+        refusal(titled, 7),
+        "headerrow=7: the file has 6 lines; the option takes the number of the line that holds the header, counted from one"
+    );
+    assert_eq!(
+        refusal("Title\n", 2),
+        "headerrow=2: the file has 1 line; the option takes the number of the line that holds the header, counted from one"
+    );
+    // line ends of both kinds, and a last line with none
+    let (rows, _) = records_of(at("Catalogue\r\n\r\nTitle,Author\r\nIliad,Homer", 3).unwrap());
+    assert_eq!(rows, ["%(Title = \"Iliad\"; Author = \"Homer\")"]);
+    let (rows, _) = records_of(at("Catalogue\r\rTitle,Author\rIliad,Homer\r", 3).unwrap());
+    assert_eq!(rows, ["%(Title = \"Iliad\"; Author = \"Homer\")"]);
+    // a `sep=` declaration is the file's first line, and no header
+    let declared = "sep=;\nCatalogue\nTitle;Author\nIliad;Homer\n";
+    let (rows, _) = records_of(at(declared, 3).unwrap());
+    assert_eq!(rows, ["%(Title = \"Iliad\"; Author = \"Homer\")"]);
+    assert_eq!(
+        refusal(declared, 1),
+        "headerrow=1: line 1 of the file is its sep= declaration, which is no header; the option takes the number of the line that holds the header, counted from one"
+    );
+    // the option's value: a whole number from one
+    let label = |l: &str| {
+        quarb_csv::CsvOptions::default()
+            .with_header_row_label(l)
+            .map(|o| o.header_row)
+            .map_err(|e| e.to_string())
+    };
+    assert_eq!(label("3"), Ok(Some(3)));
+    for l in ["0", "three", "", "-1", "+3", "2.0"] {
+        assert_eq!(
+            label(l),
+            Err(
+                "headerrow= takes the number of the row that holds the header, counted from \
+                 one, as in ?headerrow=3"
+                    .to_string()
+            ),
+            "{l}"
+        );
+    }
 }

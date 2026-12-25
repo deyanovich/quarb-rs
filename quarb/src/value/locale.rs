@@ -38,6 +38,9 @@ pub struct OutputLocale {
     /// An instant's printed form, as a `strftime` format under the
     /// locale's names — CLDR's medium date and time patterns.
     pub instant: &'static str,
+    /// The medium date pattern alone, for an instant that prints at
+    /// the day.
+    pub date: &'static str,
     pub names: &'static Names,
 }
 
@@ -47,7 +50,7 @@ const NARROW: &str = "\u{202f}";
 /// The locales shipped with tables — rendering rules, month and
 /// weekday names, time expressions — by size of language.
 pub const SHIPPED: &[&str] = &[
-    "en", "zh", "es", "ar", "pt", "ru", "ja", "de", "fr", "tr", "it",
+    "en", "zh", "es", "ar", "pt", "ru", "ja", "de", "fr", "tr", "it", "hr",
 ];
 
 /// The language of a BCP 47 tag (or a POSIX locale name): `ru-RU`,
@@ -66,42 +69,104 @@ pub fn for_tag(tag: &str) -> Option<OutputLocale> {
     let trimmed = tag.trim();
     let lang = language(tag);
     let names = datenames::names(&lang)?;
-    let (tag, decimal, group, min_grouping, instant): (
+    let (tag, decimal, group, min_grouping, instant, date): (
         &'static str,
         char,
         Option<&'static str>,
         usize,
         &'static str,
+        &'static str,
     ) = match lang.as_str() {
         // The instant patterns are the CLDR's current medium date
         // and time forms (ca-gregorian dateFormats, timeFormats and
         // dateTimeFormats medium), an ordinary space wherever the
-        // CLDR writes a no-break or a narrow no-break space.
-        "en" => ("en", '.', Some(","), 1, "%b %-d, %Y, %-I:%M:%S %p"),
-        "zh" => ("zh", '.', Some(","), 1, "%Y年%-m月%-d日 %H:%M:%S"),
-        "es" => ("es", ',', Some("."), 2, "%-d %b %Y, %-H:%M:%S"),
+        // CLDR writes a no-break or a narrow no-break space. After
+        // each stands its medium date form alone, which an instant
+        // that prints at the day takes ([`OutputLocale::instant`]).
+        "en" => (
+            "en",
+            '.',
+            Some(","),
+            1,
+            "%b %-d, %Y, %-I:%M:%S %p",
+            "%b %-d, %Y",
+        ),
+        "zh" => (
+            "zh",
+            '.',
+            Some(","),
+            1,
+            "%Y年%-m月%-d日 %H:%M:%S",
+            "%Y年%-m月%-d日",
+        ),
+        "es" => ("es", ',', Some("."), 2, "%-d %b %Y, %-H:%M:%S", "%-d %b %Y"),
         "ar" => (
             "ar",
             '.',
             Some(","),
             1,
             "%d\u{200f}/%m\u{200f}/%Y\u{60c} %-I:%M:%S %p",
+            "%d\u{200f}/%m\u{200f}/%Y",
         ),
-        "pt" => ("pt", ',', Some("."), 1, "%-d de %b de %Y %H:%M:%S"),
-        "ru" => ("ru", ',', Some(SPACE), 1, "%-d %b %Y г., %H:%M:%S"),
-        "ja" => ("ja", '.', Some(","), 1, "%Y/%m/%d %-H:%M:%S"),
-        "de" => ("de", ',', Some("."), 1, "%d.%m.%Y, %H:%M:%S"),
-        "fr" => ("fr", ',', Some(NARROW), 1, "%-d %b %Y, %H:%M:%S"),
-        "tr" => ("tr", ',', Some("."), 1, "%-d %b %Y %H:%M:%S"),
-        "it" => ("it", ',', Some("."), 1, "%-d %b %Y, %H:%M:%S"),
+        "pt" => (
+            "pt",
+            ',',
+            Some("."),
+            1,
+            "%-d de %b de %Y %H:%M:%S",
+            "%-d de %b de %Y",
+        ),
+        "ru" => (
+            "ru",
+            ',',
+            Some(SPACE),
+            1,
+            "%-d %b %Y г., %H:%M:%S",
+            "%-d %b %Y г.",
+        ),
+        "ja" => ("ja", '.', Some(","), 1, "%Y/%m/%d %-H:%M:%S", "%Y/%m/%d"),
+        "de" => ("de", ',', Some("."), 1, "%d.%m.%Y, %H:%M:%S", "%d.%m.%Y"),
+        "fr" => (
+            "fr",
+            ',',
+            Some(NARROW),
+            1,
+            "%-d %b %Y, %H:%M:%S",
+            "%-d %b %Y",
+        ),
+        "tr" => ("tr", ',', Some("."), 1, "%-d %b %Y %H:%M:%S", "%-d %b %Y"),
+        // (Italian groups from five digits, as the CLDR has it and
+        // as Spanish does: the user's ruling of 2026-12-22, L112,
+        // "agreed, (a)". The table had 1, and `1234 | nfmt(it)`
+        // answered "1.234".)
+        "it" => ("it", ',', Some("."), 2, "%-d %b %Y, %H:%M:%S", "%-d %b %Y"),
+        // (Croatian, the twelfth: the user's ruling of 2026-12-22,
+        // L100. CLDR's medium forms are `d. MMM y.` and `HH:mm:ss`,
+        // joined by a space)
+        "hr" => (
+            "hr",
+            ',',
+            Some("."),
+            1,
+            "%-d. %b %Y. %H:%M:%S",
+            "%-d. %b %Y.",
+        ),
         _ => return None,
     };
     // A region the CLDR tailors takes its own medium forms, number
     // symbols and names (spec: The Output Locale), else the language's.
-    let (decimal, group, min_grouping, instant, names) = match crate::regional::regional(trimmed) {
-        Some(r) => (r.decimal, Some(r.group), r.min_grouping, r.instant, r.names),
-        None => (decimal, group, min_grouping, instant, names),
-    };
+    let (decimal, group, min_grouping, instant, date, names) =
+        match crate::regional::regional(trimmed) {
+            Some(r) => (
+                r.decimal,
+                Some(r.group),
+                r.min_grouping,
+                r.instant,
+                r.date,
+                r.names,
+            ),
+            None => (decimal, group, min_grouping, instant, date, names),
+        };
     Some(OutputLocale {
         tag,
         decimal,
@@ -110,6 +175,7 @@ pub fn for_tag(tag: &str) -> Option<OutputLocale> {
         min_grouping,
         csv_delimiter: if decimal == ',' { b';' } else { b',' },
         instant,
+        date,
         names,
     })
 }
@@ -177,10 +243,20 @@ impl OutputLocale {
     }
 
     /// An instant under the locale's medium date and time pattern,
-    /// in the instant's own offset.
+    /// in the instant's own offset. An instant that prints at the
+    /// day, a midnight instant with no offset, takes the medium date
+    /// pattern alone, with no time, as its canonical form has none
+    /// (the user's ruling of 2026-12-22, L111; spec: The calendar
+    /// coercion, "an instant reads at the grain it prints at").
+    /// `--locale de '= 2026-03-07'` printed `07.03.2026, 00:00:00`.
     pub fn instant(&self, secs: i64, nanos: u32, offset_min: Option<i16>) -> String {
+        let pattern = if crate::temporal::prints_at_day(secs, nanos, offset_min) {
+            self.date
+        } else {
+            self.instant
+        };
         // An instant is a date: the month takes its date form.
-        crate::temporal::strftime_form(self.instant, secs, nanos, offset_min, self.names, true)
+        crate::temporal::strftime_form(pattern, secs, nanos, offset_min, self.names, true)
     }
 
     /// An instant read in a calendar, under the locale (spec:
@@ -199,9 +275,10 @@ impl OutputLocale {
         if calendar == Default::default() {
             return self.instant(secs, nanos, offset_min);
         }
+        let day = crate::temporal::prints_at_day(secs, nanos, offset_min);
         match crate::calnames::names(self.tag, calendar) {
             Some(cn) => crate::temporal::strftime_cal(
-                cn.medium,
+                if day { cn.medium_date } else { cn.medium },
                 secs,
                 nanos,
                 offset_min,
@@ -210,7 +287,52 @@ impl OutputLocale {
                 Some(cn),
             ),
             None => crate::temporal::strftime_cal(
-                self.instant,
+                if day { self.date } else { self.instant },
+                secs,
+                nanos,
+                offset_min,
+                self.names,
+                calendar,
+                None,
+            ),
+        }
+    }
+
+    /// [`Self::instant_in`] by its pieces, a field of the pattern a
+    /// piece and the pattern's own characters between them: the
+    /// same text, for a grid that sets a column of instants field
+    /// under field.
+    pub fn instant_fields(
+        &self,
+        secs: i64,
+        nanos: u32,
+        offset_min: Option<i16>,
+        calendar: crate::calendar::Calendar,
+    ) -> Vec<(crate::temporal::FieldKind, String)> {
+        let day = crate::temporal::prints_at_day(secs, nanos, offset_min);
+        if calendar == Default::default() {
+            // An instant is a date: the month takes its date form.
+            return crate::temporal::strftime_fields_form(
+                if day { self.date } else { self.instant },
+                secs,
+                nanos,
+                offset_min,
+                self.names,
+                true,
+            );
+        }
+        match crate::calnames::names(self.tag, calendar) {
+            Some(cn) => crate::temporal::strftime_fields_cal(
+                if day { cn.medium_date } else { cn.medium },
+                secs,
+                nanos,
+                offset_min,
+                self.names,
+                calendar,
+                Some(cn),
+            ),
+            None => crate::temporal::strftime_fields_cal(
+                if day { self.date } else { self.instant },
                 secs,
                 nanos,
                 offset_min,
@@ -286,10 +408,15 @@ impl OutputLocale {
 
     /// What a result line shows under the locale: a scalar bare, a
     /// record or list in its Quarb form (as [`Value::display_form`]).
+    /// A null prints `null`, as it does under no locale (spec: the
+    /// default print): it printed an empty line, which is the empty
+    /// text's, where the same null in a record printed `null`
+    /// (lang's finding of 2026-12-22).
     pub fn display(&self, v: &Value) -> String {
         match v {
             Value::List(_) | Value::Record(_) => self.quarb(v),
             Value::Str(s) => s.clone(),
+            Value::Null => v.display_form(),
             other => self.scalar(other),
         }
     }
@@ -301,6 +428,47 @@ impl OutputLocale {
             Value::Null => String::new(),
             Value::Str(s) => s.clone(),
             other => self.display(other),
+        }
+    }
+
+    /// Whether `text` writes a number in the locale's form, and
+    /// nothing else: a sign or none, the digits of the whole part,
+    /// plain or grouped by threes under the locale's separator
+    /// (grouped or not, whether or not the run groups), and at most
+    /// one decimal mark with digits after it: `12.400,00`, `-7`,
+    /// `1234,5` under `de`. What [`regroup`] writes of a plain
+    /// number, so an amount `nfmt` wrote under the locale is one. A
+    /// currency, a unit, a letter (an exponent form too), a space
+    /// around the digits or a group that is no three digits
+    /// (`07.03.2026`) makes it a text. The test of a grid's numeric
+    /// column under the grid's own locale, `pretty(--locale=tag)`
+    /// (spec: Output Commands, "Under the grid's own locale a text
+    /// that writes a number in that form stands as a number does"):
+    /// the text is never read as a value there, only set as one.
+    pub fn writes_number(&self, text: &str) -> bool {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+        let (whole, fraction) = match unsigned.split_once(self.decimal) {
+            Some((w, f)) => (w, Some(f)),
+            None => (unsigned, None),
+        };
+        if fraction.is_some_and(|f| !digits(f)) {
+            return false;
+        }
+        if digits(whole) {
+            return true;
+        }
+        // grouped: a first group of one to three digits, every
+        // later one exactly three
+        match self.group {
+            Some(separator) => {
+                let mut groups = whole.split(separator);
+                groups
+                    .next()
+                    .is_some_and(|first| first.len() <= 3 && digits(first))
+                    && groups.all(|g| g.len() == 3 && digits(g))
+            }
+            None => false,
         }
     }
 }
@@ -345,6 +513,71 @@ mod tests {
         assert_eq!(for_tag("en").unwrap().scalar(&span), "1h 50min");
         assert_eq!(de.scalar(&q(1.5, "кг")), "1,5_kg");
         assert_eq!(de.scalar(&q(3.0, "mi")), "3_mi");
+    }
+
+    /// The test of a grid's numeric column under the grid's own
+    /// locale (the user's ruling of 2026-12-23, L117): a text
+    /// writes a number in the locale's form where it is a sign or
+    /// none, digits plain or grouped by threes under the locale's
+    /// own separator, and at most one decimal mark with digits
+    /// after it. Each text stands with the locales under which it
+    /// writes one; under the others, and with anything else in it,
+    /// it is a text.
+    #[test]
+    fn a_text_writes_a_number_in_the_locales_form() {
+        let tags = [
+            "de-DE", "hr-HR", "en-US", "ru-RU", "fr-FR", "de-CH", "es-ES",
+        ];
+        for (text, under) in [
+            ("12,50", "de-DE hr-HR ru-RU fr-FR es-ES"),
+            ("1.234,50", "de-DE hr-HR es-ES"),
+            ("-1.234,50", "de-DE hr-HR es-ES"),
+            ("+7", "de-DE hr-HR en-US ru-RU fr-FR de-CH es-ES"),
+            ("7", "de-DE hr-HR en-US ru-RU fr-FR de-CH es-ES"),
+            ("007", "de-DE hr-HR en-US ru-RU fr-FR de-CH es-ES"),
+            ("1234,5", "de-DE hr-HR ru-RU fr-FR es-ES"),
+            ("1234567", "de-DE hr-HR en-US ru-RU fr-FR de-CH es-ES"),
+            ("1.234.567", "de-DE hr-HR es-ES"),
+            ("12.5", "en-US de-CH"),
+            ("1,234.50", "en-US"),
+            ("1,234", "de-DE hr-HR en-US ru-RU fr-FR es-ES"),
+            ("12,50 EUR", ""),
+            ("EUR 12,50", ""),
+            ("12,5%", ""),
+            ("1e21", ""),
+            ("NaN", ""),
+            ("", ""),
+            ("-", ""),
+            (",5", ""),
+            ("12,", ""),
+            ("1,2,3", ""),
+            ("1.23", "en-US de-CH"),
+            ("1234.567", "en-US de-CH"),
+            ("07.03.2026", ""),
+            (" 12,5", ""),
+            ("12,5 ", ""),
+            ("1\u{a0}234,5", "ru-RU"),
+            ("1\u{202f}234,5", "fr-FR"),
+            ("1 234,5", ""),
+            ("1’234.5", ""),
+            ("1'234.5", "de-CH"),
+            ("12.400,00", "de-DE hr-HR es-ES"),
+            ("١٢٣", ""),
+            ("1_234", ""),
+            ("−5", ""),
+            ("1.234,5.6", ""),
+            ("0,5", "de-DE hr-HR ru-RU fr-FR es-ES"),
+            ("1.2345", "en-US de-CH"),
+            ("12.34.567", ""),
+        ] {
+            for tag in tags {
+                assert_eq!(
+                    for_tag(tag).unwrap().writes_number(text),
+                    under.split(' ').any(|t| t == tag),
+                    "{text:?} under {tag}"
+                );
+            }
+        }
     }
 
     fn grouped(tag: &str) -> OutputLocale {
@@ -468,6 +701,8 @@ mod tests {
         ]);
         assert_eq!(ru.quarb(&v), "%(n = 1234,5; t = \"x\")");
         assert_eq!(ru.display(&Value::Int(1000000)), "1000000");
+        // a result line that is null says so, and a cell stays empty
+        assert_eq!(ru.display(&Value::Null), "null");
         assert_eq!(ru.cell(&Value::Null), "");
         assert_eq!(ru.csv_delimiter, b';');
         assert_eq!(for_tag("en").unwrap().csv_delimiter, b',');

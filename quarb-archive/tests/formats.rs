@@ -384,3 +384,73 @@ fn zip_entry_names_decode_under_the_mounts_rule() {
     let a = ArchiveAdapter::open_with_decoding(&path, d).unwrap();
     assert_eq!(values(&a, "/'привет.txt'::"), ["ok\n"]);
 }
+
+/// A 7z inside an archive is opened where it stands, from its bytes,
+/// as a zip or a tar inside one is (the manual's "to any depth"). It
+/// was taken for a tar and told as a file that holds no tar. A RAR
+/// inside an archive is not opened, its reader taking a file on a
+/// disk, and says so in words of its own.
+#[test]
+fn a_7z_inside_an_archive_opens_from_its_bytes() {
+    let dir = fixture("7z-inside");
+    sevenz_rust::compress_to_path(dir.join("shelf"), dir.join("a.7z")).unwrap();
+    let inner = std::fs::read(dir.join("a.7z")).unwrap();
+    let a = ArchiveAdapter::from_bytes(&inner).unwrap();
+    assert_eq!(values(&a, "/note.txt::"), ["Гнев, богиня, воспой\n"]);
+    assert_eq!(values(&a, "/* @| count"), ["2"]);
+    // through the composed view: a zip that holds the 7z, and a path
+    // that runs through both
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut z = zip::ZipWriter::new(&mut cursor);
+        z.start_file("room/a.7z", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(&inner).unwrap();
+        z.finish().unwrap();
+    }
+    let outer = quarb_compose::ComposeAdapter::new(
+        ArchiveAdapter::from_zip_bytes(&cursor.into_inner()).unwrap(),
+    )
+    .with_source_bytes(quarb_compose::archive_member_bytes);
+    let through = match quarb::run("/room/a.7z/note.txt::", &outer).unwrap() {
+        QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+        QueryResult::Nodes(_) => Vec::new(),
+    };
+    assert_eq!(through, ["Гнев, богиня, воспой\n"]);
+    // and a RAR inside a zip is told of where a path enters it, the
+    // notation named once ("as archive: archive: …" it read)
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut z = zip::ZipWriter::new(&mut cursor);
+        z.start_file("room/a.rar", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(b"Rar!\x1a\x07\x01\x00 and what follows")
+            .unwrap();
+        z.finish().unwrap();
+    }
+    let outer = quarb_compose::ComposeAdapter::new(
+        ArchiveAdapter::from_zip_bytes(&cursor.into_inner()).unwrap(),
+    )
+    .with_source_bytes(quarb_compose::archive_member_bytes);
+    let _ = quarb::take_at_mount();
+    quarb::run("/room/a.rar/note.txt::", &outer).unwrap();
+    let told: Vec<String> = quarb::take_at_mount().iter().map(|d| d.line()).collect();
+    assert_eq!(
+        told,
+        [
+            "warning READING (/room/a.rar): '/room/a.rar' could not be read as archive: rar: a RAR \
+          inside another archive is not opened (its reader takes a file, and this one is a \
+          member): unpack it and mount it alone; it answers as a node with no children. Repair \
+          or unpack it: qua man READING"
+        ]
+    );
+    let rar = ArchiveAdapter::from_bytes(b"Rar!\x1a\x07\x01\x00 and what follows")
+        .err()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        rar,
+        "archive: rar: a RAR inside another archive is not opened (its reader takes a file, and \
+         this one is a member): unpack it and mount it alone"
+    );
+}

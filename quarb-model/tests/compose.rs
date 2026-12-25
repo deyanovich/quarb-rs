@@ -3,7 +3,7 @@
 //! mounts refused), and a ref may target any path — another mount's
 //! rows — without an aliasing node.
 
-use quarb::AstAdapter as _;
+use quarb::ArborAdapter as _;
 use quarb_json::JsonAdapter;
 use quarb_model::{ModelAdapter, parse_model, parse_model_file};
 
@@ -35,7 +35,7 @@ fn use_joins_models_and_locates_their_mounts() {
     // relative to the using model's directory, which the caller
     // resolves once (joined to it here, the directory would be
     // named twice from anywhere but inside it)
-    assert_eq!(m.mounts[0].target, "sub/words.jsonl");
+    assert_eq!(m.mounts[0].target.raw(), "sub/words.jsonl");
     assert_eq!(
         m.nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
         ["статьи", "копии"]
@@ -155,5 +155,5 @@ fn a_re_read_line_in_a_model_file_is_refused_plainly() {
         "mount ledger=ledger.csv?delimiter=semicolon;\n",
     );
     let m = parse_model_file(&full).unwrap();
-    assert_eq!(m.mounts[0].target, "ledger.csv?delimiter=semicolon");
+    assert_eq!(m.mounts[0].target.raw(), "ledger.csv?delimiter=semicolon");
 }

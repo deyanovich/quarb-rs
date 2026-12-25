@@ -77,6 +77,16 @@ fn calculator_detection() {
     assert!(is_calculator("= 2 + 2"));
     assert!(is_calculator("= 2 + 2 | %(x = $_)"));
     assert!(is_calculator("^ | count"));
+    // the root named reads nothing of itself there, and what does
+    // needs a source (the backlog's WI24)
+    assert!(is_calculator("^ | 1 + 1"));
+    assert!(is_calculator(r#"^ | "{}" | graft(json) | /a/*::"#));
+    assert!(!is_calculator("^"));
+    assert!(!is_calculator("^ | /a"));
+    assert!(!is_calculator("^ | ::title"));
+    assert!(!is_calculator("^ | %(t = ::title)"));
+    assert!(!is_calculator("^ | [::x = 1]"));
+    assert!(!is_calculator("^ | (/a @| count)"));
     assert!(is_calculator("def &four: = 2 + 2; &four"));
     // Anything that navigates does not.
     assert!(!is_calculator("/a"));

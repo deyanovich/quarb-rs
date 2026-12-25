@@ -168,17 +168,15 @@ def load_ipython_extension(ipython):
         def quarb_mount(self, line):
             """%quarb_mount MOUNT-STRING [MOUNT-STRING ...] [--graft | --no-graft]
 
-            The notebook holds one session (the user's ruling of
-            2026-12-01): a source alone with no name is the root (an
-            apex mount), ``NAME=TARGET`` a named mount; a mount over
-            an apex mount drops it, named mounts add up, a standing
-            name is replaced.
+            The notebook holds one session: a source alone with no
+            name is the root (an apex mount), ``NAME=TARGET`` a named
+            mount; a mount over an apex mount drops it, named mounts
+            add up, a standing name is replaced.
 
             IPython fills a Python variable into this line, as into
-            any line magic's (``%quarb_mount lib={path}``; the user's
-            ruling of 2026-12-01): it is how a path a cell computed
-            reaches a mount. (``%quarb`` opts out, a query's ``$``
-            and braces being its own.)
+            any line magic's (``%quarb_mount lib={path}``): it is how
+            a path a cell computed reaches a mount. (``%quarb`` opts
+            out, a query's ``$`` and braces being its own.)
             """
             said = self.session.mount(line)
             if said:
@@ -196,10 +194,9 @@ def load_ipython_extension(ipython):
         def quarb(self, line):
             """%quarb QUERY — run against the default document.
 
-            The line is the query as written (the user's ruling of
-            2026-12-01: "with any $ or brace lost, quarb would be of
-            very limited use"): IPython's ``$name`` and ``{expr}``
-            are not filled in.
+            The line is the query as written: IPython's ``$name``
+            and ``{expr}`` are not filled in, a query's ``$`` and
+            braces being its own.
 
             A mount line (``%quarb mount lib=shelf.json``, ``%quarb
             mount NAME=?options``) mounts sources or reads a mounted
@@ -232,10 +229,9 @@ def load_ipython_extension(ipython):
 
             A body that opens with a statement of a model (``unit``,
             ``ref``, ``node``, ``edge``, …), after mount lines or
-            with none, is a model cell (the user's ruling of
-            2026-12-02): its mounts are applied together, its
-            declarations lie over the session's sources from here
-            on, its definitions go to the table.
+            with none, is a model cell: its mounts are applied
+            together, its declarations lie over the session's
+            sources from here on, its definitions go to the table.
             """
             # the cell's leading lines that are the session's own, a
             # mount statement a line, and a model cell; what follows
